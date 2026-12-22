@@ -7,6 +7,7 @@ trader who hides, a scan that matched nothing answering with nothing at all,
 and a refusal that named only the destructive way forward.
 """
 import asyncio
+import json
 
 import pytest
 
@@ -206,8 +207,10 @@ def test_an_empty_scan_survives_the_real_call_path(monkeypatch):
     finally:
         wrapper.__kwdefaults__["__inner"] = saved
     text = sdk.result_text(out)
-    assert '"matches": 0' in text, "the client must receive something to read"
-    assert "neighbouring rating" in text
+    # Read, not string-matched: mcp 2.4 writes the same JSON without spaces.
+    answer = json.loads(text)
+    assert answer["matches"] == 0, "the client must receive something to read"
+    assert "neighbouring rating" in answer["to_widen"]
 
 
 # ── The refusal names the way out that destroys nothing ───────────────────────

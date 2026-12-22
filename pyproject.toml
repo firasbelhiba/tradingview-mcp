@@ -33,12 +33,11 @@ dependencies = [
   # because 3.x is not out and the 1.x -> 2.x rename shows what a major
   # version can remove (`uv pip install --system .` ignores uv.lock).
   "mcp[cli]>=2.3,<3",
-  # Declared directly, not just inherited via tradingview-screener: server.py
-  # imports pandas at module top (the issue #91 preload). If the screener pin
-  # ever changes or drops pandas, an undeclared transitive dep would break
-  # every install at import time — the exact failure mode the two pins above
-  # exist to prevent.
-  "pandas>=2",
+  # server.py imports pandas at module top (the issue #91 preload), and the
+  # bundled tradingview_screener asks for pandas 2.*. Capped below 3 because
+  # that cap used to arrive with the screener package; without it a fresh
+  # resolve would be free to pick pandas 3.
+  "pandas>=2,<3",
   # Upper bound excludes 3.x: python-dateutil 3.0.0 (21 Oct 2026) rewrote
   # tz.tzfile, and pandas 2.3.3 then fails on dateutil time zones
   # (pd.Timestamp(..., tz="dateutil/America/New_York") raises AttributeError:
@@ -46,12 +45,12 @@ dependencies = [
   # >=2.8.2, so without this a Docker rebuild (which ignores uv.lock) pulls 3.0.0.
   "python-dateutil>=2.8.2,<3",
   "requests>=2.32",
-  # Pinned to ==3.0.0 on purpose. 3.2.0 makes a bare Query() default to a
-  # *stock* preset filter that silently returns 0 rows for crypto/futures
-  # scans, which would break coin/screener/futures tools. The Docker build uses
-  # `uv pip install --system .` (ignores uv.lock), so an open range would let a
-  # rebuild drift to 3.2.0 and break paid traffic. See futures_service._futures_query.
-  "tradingview-screener==3.0.0",
+  # tradingview-screener is no longer a dependency: it is bundled, unchanged,
+  # as src/tradingview_screener (version 3.0.0, MIT). The package and its
+  # repository disappeared from PyPI and GitHub, which broke every fresh
+  # install. 3.0.0 is the version this server was pinned to on purpose: 3.2.0
+  # made a bare Query() default to a stock preset that returns 0 rows for
+  # crypto and futures. See src/tradingview_screener/VENDORED.md.
   "tradingview-ta>=3.3.0",
 ]
 
@@ -64,6 +63,8 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 tradingview_mcp = ["coinlist/*.txt"]
+# The MIT licence must travel with every copy of the bundled package.
+tradingview_screener = ["LICENSE", "VENDORED.md"]
 
 [tool.uv]
 dev-dependencies = [
