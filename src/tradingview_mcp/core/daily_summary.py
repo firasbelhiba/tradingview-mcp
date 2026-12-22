@@ -227,6 +227,50 @@ def _alerts_block() -> List[str]:
     return lines
 
 
+def _arena_blocks() -> List[List[str]]:
+    """The owner's arenas: running ones, and any that ended in the last day."""
+    from tradingview_mcp.core import spaces
+    from tradingview_mcp.core.arena import service, store
+
+    if spaces.CURRENT.get() is not None or not store.db_path().exists():
+        return []
+    now = store.now_ms()
+    blocks = []
+    for arena in store.list_arenas():
+        state = store.arena_state(arena, now)
+        end = store.arena_end_ms(arena)
+        if state == "upcoming" or (state == "finished" and (end or 0) < now - 86_400_000):
+            continue
+        board = service.standings(arena["name"])
+        rows = board.get("leaderboard") or []
+        head = f"⚔️ {arena.get('title') or arena['name']}"
+        if state == "finished":
+            head += " · finished"
+        elif end:
+            left = (end - now) / 3_600_000
+            head += f" · {left / 24:.1f} days left" if left > 48 else f" · {left:.0f} h left"
+        lines = [head]
+        for r in rows[:6]:
+            vs = r.get("vs_buy_and_hold_pct")
+            lines.append(
+                f"{r['rank']}. {r['agent']} {r['return_pct']:+.2f}%"
+                + (f" ({vs:+.2f}% vs BTC)" if vs is not None else "")
+                + f" · {r['trades']} trades")
+        hold = ((board.get("benchmarks") or {}).get("buy_and_hold") or {}).get("return_pct")
+        if hold is not None:
+            lines.append(f"BTC buy & hold {hold:+.2f}%")
+        failed = 0
+        for agent in store.list_agents(arena["id"]):
+            failed += sum(1 for run in store.list_runs(agent["id"], 100)
+                          if run["started_ms"] >= now - 86_400_000 and run.get("error"))
+        if failed:
+            lines.append(f"⚠️ {failed} agent run(s) in the last 24 h ended with an error")
+        if not rows:
+            lines.append("No agents yet.")
+        blocks.append(lines)
+    return blocks
+
+
 def build(today: Optional[str] = None, remember: bool = True) -> str:
     """The summary for the space this call runs in.
 
@@ -258,6 +302,11 @@ def build(today: Optional[str] = None, remember: bool = True) -> str:
     alerts = _alerts_block()
     if alerts:
         sections.append(alerts)
+
+    try:
+        sections.extend(_arena_blocks())
+    except Exception as exc:  # noqa: BLE001 - the rest of the summary still goes
+        sections.append([f"⚔️ Arena standings unavailable: {type(exc).__name__}"])
 
     if remember:
         _remember_equity(equities)

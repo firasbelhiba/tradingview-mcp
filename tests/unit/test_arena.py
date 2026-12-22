@@ -334,3 +334,26 @@ def test_the_journal_is_kept_in_order_and_private():
 def test_the_journal_refuses_bad_input():
     assert "error" in journal.write("", "note")
     assert "error" in journal.write("x", "diary")
+
+
+# ── Morning summary ───────────────────────────────────────────────────────────
+
+def test_the_owners_morning_summary_carries_the_leaderboard(monkeypatch):
+    from tradingview_mcp.core import daily_summary
+
+    monkeypatch.setattr(daily_summary, "_market_line", lambda: None)
+    _arena(starting_balance=10_000, title="December war")
+    bot = _agent()
+    arena = store.get_arena("war")
+    store.record_equity(arena["id"], 0, store.now_ms(), 10_100, price=101)
+    store.record_equity(arena["id"], bot["id"], store.now_ms(), 10_300)
+    run = store.start_run(bot["id"], "m")
+    store.finish_run(run, error="stopped: max_tokens")
+    text = daily_summary.build(remember=False)
+    assert "⚔️ December war" in text
+    assert "1. bot +3.00% (+2.00% vs BTC)" in text
+    assert "BTC buy & hold +1.00%" in text
+    assert "1 agent run(s)" in text
+
+    spaces.add("friend")
+    assert "⚔️" not in as_space("friend", daily_summary.build, remember=False)
