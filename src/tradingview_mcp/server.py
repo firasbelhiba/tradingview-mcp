@@ -3066,6 +3066,26 @@ async def position_size(
         return exception_to_envelope(e, context="position_size")
 
 
+@mcp.tool(annotations=ToolAnnotations(title="Trade Context", readOnlyHint=True, destructiveHint=False, openWorldHint=True))
+async def trade_context(
+    symbol: Annotated[str, Field(description="Coin or pair, e.g. BTC, SOL")],
+    side: Annotated[Optional[str], Field(description="'long' or 'short' to get the checks a trade on that side should pass")] = None,
+) -> dict:
+    """Everything about one coin before a trade, in one call.
+
+    Regime on 1h/4h/1d, the futures order book near the price, perp
+    positioning (funding, crowd, open interest, squeeze risk), a stop guide
+    from the 4h ATR, and your own open position and orders on it. With a
+    side, a checklist: trend, crowd, funding, book and entry location, each
+    pass or against. Facts, not a recommendation.
+    """
+    try:
+        from tradingview_mcp.core.services import decision_service as d
+        return await asyncio.to_thread(d.trade_context, symbol, side)
+    except Exception as e:
+        return exception_to_envelope(e, context="trade_context")
+
+
 # ── Arena: AI agents competing on paper wallets ───────────────────────────────
 
 

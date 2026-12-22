@@ -384,3 +384,174 @@ def position_size(symbol: str, entry: Optional[float], stop: float,
                   f"leverage={leverage} stop_loss={stop}"
                   + (f" take_profit={take_profit}" if take_profit else ""))
     return out
+
+
+# ── Everything about one coin, before a trade ────────────────────────────────
+
+def _positioning_brief(symbol: str) -> dict:
+    from tradingview_mcp.core.services.positioning_service import analyze_positioning
+
+    p = analyze_positioning(symbol, "4h", 30)
+    if not isinstance(p, dict) or p.get("error"):
+        raise RuntimeError((p or {}).get("error", {}).get("message", "no positioning data"))
+    funding = p.get("funding") or {}
+    crowd = p.get("crowd") or {}
+    a = p.get("assessment") or {}
+    return {
+        "funding_pct_per_day": funding.get("pct_per_day"),
+        "funding_payer": funding.get("payer"),
+        "crowd_long_pct": crowd.get("long_pct"),
+        "top_traders_long_pct": (p.get("top_traders") or {}).get("long_pct"),
+        "open_interest_change_pct": (p.get("open_interest") or {}).get("change_pct"),
+        "oi_price_read": (p.get("oi_price_read") or {}).get("meaning"),
+        "taker_flow": (p.get("taker_flow") or {}).get("reading"),
+        "crowding": a.get("crowding"),
+        "squeeze_risk": a.get("squeeze_risk"),
+        "squeeze_reasoning": a.get("squeeze_reasoning"),
+    }
+
+
+def _book_brief(symbol: str) -> dict:
+    b = order_book(symbol, "futures")
+    if b.get("error"):
+        raise RuntimeError(b["error"].get("message", "no order book"))
+    at = b.get("imbalance_read_at_pct")
+    lead = next((x for x in b.get("depth") or [] if x.get("within_pct") == at), None)
+    return {
+        "mid": b.get("mid"),
+        "spread_pct": b.get("spread_pct"),
+        "imbalance": lead.get("imbalance") if lead else None,
+        "imbalance_within_pct": at,
+        "imbalance_read": b.get("read"),
+        "biggest_bid_wall": (b.get("bid_walls") or [None])[0],
+        "biggest_ask_wall": (b.get("ask_walls") or [None])[0],
+    }
+
+
+def _my_book(symbol: str) -> dict:
+    """The caller's own position and orders on this coin, if any."""
+    from tradingview_mcp.core.services import paper_store
+
+    paper_store.select_wallet(None)
+    if paper_store.get_wallet() is None:
+        return {"wallet": None}
+    mine = [p for p in paper_store.list_positions(paper_store.OPEN) if p["symbol"] == symbol]
+    out: Dict[str, Any] = {"open_positions": [
+        {"id": p["id"], "side": p["side"], "entry_price": p["entry_price"],
+         "notional": _r(p["notional"]), "stop_loss": p["stop_loss"],
+         "take_profit": p["take_profit"], "note": p.get("note")} for p in mine]}
+    try:
+        orders = [o for o in paper_store.list_orders(paper_store.PENDING) if o["symbol"] == symbol]
+        out["open_orders"] = [{"id": o["id"], "side": o["side"], "type": o.get("order_type"),
+                               "price": o.get("limit_price")}
+                              for o in orders]
+    except Exception:  # noqa: BLE001 - orders are a nice-to-have here
+        pass
+    return out
+
+
+def trade_context(symbol: str, side: Optional[str] = None) -> dict:
+    """Regime on three timeframes, the order book, perp positioning and the
+    caller's own exposure on one coin, gathered at once, plus the checks a
+    trade on ``side`` should pass. Facts and checks, not a recommendation."""
+    import concurrent.futures as cf
+    import contextvars
+
+    sym = _symbol(symbol)
+    side = (side or "").lower() or None
+    if side not in (None, "long", "short"):
+        return make_error(ErrorCode.INVALID_PARAMETER, "side is 'long' or 'short'.")
+
+    jobs = {
+        "regime": lambda: market_regime(sym, ["1h", "4h", "1d"]),
+        "order_book": lambda: _book_brief(sym),
+        "positioning": lambda: _positioning_brief(sym),
+        "mine": lambda: _my_book(sym),
+    }
+    results: Dict[str, Any] = {}
+    unavailable: Dict[str, str] = {}
+    with cf.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+        futures = {pool.submit(contextvars.copy_context().run, fn): name
+                   for name, fn in jobs.items()}
+        for fut in cf.as_completed(futures):
+            name = futures[fut]
+            try:
+                results[name] = fut.result()
+            except Exception as exc:  # noqa: BLE001 - each section stands alone
+                unavailable[name] = f"{type(exc).__name__}: {exc}"[:200]
+
+    regime = results.get("regime") or {}
+    frames = {f["timeframe"]: f for f in regime.get("timeframes") or []}
+    out: Dict[str, Any] = {
+        "symbol": sym,
+        "price": (results.get("order_book") or {}).get("mid"),
+        "regime": {tf: {k: f.get(k) for k in ("regime", "adx", "ema_alignment",
+                                               "atr_pct_of_price", "atr_percentile_200",
+                                               "bollinger_width_percentile_200")}
+                         | {"range_position_pct": (f.get("range_50_bars") or {}).get("position_pct")}
+                   for tf, f in frames.items()},
+        "regime_agreement": regime.get("agreement"),
+        "order_book": results.get("order_book"),
+        "positioning": results.get("positioning"),
+        "your_exposure": results.get("mine"),
+    }
+    f4 = frames.get("4h") or {}
+    if f4.get("atr") and out["price"]:
+        out["stop_guide"] = {
+            "atr_4h": _r(f4["atr"], 6),
+            "one_atr_pct": _r(f4["atr"] / out["price"] * 100),
+            "note": "Stops tighter than about one 4h ATR tend to be hit by noise.",
+        }
+
+    if side:
+        checks = []
+
+        def check(name: str, ok: Optional[bool], detail: str) -> None:
+            checks.append({"check": name,
+                           "result": "pass" if ok else ("unknown" if ok is None else "against"),
+                           "detail": detail})
+
+        want = "up" if side == "long" else "down"
+        for tf in ("4h", "1d"):
+            r = (frames.get(tf) or {}).get("regime")
+            if r is None:
+                check(f"{tf} trend", None, "no data")
+            else:
+                check(f"{tf} trend", f"trending {want}" in r or r.startswith("ranging"),
+                      f"{tf} is {r}")
+        pos = results.get("positioning") or {}
+        crowd = pos.get("crowding") or ""
+        if crowd:
+            against = (side == "long" and "LONG" in crowd) or (side == "short" and "SHORT" in crowd)
+            check("crowd", not against, f"positioning reads {crowd}"
+                  + (": you would be joining the crowded side" if against else ""))
+        payer = pos.get("funding_payer") or ""
+        if payer:
+            pays = (side == "long" and payer.startswith("longs")) or \
+                   (side == "short" and payer.startswith("shorts"))
+            check("funding", not pays,
+                  f"{payer}, {pos.get('funding_pct_per_day')}% per day"
+                  + (" (a cost to hold this side)" if pays else " (paid to hold this side)"))
+        book = results.get("order_book") or {}
+        imb = book.get("imbalance")
+        if isinstance(imb, (int, float)):
+            leaning = imb if side == "long" else -imb
+            check("order book", leaning > -0.15,
+                  f"imbalance {imb:+.2f} near the price ({book.get('imbalance_read', '')})")
+        rng = (frames.get("1h") or {}).get("range_50_bars", {}).get("position_pct")
+        if rng is not None:
+            stretched = (side == "long" and rng > 90) or (side == "short" and rng < 10)
+            check("entry location", not stretched,
+                  f"price is at {rng:.0f}% of its 50-bar 1h range"
+                  + (": chasing an extended move" if stretched else ""))
+        out["checks_for"] = side
+        out["checks"] = checks
+        out["checks_against"] = sum(1 for c in checks if c["result"] == "against")
+
+    out["unavailable"] = unavailable or None
+    out["as_of"] = __import__("datetime").datetime.now(
+        __import__("datetime").timezone.utc).isoformat(timespec="seconds")
+    out["how_to_use"] = ("Checks are facts about the market against the side you "
+                         "named, not a verdict. Size with position_size; every "
+                         "trade still needs a stop.")
+    return out

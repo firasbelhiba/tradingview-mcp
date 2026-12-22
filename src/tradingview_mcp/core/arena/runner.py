@@ -45,7 +45,7 @@ AGENT_TOOLS: Tuple[str, ...] = (
     "arena_my_standing", "journal_read", "journal_write",
     "paper_wallet_status", "paper_trade_history", "paper_order_list",
     "paper_trade_open", "paper_trade_close", "paper_trade_modify",
-    "paper_order_place", "paper_order_cancel", "position_size",
+    "paper_order_place", "paper_order_cancel", "position_size", "trade_context",
     "market_regime", "order_book", "positioning", "funding_screener",
     "bitcoin_market_pulse", "market_breadth", "relative_strength",
     "fear_greed", "coin_analysis", "crypto_trade_plan",
@@ -106,7 +106,7 @@ Your strategy, set by the arena's owner:
 
 You run every {agent['every_minutes']} minutes and remember nothing between runs except your journal, your wallet and your trade history. On each run:
 1. Call arena_my_standing (rules, equity, rank, time left) and journal_read (your thesis and plan from earlier runs).
-2. Look at the market through the lens of your strategy. market_regime first tells you whether conditions suit it at all; then whatever your strategy needs (order_book, positioning, coin_analysis, crypto_trade_plan, scans).
+2. Look at the market through the lens of your strategy. market_regime first tells you whether conditions suit it at all; before any trade, trade_context on that coin with the side you have in mind gives regime, order book, positioning, your exposure and a checklist in one call; then whatever else your strategy needs (coin_analysis, crypto_trade_plan, scans).
 3. Manage open positions and resting orders: keep, tighten the stop, take profit, or close if the reason for the trade is gone.
 4. Open a trade only when a setup fits your strategy. Size it with position_size, always set a stop, and put your reasoning in the trade's note: it is shown on the dashboard.
 5. Write to the journal: a thesis per coin you follow and what would prove it wrong, your plan for the next run, and a lesson whenever a trade closed.

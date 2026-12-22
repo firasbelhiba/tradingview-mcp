@@ -166,3 +166,47 @@ def test_in_an_arena_the_size_fits_the_rules_and_opens():
     assert size["capped_by"] in ("arena max_risk_pct", "arena max_position_pct")
     assert size["notional"] <= 5_000.0  # max_position 50%
     assert "error" not in opened, opened
+
+
+# ── trade_context ─────────────────────────────────────────────────────────────
+
+def _frame(tf, regime, pos=50.0):
+    return {"timeframe": tf, "regime": regime, "adx": 30, "ema_alignment": "x",
+            "atr": 900.0, "atr_pct_of_price": 2.0, "atr_percentile_200": 50,
+            "bollinger_width_percentile_200": 50,
+            "range_50_bars": {"high": 1, "low": 0, "position_pct": pos}}
+
+
+def test_trade_context_checks_a_long_against_the_market(monkeypatch, tmp_path):
+    monkeypatch.setenv("TRADINGVIEW_MCP_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(d, "market_regime", lambda s, tfs=None: {
+        "timeframes": [_frame("1h", "trending up", 95), _frame("4h", "trending up"),
+                       _frame("1d", "trending down")], "agreement": "mixed"})
+    monkeypatch.setattr(d, "_book_brief", lambda s: {"mid": 45_000.0, "imbalance": -0.4,
+                                                     "imbalance_read": "asks heavier"})
+    monkeypatch.setattr(d, "_positioning_brief", lambda s: {
+        "crowding": "CROWDED_LONG", "funding_payer": "longs pay shorts",
+        "funding_pct_per_day": 0.03})
+    out = d.trade_context("btc", "long")
+    got = {c["check"]: c["result"] for c in out["checks"]}
+    assert got == {"4h trend": "pass", "1d trend": "against", "crowd": "against",
+                   "funding": "against", "order book": "against", "entry location": "against"}
+    assert out["checks_against"] == 5 and out["stop_guide"]["one_atr_pct"] == 2.0
+    assert out["your_exposure"] == {"wallet": None} and out["unavailable"] is None
+
+    short = d.trade_context("btc", "short")
+    assert {c["check"]: c["result"] for c in short["checks"]}["crowd"] == "pass"
+
+
+def test_trade_context_survives_a_dead_feed(monkeypatch, tmp_path):
+    monkeypatch.setenv("TRADINGVIEW_MCP_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(d, "market_regime", lambda s, tfs=None: {"timeframes": []})
+    monkeypatch.setattr(d, "_book_brief", lambda s: {"mid": 1.0})
+
+    def dead(s):
+        raise RuntimeError("binance down")
+    monkeypatch.setattr(d, "_positioning_brief", dead)
+    out = d.trade_context("sol")
+    assert "binance down" in out["unavailable"]["positioning"]
+    assert "checks" not in out
+    assert "error" in d.trade_context("sol", "sideways")
