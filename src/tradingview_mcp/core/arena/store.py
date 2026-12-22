@@ -112,6 +112,10 @@ def _connect() -> sqlite3.Connection:
                     price       REAL,
                     PRIMARY KEY (arena_id, agent_id, hour_ms)
                 );
+                CREATE TABLE IF NOT EXISTS settings (
+                    key   TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS runs (
                     id            INTEGER PRIMARY KEY AUTOINCREMENT,
                     agent_id      INTEGER NOT NULL,
@@ -284,6 +288,25 @@ def equity_series(arena_id: int, agent_id: int) -> List[Dict[str, Any]]:
             "WHERE arena_id = ? AND agent_id = ? ORDER BY hour_ms",
             (arena_id, agent_id)).fetchall()
     return [dict(r) for r in rows]
+
+
+# ── Settings ──────────────────────────────────────────────────────────────────
+
+def dashboard_key() -> str:
+    """The random key in the dashboard's address, made on first use."""
+    import secrets
+
+    with _connect() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = 'dashboard_key'"
+                           ).fetchone()
+        if row:
+            return row["value"]
+        key = secrets.token_urlsafe(18)
+        conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES "
+                     "('dashboard_key', ?)", (key,))
+        row = conn.execute("SELECT value FROM settings WHERE key = 'dashboard_key'"
+                           ).fetchone()
+    return row["value"]
 
 
 # ── Runs ──────────────────────────────────────────────────────────────────────

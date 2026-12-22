@@ -67,10 +67,9 @@ def trade_stats(closed: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
         "wins": len(wins),
         "losses": len(losses),
         "win_rate_pct": round(len(wins) / len(pnls) * 100, 1) if pnls else None,
-        "profit_factor": (
-            round(gross_win / gross_loss, 2) if gross_loss > 0
-            else (None if not wins else float("inf"))
-        ),
+        # None when nothing has lost yet: a ratio over zero losses is not a
+        # number, and "infinite" after two winning trades says nothing.
+        "profit_factor": round(gross_win / gross_loss, 2) if gross_loss > 0 else None,
         "avg_win": round(gross_win / len(wins), 2) if wins else None,
         "avg_loss": round(-gross_loss / len(losses), 2) if losses else None,
         "best": round(max(pnls), 2) if pnls else None,

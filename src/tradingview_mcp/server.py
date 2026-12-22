@@ -3214,6 +3214,38 @@ async def _health(_request):
     return JSONResponse({"status": "ok"})
 
 
+@mcp.custom_route("/arena/{key}", methods=["GET"])
+async def _arena_page(request):
+    """The arena dashboard. 404 unless the key matches: an unknown address
+    must look like nothing is there."""
+    from starlette.responses import HTMLResponse, PlainTextResponse
+
+    from tradingview_mcp.core.arena import dashboard
+
+    if not await asyncio.to_thread(dashboard.key_ok, request.path_params.get("key", "")):
+        return PlainTextResponse("Not Found", status_code=404)
+    return HTMLResponse(dashboard.page(), headers={
+        "Cache-Control": "no-store", "X-Robots-Tag": "noindex",
+        "Referrer-Policy": "no-referrer",
+        "Content-Security-Policy": (
+            "default-src 'none'; script-src 'unsafe-inline'; "
+            "style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:"
+        ),
+    })
+
+
+@mcp.custom_route("/arena/{key}/data", methods=["GET"])
+async def _arena_data(request):
+    from starlette.responses import JSONResponse, PlainTextResponse
+
+    from tradingview_mcp.core.arena import dashboard
+
+    if not await asyncio.to_thread(dashboard.key_ok, request.path_params.get("key", "")):
+        return PlainTextResponse("Not Found", status_code=404)
+    payload = await asyncio.to_thread(dashboard.data, request.query_params.get("a"))
+    return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+
 # ── Entry point ────────────────────────────────────────────────────────────────
 
 # ---------------------------------------------------------------------------

@@ -99,8 +99,20 @@ def create_arena(name: str, starting_balance: float = 10_000.0,
                             fee_pct, max_leverage, merged)
     return {
         "created": describe_arena(arena),
+        **dashboard_link(),
         "next": "Add agents with arena_add_agent; each gets its own wallet "
                 "and private link.",
+    }
+
+
+def dashboard_link() -> Dict[str, str]:
+    return {
+        "dashboard_path": f"/arena/{store.dashboard_key()}",
+        "dashboard_note": (
+            "Open the server's base address (the part before /mcp) followed "
+            "by this path in a browser to watch every arena live. The key in "
+            "it is a secret: whoever has it can see the arenas (not trade)."
+        ),
     }
 
 
@@ -228,14 +240,17 @@ def describe_agent(agent: Dict[str, Any]) -> Dict[str, Any]:
 
 def list_arenas() -> dict:
     arenas = store.list_arenas() if store.db_path().exists() else []
-    return {
+    out = {
         "arenas": [
             {**describe_arena(a),
-             "agents": len(store.list_agents(a["id"]))}
+             "agents": [describe_agent(x) for x in store.list_agents(a["id"])]}
             for a in arenas
         ],
         "count": len(arenas),
     }
+    if arenas and spaces.CURRENT.get() is None:
+        out.update(dashboard_link())
+    return out
 
 
 def _closed_positions(space: str) -> List[Dict[str, Any]]:

@@ -1,0 +1,309 @@
+"""
+The arena dashboard — one web page to watch the war.
+
+Served by the MCP server itself at ``/arena/<key>`` (the page) and
+``/arena/<key>/data`` (its numbers as JSON). The key is random and only the
+owner's tools reveal it; on a hosted server the page also sits behind the
+same secret path as the connector. Read-only: nothing on it trades.
+
+The page shows, refreshed every minute:
+  * every agent's equity hour by hour on one chart, with BTC buy-and-hold
+    dashed and the starting balance as a line;
+  * the leaderboard, with both benchmarks as rows so "did anyone beat
+    simply holding BTC?" is answered at a glance;
+  * P&L per agent per day, and per hour for the last 24 hours;
+  * every trade with the agent's reasoning, newest first;
+  * each agent's last runs (when, how long, tokens, what it said).
+
+No external scripts or fonts: it works offline and loads nothing from
+third parties.
+"""
+from __future__ import annotations
+
+import hmac
+from typing import Any, Dict, List, Optional
+
+from tradingview_mcp.core.arena import service, stats, store
+
+
+def key_ok(key: str) -> bool:
+    if not key or not store.db_path().exists():
+        return False
+    return hmac.compare_digest(key, store.dashboard_key())
+
+
+def data(arena_name: Optional[str] = None) -> Dict[str, Any]:
+    arenas = store.list_arenas() if store.db_path().exists() else []
+    out: Dict[str, Any] = {
+        "arenas": [{"name": a["name"], "title": a.get("title"),
+                    "state": store.arena_state(a)} for a in arenas],
+        "as_of": store.iso(store.now_ms()),
+    }
+    if not arenas:
+        return out
+    chosen = next((a for a in arenas if a["name"] == arena_name), None) or arenas[0]
+    board = service.standings(chosen["name"])
+    start = float(chosen["starting_balance"])
+
+    agents = store.list_agents(chosen["id"])
+    series: Dict[str, List[List[float]]] = {}
+    daily: Dict[str, List[Dict[str, Any]]] = {}
+    hourly: Dict[str, List[Dict[str, Any]]] = {}
+    runs: Dict[str, List[Dict[str, Any]]] = {}
+    for agent in agents:
+        rows = store.equity_series(chosen["id"], agent["id"])
+        series[agent["name"]] = [[r["hour_ms"], round(r["equity"], 2)] for r in rows]
+        daily[agent["name"]] = stats.period_pnl(rows, 86_400_000, start)
+        hourly[agent["name"]] = stats.period_pnl(rows, 3_600_000, start)[-24:]
+        runs[agent["name"]] = [
+            {"started_at": store.iso(r["started_ms"]),
+             "seconds": (round((r["finished_ms"] - r["started_ms"]) / 1000)
+                         if r.get("finished_ms") else None),
+             "tokens": (r.get("input_tokens") or 0) + (r.get("output_tokens") or 0),
+             "tool_calls": r.get("tool_calls"),
+             "summary": r.get("summary"),
+             "error": r.get("error")}
+            for r in store.list_runs(agent["id"], 5)
+        ]
+    bench = store.equity_series(chosen["id"], 0)
+    out.update({
+        "arena": board.get("arena"),
+        "leaderboard": board.get("leaderboard", []),
+        "benchmarks": board.get("benchmarks"),
+        "reliability": board.get("reliability"),
+        "hours_recorded": board.get("hours_recorded"),
+        "starting_balance": start,
+        "series": series,
+        "benchmark_series": [[r["hour_ms"], round(r["equity"], 2)] for r in bench],
+        "daily_pnl": daily,
+        "hourly_pnl": hourly,
+        "trades": service.trades(chosen["name"], limit=100).get("trades", []),
+        "agents": [{**service.describe_agent(a), "runs": runs[a["name"]]}
+                   for a in agents],
+    })
+    return out
+
+
+def page() -> str:
+    return _PAGE
+
+
+_PAGE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Arena</title>
+<style>
+  :root {
+    --bg: #0b0e13; --panel: #121721; --line: #1e2633; --text: #e6e9ef;
+    --muted: #8a94a7; --up: #2ecc71; --down: #ff5c5c; --accent: #f5b942;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display: flex; align-items: center; gap: 16px; padding: 18px 24px;
+           border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  h1 { font-size: 18px; margin: 0; letter-spacing: .02em; }
+  h1 small { color: var(--muted); font-weight: 400; margin-left: 8px; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .08em;
+       color: var(--muted); margin: 0 0 12px; font-weight: 600; }
+  select { background: var(--panel); color: var(--text); border: 1px solid var(--line);
+           border-radius: 6px; padding: 6px 10px; font: inherit; }
+  .state { padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 600;
+           background: #1d2633; color: var(--muted); }
+  .state.running { background: rgba(46,204,113,.15); color: var(--up); }
+  .state.finished { background: rgba(245,185,66,.15); color: var(--accent); }
+  .asof { margin-left: auto; color: var(--muted); font-size: 12px; }
+  main { padding: 20px 24px 40px; display: grid; gap: 20px;
+         grid-template-columns: repeat(12, 1fr); }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+           padding: 16px 18px; min-width: 0; }
+  .w12 { grid-column: span 12; } .w8 { grid-column: span 8; } .w4 { grid-column: span 4; }
+  .w6 { grid-column: span 6; } .w3 { grid-column: span 3; }
+  @media (max-width: 1000px) { .w8, .w4, .w6, .w3 { grid-column: span 12; } }
+  .card .label { color: var(--muted); font-size: 12px; }
+  .card .value { font-size: 22px; font-weight: 650; margin-top: 4px;
+                 font-variant-numeric: tabular-nums; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { padding: 7px 8px; text-align: right; border-bottom: 1px solid var(--line);
+           white-space: nowrap; }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; }
+  th:first-child, td:first-child { text-align: left; }
+  tr.bench td { color: var(--muted); font-style: italic; }
+  .up { color: var(--up); } .down { color: var(--down); }
+  .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px;
+            margin-right: 7px; vertical-align: -1px; }
+  .scroll { overflow-x: auto; }
+  * { scrollbar-color: #2a3444 transparent; scrollbar-width: thin; }
+  .note { color: var(--muted); font-size: 12px; margin-top: 10px; }
+  .trade { padding: 10px 0; border-bottom: 1px solid var(--line); }
+  .trade:last-child { border-bottom: 0; }
+  .trade .top { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
+  .trade .why { color: var(--muted); margin-top: 4px; white-space: pre-wrap; }
+  .tag { font-size: 11px; padding: 1px 7px; border-radius: 4px; background: #1d2633; }
+  .feed { max-height: 560px; overflow-y: auto; }
+  svg text { fill: var(--muted); font-size: 11px; }
+  .empty { color: var(--muted); padding: 30px 0; text-align: center; }
+  .heat td { padding: 5px 6px; font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title">Arena</h1>
+  <span id="state" class="state"></span>
+  <select id="pick" aria-label="Arena"></select>
+  <span class="asof" id="asof"></span>
+</header>
+<main id="main"><div class="panel w12 empty">Loading…</div></main>
+<script>
+// Relative to this page: on a hosted server it sits under a secret path.
+const DATA_URL = location.pathname.replace(/\/+$/, "") + "/data";
+const COLORS = ["#4ea1ff", "#f5b942", "#2ecc71", "#c77dff", "#ff7a59",
+                "#22d3ee", "#e879f9", "#a3e635", "#fb7185", "#94a3b8"];
+let chosen = new URLSearchParams(location.search).get("a");
+
+const fmt = (n, d = 2) => n == null ? "–" :
+  Number(n).toLocaleString(undefined, {minimumFractionDigits: d, maximumFractionDigits: d});
+const pct = n => n == null ? "–" : (n > 0 ? "+" : "") + fmt(n, 2) + "%";
+const cls = n => n > 0 ? "up" : n < 0 ? "down" : "";
+const esc = s => String(s ?? "").replace(/[&<>"']/g,
+  c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const when = iso => iso ? new Date(iso).toLocaleString(undefined,
+  {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"}) : "–";
+
+function chart(d) {
+  const W = 900, H = 320, P = {l: 64, r: 16, t: 12, b: 28};
+  const lines = Object.entries(d.series).map(([name, pts], i) =>
+    ({name, pts, color: COLORS[i % COLORS.length]}));
+  const all = lines.flatMap(l => l.pts).concat(d.benchmark_series);
+  if (!all.length) return '<div class="empty">No hours recorded yet. The first point appears within a few minutes of the start.</div>';
+  const xs = all.map(p => p[0]), ys = all.map(p => p[1]).concat([d.starting_balance]);
+  let x0 = Math.min(...xs), x1 = Math.max(...xs); if (x0 === x1) { x0 -= 3.6e6; x1 += 3.6e6; }
+  let y0 = Math.min(...ys), y1 = Math.max(...ys); const pad = (y1 - y0) * .08 || y1 * .01;
+  y0 -= pad; y1 += pad;
+  const X = t => P.l + (t - x0) / (x1 - x0) * (W - P.l - P.r);
+  const Y = v => P.t + (1 - (v - y0) / (y1 - y0)) * (H - P.t - P.b);
+  const path = pts => pts.map((p, i) => (i ? "L" : "M") + X(p[0]).toFixed(1) + "," + Y(p[1]).toFixed(1)).join("");
+  let g = "";
+  for (let i = 0; i <= 4; i++) {
+    const v = y0 + (y1 - y0) * i / 4, y = Y(v);
+    g += `<line x1="${P.l}" x2="${W - P.r}" y1="${y}" y2="${y}" stroke="#1e2633"/>` +
+         `<text x="${P.l - 8}" y="${y + 4}" text-anchor="end">${fmt(v, 0)}</text>`;
+  }
+  for (let i = 0; i <= 4; i++) {
+    const t = x0 + (x1 - x0) * i / 4;
+    g += `<text x="${X(t)}" y="${H - 8}" text-anchor="${i === 0 ? "start" : i === 4 ? "end" : "middle"}">${new Date(t).toLocaleString(undefined, {month: "short", day: "numeric", hour: "2-digit"})}</text>`;
+  }
+  g += `<line x1="${P.l}" x2="${W - P.r}" y1="${Y(d.starting_balance)}" y2="${Y(d.starting_balance)}" stroke="#8a94a7" stroke-dasharray="2 4"/>`;
+  if (d.benchmark_series.length > 1)
+    g += `<path d="${path(d.benchmark_series)}" fill="none" stroke="#e6e9ef" stroke-width="1.5" stroke-dasharray="6 5" opacity=".7"/>`;
+  for (const l of lines) {
+    if (l.pts.length > 1) g += `<path d="${path(l.pts)}" fill="none" stroke="${l.color}" stroke-width="2.2"/>`;
+    for (const p of l.pts.slice(-1)) g += `<circle cx="${X(p[0])}" cy="${Y(p[1])}" r="3.5" fill="${l.color}"/>`;
+  }
+  const legend = lines.map(l => `<span style="margin-right:14px"><span class="swatch" style="background:${l.color}"></span>${esc(l.name)}</span>`).join("") +
+    '<span style="margin-right:14px;color:#8a94a7">– – BTC buy &amp; hold</span><span style="color:#8a94a7">··· start</span>';
+  return `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Equity by hour">${g}</svg><div class="note">${legend}</div>`;
+}
+
+function board(d) {
+  const color = name => COLORS[Object.keys(d.series).indexOf(name) % COLORS.length];
+  const rows = d.leaderboard.map(r => `<tr>
+    <td>${r.rank}. <span class="swatch" style="background:${color(r.agent)}"></span>${esc(r.agent)}${r.retired ? ' <span class="tag">retired</span>' : ""}<div class="note" style="margin:2px 0 0 0">${esc(r.model || "")}</div></td>
+    <td>${fmt(r.equity)}</td><td class="${cls(r.return_pct)}">${pct(r.return_pct)}</td>
+    <td class="${cls(r.vs_buy_and_hold_pct)}">${pct(r.vs_buy_and_hold_pct)}</td>
+    <td>${r.max_drawdown_pct ? "-" + fmt(r.max_drawdown_pct) + "%" : "0%"}</td>
+    <td>${r.trades}</td><td>${r.win_rate_pct == null ? "–" : fmt(r.win_rate_pct, 0) + "%"}</td>
+    <td>${r.profit_factor == null ? "–" : r.profit_factor === Infinity ? "∞" : fmt(r.profit_factor)}</td>
+    <td>${fmt(r.fees_paid)}</td><td>${r.sharpe == null ? "–" : fmt(r.sharpe)}</td>
+    <td>${r.open_positions ?? 0}</td></tr>`).join("");
+  const b = d.benchmarks || {}, bh = b.buy_and_hold || {};
+  return `<div class="scroll"><table><thead><tr><th>Agent</th><th>Equity</th><th>Return</th>
+    <th>vs hold BTC</th><th>Max DD</th><th>Trades</th><th>Win</th><th>PF</th><th>Fees</th><th>Sharpe</th><th>Open</th></tr></thead>
+    <tbody>${rows || '<tr><td colspan="11" class="empty">No agents yet.</td></tr>'}
+    <tr class="bench"><td>BTC buy &amp; hold</td><td>${fmt(bh.equity)}</td><td>${pct(bh.return_pct)}</td><td>–</td>
+      <td>${bh.max_drawdown_pct ? "-" + fmt(bh.max_drawdown_pct) + "%" : "0%"}</td><td colspan="6"></td></tr>
+    <tr class="bench"><td>Do nothing</td><td>${fmt(d.starting_balance)}</td><td>0.00%</td><td colspan="8"></td></tr>
+    </tbody></table></div>${d.reliability ? `<div class="note">⚠ ${esc(d.reliability)}</div>` : ""}`;
+}
+
+function pnlTable(byAgent, label, keyFmt) {
+  const names = Object.keys(byAgent);
+  const periods = [...new Set(names.flatMap(n => byAgent[n].map(r => r.period_ms)))].sort();
+  if (!periods.length) return '<div class="empty">Nothing recorded yet.</div>';
+  const cell = (n, p) => { const r = byAgent[n].find(x => x.period_ms === p);
+    return r ? `<td class="${cls(r.pnl)}">${r.pnl > 0 ? "+" : ""}${fmt(r.pnl)}</td>` : "<td>–</td>"; };
+  return `<div class="scroll"><table class="heat"><thead><tr><th>${label}</th>${names.map(n => `<th>${esc(n)}</th>`).join("")}</tr></thead>
+    <tbody>${periods.slice().reverse().map(p => `<tr><td>${keyFmt(p)}</td>${names.map(n => cell(n, p)).join("")}</tr>`).join("")}</tbody></table></div>`;
+}
+
+function trades(d) {
+  if (!d.trades.length) return '<div class="empty">No trades yet.</div>';
+  return '<div class="feed">' + d.trades.map(t => {
+    const res = t.status === "closed"
+      ? `<span class="${cls(t.realised_pnl)}">${t.realised_pnl > 0 ? "+" : ""}${fmt(t.realised_pnl)}</span> <span class="tag">${esc(t.close_reason)}</span> at ${fmt(t.exit_price, 4).replace(/\.?0+$/, "")}`
+      : '<span class="tag" style="color:#4ea1ff">open</span>';
+    return `<div class="trade"><div class="top"><b>${esc(t.agent)}</b>
+      <span>${esc(t.side.toUpperCase())} ${esc(t.symbol)}</span>
+      <span class="note" style="margin:0">${fmt(t.notional)} @ ${t.entry_price} · ${t.leverage}x · stop ${t.stop_loss ?? "–"} · target ${t.take_profit ?? "–"}</span>
+      <span style="margin-left:auto">${res}</span></div>
+      <div class="note" style="margin:2px 0 0">${when(t.opened_at)}${t.closed_at ? " → " + when(t.closed_at) : ""}</div>
+      ${t.reasoning ? `<div class="why">${esc(t.reasoning)}</div>` : ""}</div>`;
+  }).join("") + "</div>";
+}
+
+function agents(d) {
+  return d.agents.map(a => `<div class="trade"><div class="top"><b>${esc(a.name)}</b>
+    <span class="tag">${esc(a.model || "")}</span><span class="note" style="margin:0">every ${a.runs_every_minutes} min</span></div>
+    <div class="why">${esc(a.strategy)}</div>
+    ${a.runs.length ? a.runs.map(r => `<div class="note">${when(r.started_at)} · ${r.seconds ?? "…"}s · ${r.tool_calls ?? 0} tools · ${fmt(r.tokens, 0)} tokens${r.error ? ` · <span class="down">${esc(r.error)}</span>` : ""}${r.summary ? `<div class="why">${esc(r.summary)}</div>` : ""}</div>`).join("")
+      : '<div class="note">Not run yet.</div>'}</div>`).join("") || '<div class="empty">No agents yet.</div>';
+}
+
+function render(d) {
+  const pick = document.getElementById("pick");
+  pick.innerHTML = d.arenas.map(a => `<option value="${esc(a.name)}">${esc(a.title || a.name)}</option>`).join("");
+  if (!d.arena) {
+    document.getElementById("main").innerHTML = '<div class="panel w12 empty">No arena yet. Ask Claude to create one with arena_create.</div>';
+    return;
+  }
+  pick.value = d.arena.name; chosen = d.arena.name;
+  document.getElementById("title").innerHTML = esc(d.arena.title || d.arena.name) + `<small>${esc(d.arena.currency)} ${fmt(d.starting_balance, 0)} each</small>`;
+  const st = document.getElementById("state"); st.textContent = d.arena.state; st.className = "state " + d.arena.state;
+  document.getElementById("asof").textContent = "Updated " + when(d.as_of) + " · refreshes every minute";
+  const lead = d.leaderboard[0], bh = (d.benchmarks || {}).buy_and_hold || {};
+  const end = d.arena.ends_at ? new Date(d.arena.ends_at) : null;
+  const left = end ? Math.max(0, (end - Date.now()) / 3.6e6) : null;
+  const R = d.arena.rules;
+  document.getElementById("main").innerHTML = `
+    <div class="panel card w3"><div class="label">Leader</div><div class="value">${lead ? esc(lead.agent) + ` <span class="${cls(lead.return_pct)}" style="font-size:16px">${pct(lead.return_pct)}</span>` : "–"}</div></div>
+    <div class="panel card w3"><div class="label">BTC buy &amp; hold</div><div class="value ${cls(bh.return_pct)}">${pct(bh.return_pct)}</div></div>
+    <div class="panel card w3"><div class="label">${d.arena.state === "upcoming" ? "Starts" : "Time left"}</div><div class="value">${d.arena.state === "upcoming" ? when(d.arena.starts_at) : left == null ? "no end" : left > 48 ? fmt(left / 24, 1) + " days" : fmt(left, 1) + " h"}</div></div>
+    <div class="panel card w3"><div class="label">Rules</div><div class="note" style="margin-top:6px">stop required: ${R.require_stop ? "yes" : "no"} · risk ≤ ${R.max_risk_pct}% · size ≤ ${R.max_position_pct}% · ≤ ${R.max_open} open · day loss stop ${R.max_daily_loss_pct}% · lev ≤ ${d.arena.max_leverage}x · fee ${d.arena.fee_pct_per_side}%</div></div>
+    <div class="panel w12"><h2>Equity by hour</h2>${chart(d)}</div>
+    <div class="panel w12"><h2>Leaderboard</h2>${board(d)}</div>
+    <div class="panel w6"><h2>P&amp;L by day</h2>${pnlTable(d.daily_pnl, "Day (UTC)", p => new Date(p).toLocaleDateString(undefined, {month: "short", day: "numeric", timeZone: "UTC"}))}</div>
+    <div class="panel w6"><h2>P&amp;L by hour, last 24</h2>${pnlTable(d.hourly_pnl, "Hour", p => new Date(p).toLocaleTimeString(undefined, {hour: "2-digit", minute: "2-digit"}))}</div>
+    <div class="panel w8"><h2>Trades</h2>${trades(d)}</div>
+    <div class="panel w4"><h2>Agents</h2><div class="feed">${agents(d)}</div></div>`;
+}
+
+async function load() {
+  try {
+    const r = await fetch(DATA_URL + (chosen ? "?a=" + encodeURIComponent(chosen) : ""), {cache: "no-store"});
+    if (!r.ok) throw new Error(r.status);
+    render(await r.json());
+  } catch (e) {
+    document.getElementById("asof").textContent = "Could not refresh (" + e.message + "); retrying";
+  }
+}
+document.getElementById("pick").addEventListener("change", e => {
+  chosen = e.target.value; history.replaceState(null, "", "?a=" + encodeURIComponent(chosen)); load();
+});
+load(); setInterval(load, 60000);
+</script>
+</body>
+</html>
+"""
