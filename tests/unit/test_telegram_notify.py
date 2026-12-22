@@ -271,6 +271,7 @@ def test_a_fired_alert_is_messaged_with_its_note(monkeypatch, sent):
     assert len(sent) == 1
     text = sent[0][1]
     assert "71,400" in text and "support broken" in text
+    assert "below 72,000" in text, "the level reads like a price"
     assert "now off" in text
     notify.watch_once()
     assert len(sent) == 1, "a one-shot alert is not messaged again"

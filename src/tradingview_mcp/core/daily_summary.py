@@ -1,0 +1,285 @@
+"""
+The morning summary — one Telegram message a day with where things stand.
+
+Alerts and stop/target messages say when something HAPPENED. This says where
+everything IS: each wallet's value and its change since the last summary,
+every open trade with how far it is from its stop and target, resting
+orders, how far each alert is from firing, and one line of market context.
+Read on a phone before the day starts, without opening Claude.
+
+Sent by the Telegram watcher (``core/notify.py``), so it needs that set up.
+Settings:
+
+  TRADINGVIEW_MCP_DAILY_SUMMARY_AT   local time to send, "08:00" by default;
+                                     "off" sends none
+  TRADINGVIEW_MCP_TIMEZONE           whose morning, e.g. "Europe/Paris";
+                                     UTC by default
+
+The summary goes out on the first watcher pass at or after that time, and up
+to three hours later if the server was down at the time; after that the day
+is skipped rather than delivered in the evening as a "morning" summary. One
+per day per person: it goes through the outbox under the key
+``summary:<date>``, which is written once.
+
+Everything here reads; nothing places, closes or changes a trade.
+"""
+from __future__ import annotations
+
+import os
+import sqlite3
+from datetime import datetime, time as dtime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+from tradingview_mcp.core import notify
+
+_LATE_LIMIT = timedelta(hours=3)
+
+
+# ── When ──────────────────────────────────────────────────────────────────────
+
+def send_at() -> Optional[dtime]:
+    raw = os.environ.get("TRADINGVIEW_MCP_DAILY_SUMMARY_AT", "").strip().lower()
+    if raw in ("off", "no", "none", "0", "false"):
+        return None
+    if not raw:
+        return dtime(8, 0)
+    try:
+        hours, minutes = raw.split(":")
+        return dtime(int(hours), int(minutes))
+    except ValueError:
+        notify._note(f"TRADINGVIEW_MCP_DAILY_SUMMARY_AT={raw!r} is not HH:MM; "
+                     "using 08:00")
+        return dtime(8, 0)
+
+
+def zone():
+    """The configured time zone, or UTC if it is unset or unknown."""
+    name = os.environ.get("TRADINGVIEW_MCP_TIMEZONE", "").strip()
+    if not name or name.upper() == "UTC":
+        return timezone.utc
+    try:
+        from zoneinfo import ZoneInfo
+
+        return ZoneInfo(name)
+    except Exception:  # noqa: BLE001 - unknown name, or no tz database
+        notify._note(f"time zone {name!r} is unknown here; using UTC")
+        return timezone.utc
+
+
+def due(now: Optional[datetime] = None) -> Optional[str]:
+    """Today's date (local) if a summary is due now, else None."""
+    at = send_at()
+    if at is None:
+        return None
+    local = (now or datetime.now(timezone.utc)).astimezone(zone())
+    start = local.replace(hour=at.hour, minute=at.minute, second=0,
+                          microsecond=0)
+    if start <= local < start + _LATE_LIMIT:
+        return local.date().isoformat()
+    return None
+
+
+# ── Memory: the wallet value at the last summary ──────────────────────────────
+
+def _snapshot_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS summary_equity ("
+        " wallet TEXT PRIMARY KEY, equity REAL NOT NULL, at TEXT NOT NULL)"
+    )
+
+
+def _previous_equity(wallet: str) -> Optional[float]:
+    with notify._connect() as conn:
+        _snapshot_table(conn)
+        row = conn.execute("SELECT equity FROM summary_equity WHERE wallet = ?",
+                           (wallet,)).fetchone()
+    return None if row is None else float(row["equity"])
+
+
+def _remember_equity(values: Dict[str, float]) -> None:
+    with notify._connect() as conn:
+        _snapshot_table(conn)
+        for wallet, equity in values.items():
+            conn.execute(
+                "INSERT INTO summary_equity (wallet, equity, at) VALUES (?, ?, ?)"
+                " ON CONFLICT(wallet) DO UPDATE SET equity = excluded.equity,"
+                " at = excluded.at",
+                (wallet, float(equity), notify._now()),
+            )
+
+
+# ── What it says ──────────────────────────────────────────────────────────────
+
+def _away(level: Optional[float], price: Optional[float]) -> Optional[str]:
+    if level is None or not price:
+        return None
+    return f"{abs(level - price) / price * 100:.1f}% away"
+
+
+def _market_line() -> Optional[str]:
+    parts: List[str] = []
+    try:
+        from tradingview_mcp.core.services import binance_service
+
+        ticker = binance_service.get_ticker_24h("BTCUSDT")
+        price = float(ticker["lastPrice"])
+        change = float(ticker["priceChangePercent"])
+        parts.append(f"BTC {notify._px(price)} ({change:+.1f}% 24h)")
+    except Exception:  # noqa: BLE001 - context, not the point of the message
+        pass
+    try:
+        from tradingview_mcp.core.services.sentiment_index_service import (
+            get_fear_greed,
+        )
+
+        current = get_fear_greed(2).get("current") or {}
+        if current.get("value") is not None:
+            parts.append(f"Fear & Greed {current['value']} "
+                         f"({current.get('classification')})")
+    except Exception:  # noqa: BLE001
+        pass
+    return " · ".join(parts) or None
+
+
+def _wallet_block(name: str) -> Tuple[List[str], Optional[float]]:
+    from tradingview_mcp.core.services import paper_trading_service as svc
+
+    status = svc.wallet_status(wallet=name)
+    if "error" in status:
+        return [], None
+    w = status["wallet"]
+    currency = w["currency"]
+    equity = float(w["equity"])
+    label = "Wallet" if name == "main" else f"Wallet {name}"
+
+    since = ""
+    previous = _previous_equity(name)
+    if previous is not None:
+        since = f", {notify._money(equity - previous, currency)} since yesterday"
+    lines = [
+        f"💼 {label}: {equity:,.2f} {currency} "
+        f"({w['total_return_pct']:+.1f}% total{since})"
+    ]
+
+    for p in status["open_positions"]:
+        if p.get("current_price") is None:
+            lines.append(f"• {p['symbol']} {p['side']}: price unavailable, "
+                         "not checked")
+            continue
+        lines.append(
+            f"• {p['symbol']} {p['side']} from {notify._px(p['entry_price'])}, "
+            f"now {notify._px(p['current_price'])}: "
+            f"{notify._money(p['unrealised_pnl'], currency)}"
+        )
+        levels = []
+        if p.get("stop_loss") is not None:
+            levels.append(f"stop {notify._px(p['stop_loss'])} "
+                          f"({_away(p['stop_loss'], p['current_price'])})")
+        if p.get("take_profit") is not None:
+            levels.append(f"target {notify._px(p['take_profit'])} "
+                          f"({_away(p['take_profit'], p['current_price'])})")
+        lines.append("   " + (" · ".join(levels) if levels else "no stop or target set"))
+
+    marks = {p["symbol"]: p.get("current_price")
+             for p in status["open_positions"] if p.get("current_price")}
+    for o in status.get("pending_orders") or []:
+        mark = marks.get(o["symbol"]) or _mark(o["symbol"], o.get("market"))
+        distance = _away(o["limit_price"], mark)
+        lines.append(
+            f"⏳ {o['symbol']} {o['side']} limit {notify._px(o['limit_price'])}"
+            + (f" ({distance})" if distance else "")
+        )
+
+    if not status["open_positions"] and not status.get("pending_orders"):
+        lines.append("No open trades or orders.")
+    if status.get("unsettled_positions"):
+        lines.append("⚠️ Some positions could not be checked against their "
+                     "stops; ask Claude for the wallet.")
+    return lines, equity
+
+
+def _mark(symbol: str, market: Optional[str]) -> Optional[float]:
+    try:
+        from tradingview_mcp.core.services import paper_pricing as px
+
+        return float(px.mark_price(symbol, market or "futures")[0])
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _alerts_block() -> List[str]:
+    from tradingview_mcp.core.services import alert_service, alert_store
+
+    if not alert_store.db_path().exists():
+        return []
+    armed = alert_service.list_alerts(alert_store.ARMED).get("alerts") or []
+    if not armed:
+        return []
+    lines = [f"🔔 Alerts ({len(armed)} waiting)"]
+    for a in armed:
+        value = a.get("last_value")
+        condition = notify.nice_condition(a["condition"], a["threshold"])
+        if value is None:
+            lines.append(f"• {condition}: not checked yet")
+            continue
+        lines.append(f"• {condition}: now {notify._px(value)}, "
+                     f"{_away(a['threshold'], value) or 'at the level'}")
+    return lines
+
+
+def build(today: Optional[str] = None, remember: bool = True) -> str:
+    """The summary for the space this call runs in.
+
+    ``remember`` stores each wallet's value for tomorrow's "since
+    yesterday"; a preview passes False so it does not move that baseline.
+    """
+    from tradingview_mcp.core.services import paper_store
+
+    local = datetime.now(timezone.utc).astimezone(zone())
+    title = local.strftime("%a %d %b")
+    sections: List[List[str]] = []
+
+    market = _market_line()
+    if market:
+        sections.append([f"📈 {market}"])
+
+    equities: Dict[str, float] = {}
+    names = paper_store.list_wallet_names()
+    for name in names:
+        lines, equity = _wallet_block(name)
+        if lines:
+            sections.append(lines)
+        if equity is not None:
+            equities[name] = equity
+    paper_store.select_wallet(None)
+    if not names:
+        sections.append(["💼 No paper wallet yet."])
+
+    alerts = _alerts_block()
+    if alerts:
+        sections.append(alerts)
+
+    if remember:
+        _remember_equity(equities)
+    body = "\n\n".join("\n".join(s) for s in sections)
+    return f"☀️ Morning summary · {title}\n\n{body}\n\nSimulated trades, not advice."
+
+
+def maybe_queue(now: Optional[datetime] = None) -> bool:
+    """Queue today's summary if it is due and not yet queued. Never raises."""
+    if notify.chat_here() is None:
+        return False
+    today = due(now)
+    if today is None:
+        return False
+    key = f"summary:{today}"
+    try:
+        with notify._connect() as conn:
+            already = conn.execute("SELECT 1 FROM messages WHERE key = ?",
+                                   (key,)).fetchone()
+        if already:
+            return False
+        return notify.record(key, build(today))
+    except Exception as exc:  # noqa: BLE001
+        notify._note(f"summary failed: {type(exc).__name__}: {str(exc)[:120]}")
+        return False

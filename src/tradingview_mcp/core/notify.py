@@ -297,10 +297,20 @@ _EXIT_WORDS = {
 }
 
 
+def nice_condition(condition: Any, threshold: Any) -> str:
+    """'BTCUSDT price above 78500.0' -> 'BTCUSDT price above 78,500'."""
+    text = str(condition)
+    if threshold is None:
+        return text
+    raw = str(threshold)
+    head, sep, tail = text.rpartition(raw)
+    return f"{head}{_px(threshold)}{tail}" if sep else text
+
+
 def alert_fired(entry: Dict[str, Any]) -> None:
     hour = int(time.time() // 3600)
     lines = [
-        f"🔔 {entry.get('condition')}",
+        f"🔔 {nice_condition(entry.get('condition'), entry.get('threshold'))}",
         f"Now: {_px(entry.get('value'))}",
     ]
     if entry.get("note"):
@@ -385,6 +395,9 @@ def _watch_space(space: Optional[str]) -> Dict[str, int]:
         except Exception as exc:  # noqa: BLE001
             _note(f"space={space or 'owner'} alert check failed: "
                   f"{type(exc).__name__}: {str(exc)[:120]}")
+    from tradingview_mcp.core import daily_summary
+
+    daily_summary.maybe_queue()  # after the check, so alert values are fresh
     return flush()
 
 
@@ -480,13 +493,15 @@ _USAGE = """usage: python -m tradingview_mcp.core.notify COMMAND
   chats            who has written to the bot (their chat numbers)
   link NAME CHAT   send space NAME's messages to that chat
   unlink NAME      stop sending NAME's messages
-  test [NAME]      send a test message (to the owner without NAME)"""
+  test [NAME]      send a test message (to the owner without NAME)
+  summary [NAME] [--dry]
+                   send the morning summary now (--dry: only print it)"""
 
 
 def main(argv: Optional[Iterable[str]] = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     bot_token = token()
-    if not args or args[0] not in ("chats", "link", "unlink", "test"):
+    if not args or args[0] not in ("chats", "link", "unlink", "test", "summary"):
         print(_USAGE)
         return 2
     command = args[0]
@@ -518,6 +533,11 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             return 1
         print(f"{args[1]} gets no more Telegram messages.")
         return 0
+    if command == "summary":
+        dry = "--dry" in args
+        rest = [a for a in args[1:] if a != "--dry"]
+        space = rest[0] if rest else None
+        return contextvars.Context().run(_summary_now, space, dry, bot_token)
     # test
     space = args[1] if len(args) > 1 else None
     chat = chat_for(space)
@@ -535,6 +555,32 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         print(f"Telegram refused: {exc.reason}")
         return 1
     print("Sent. Check Telegram.")
+    return 0
+
+
+def _summary_now(space: Optional[str], dry: bool,
+                 bot_token: Optional[str]) -> int:
+    from tradingview_mcp.core import daily_summary
+
+    if space is not None and not spaces.valid_name(space):
+        print(f"{space!r} is not a space name.")
+        return 2
+    spaces.CURRENT.set(space)
+    text = daily_summary.build(remember=not dry)
+    print(text)
+    if dry:
+        return 0
+    chat = chat_for(space)
+    if not bot_token or not chat:
+        print("\n(not sent: no token, or no chat for "
+              + (f"space {space!r})" if space else "the owner)"))
+        return 1
+    try:
+        send_message(chat, text, bot_token)
+    except SendFailed as exc:
+        print(f"\nTelegram refused: {exc.reason}")
+        return 1
+    print("\nSent.")
     return 0
 
 

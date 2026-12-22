@@ -273,6 +273,13 @@ tradingview-mcp streamable-http --host 0.0.0.0 --port 8000 \
   message. A friend's space gets its own messages once the owner runs
   `notify link NAME CHAT`; a friend cannot attach a chat themselves.
   Without a token nothing changes and nothing is collected.
+  Once a day it also sends a **morning summary**: each wallet's value
+  and change since the day before, every open trade and resting order
+  with how far it is from its stop, target or limit, how far each alert
+  is from firing, and BTC with the Fear & Greed index. It goes out at
+  `TRADINGVIEW_MCP_DAILY_SUMMARY_AT` (default `08:00`, `off` for none)
+  in `TRADINGVIEW_MCP_TIMEZONE` (default UTC), or up to three hours later
+  if the server was down; `notify summary --dry` prints it now.
 - **What a caller can create is capped**, with or without those
   switches: 25 wallets, 50 open positions and 50 resting orders per
   wallet, 200 alerts. Each has a `TRADINGVIEW_MCP_MAX_...` variable.
