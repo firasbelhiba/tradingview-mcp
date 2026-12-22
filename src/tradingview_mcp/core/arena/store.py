@@ -130,6 +130,13 @@ def _connect() -> sqlite3.Connection:
                 );
                 """
             )
+            # Columns added after the first release; old databases gain them.
+            have = {r[1] for r in conn.execute("PRAGMA table_info(runs)")}
+            for column, kind in (("cache_read_tokens", "INTEGER"),
+                                 ("cache_write_tokens", "INTEGER"),
+                                 ("cost_usd", "REAL")):
+                if column not in have:
+                    conn.execute(f"ALTER TABLE runs ADD COLUMN {column} {kind}")
             conn.commit()
             _initialised.add(key)
     return conn
@@ -333,6 +340,16 @@ def list_runs(agent_id: int, limit: int = 20) -> List[Dict[str, Any]]:
             "SELECT * FROM runs WHERE agent_id = ? ORDER BY id DESC LIMIT ?",
             (agent_id, limit)).fetchall()
     return [dict(r) for r in rows]
+
+
+def run_cost(agent_id: int, since_ms: int = 0) -> Dict[str, float]:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS runs, COALESCE(SUM(cost_usd), 0) AS cost, "
+            "COALESCE(SUM(input_tokens), 0) + COALESCE(SUM(output_tokens), 0) AS tokens "
+            "FROM runs WHERE agent_id = ? AND started_ms >= ?", (agent_id, since_ms)
+        ).fetchone()
+    return {"runs": row["runs"], "cost_usd": round(row["cost"], 4), "tokens": row["tokens"]}
 
 
 def last_run(agent_id: int) -> Optional[Dict[str, Any]]:

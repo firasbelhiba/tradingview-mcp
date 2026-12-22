@@ -307,6 +307,24 @@ def _all_positions(space: str) -> List[Dict[str, Any]]:
     return in_space(space, read)
 
 
+_EDGE_CACHE: Dict[tuple, Dict[str, Any]] = {}
+
+
+def _edge_cached(arena_id: int, agent_id: int, series: list, bench: list,
+                 competitors: int) -> Dict[str, Any]:
+    """The bootstrap is the slow part of the standings; its inputs change only
+    when a new hour is recorded (or the current one is rewritten)."""
+    key = (arena_id, agent_id, competitors, len(series), len(bench),
+           series[-1]["equity"] if series else None,
+           bench[-1]["equity"] if bench else None)
+    hit = _EDGE_CACHE.get(key)
+    if hit is None:
+        if len(_EDGE_CACHE) > 500:
+            _EDGE_CACHE.clear()
+        hit = _EDGE_CACHE[key] = stats.edge(series, bench, competitors=competitors)
+    return hit
+
+
 def standings(arena: str) -> dict:
     """The leaderboard: every agent ranked by return, with what it cost."""
     record = store.get_arena((arena or "").strip().lower()) if store.db_path().exists() else None
@@ -315,13 +333,17 @@ def standings(arena: str) -> dict:
                           retryable=False)
     start = float(record["starting_balance"])
     rows = []
-    for agent in store.list_agents(record["id"]):
+    agents = store.list_agents(record["id"])
+    bench = store.equity_series(record["id"], 0)
+    for agent in agents:
         series = store.equity_series(record["id"], agent["id"])
         values = [float(r["equity"]) for r in series]
         equity = values[-1] if values else start
         closed = _closed_positions(agent["space"])
         trades = stats.trade_stats(closed)
         last = store.last_run(agent["id"])
+        spend = store.run_cost(agent["id"])
+        pnl = equity - start
         rows.append({
             "agent": agent["name"],
             "model": agent.get("model"),
@@ -333,13 +355,18 @@ def standings(arena: str) -> dict:
             **{k: trades[k] for k in ("trades", "win_rate_pct", "profit_factor",
                                       "fees_paid", "best", "worst")},
             "last_run_at": store.iso(last["started_ms"]) if last else None,
+            "runs": spend["runs"],
+            "ai_cost_usd": round(spend["cost_usd"], 2),
+            # What the strategy made after paying for the model that ran it.
+            "pnl_after_ai_cost": round(pnl - spend["cost_usd"], 2),
+            "return_after_ai_cost_pct": round((pnl - spend["cost_usd"]) / start * 100, 2),
             "retired": bool(agent.get("retired_ms")),
+            "edge": _edge_cached(record["id"], agent["id"], series, bench, len(agents)),
         })
     rows.sort(key=lambda r: (-r["return_pct"], r["max_drawdown_pct"]))
     for rank, row in enumerate(rows, 1):
         row["rank"] = rank
 
-    bench = store.equity_series(record["id"], 0)
     bench_equity = float(bench[-1]["equity"]) if bench else start
     bench_return = stats.total_return_pct(start, bench_equity) or 0.0
     for row in rows:
@@ -362,6 +389,11 @@ def standings(arena: str) -> dict:
             "do_nothing": {"equity": start, "return_pct": 0.0},
         },
         "hours_recorded": hours,
+        "ai_cost_note": (
+            "ai_cost_usd is estimated from token counts at list prices; the "
+            "Anthropic Console has the bill. Paper P&L is in the arena's "
+            "currency, cost in USD."
+        ),
         "reliability": stats.reliability_note(
             hours, min((r["trades"] for r in rows), default=0)),
         "as_of": store.iso(store.now_ms()),

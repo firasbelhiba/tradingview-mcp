@@ -61,6 +61,7 @@ def data(arena_name: Optional[str] = None) -> Dict[str, Any]:
                          if r.get("finished_ms") else None),
              "tokens": (r.get("input_tokens") or 0) + (r.get("output_tokens") or 0),
              "tool_calls": r.get("tool_calls"),
+             "cost_usd": r.get("cost_usd"),
              "summary": r.get("summary"),
              "error": r.get("error")}
             for r in store.list_runs(agent["id"], 5)
@@ -211,21 +212,22 @@ function chart(d) {
 function board(d) {
   const color = name => COLORS[Object.keys(d.series).indexOf(name) % COLORS.length];
   const rows = d.leaderboard.map(r => `<tr>
-    <td>${r.rank}. <span class="swatch" style="background:${color(r.agent)}"></span>${esc(r.agent)}${r.retired ? ' <span class="tag">retired</span>' : ""}<div class="note" style="margin:2px 0 0 0">${esc(r.model || "")}</div></td>
+    <td>${r.rank}. <span class="swatch" style="background:${color(r.agent)}"></span>${esc(r.agent)}${r.retired ? ' <span class="tag">retired</span>' : ""}<div class="note" style="margin:2px 0 0 0">${esc(r.model || "")}${r.edge && r.edge.p_beats_buy_and_hold != null ? ` · beats BTC in ${fmt(r.edge.p_beats_buy_and_hold * 100, 0)}% of resamples: ${esc(r.edge.read)}` : ""}</div></td>
     <td>${fmt(r.equity)}</td><td class="${cls(r.return_pct)}">${pct(r.return_pct)}</td>
     <td class="${cls(r.vs_buy_and_hold_pct)}">${pct(r.vs_buy_and_hold_pct)}</td>
     <td>${r.max_drawdown_pct ? "-" + fmt(r.max_drawdown_pct) + "%" : "0%"}</td>
     <td>${r.trades}</td><td>${r.win_rate_pct == null ? "–" : fmt(r.win_rate_pct, 0) + "%"}</td>
     <td>${r.profit_factor == null ? "–" : r.profit_factor === Infinity ? "∞" : fmt(r.profit_factor)}</td>
     <td>${fmt(r.fees_paid)}</td><td>${r.sharpe == null ? "–" : fmt(r.sharpe)}</td>
-    <td>${r.open_positions ?? 0}</td></tr>`).join("");
+    <td>${r.open_positions ?? 0}</td><td>${r.runs ? "$" + fmt(r.ai_cost_usd) : "–"}</td>
+    <td class="${cls(r.return_after_ai_cost_pct)}">${r.runs ? pct(r.return_after_ai_cost_pct) : "–"}</td></tr>`).join("");
   const b = d.benchmarks || {}, bh = b.buy_and_hold || {};
   return `<div class="scroll"><table><thead><tr><th>Agent</th><th>Equity</th><th>Return</th>
-    <th>vs hold BTC</th><th>Max DD</th><th>Trades</th><th>Win</th><th>PF</th><th>Fees</th><th>Sharpe</th><th>Open</th></tr></thead>
-    <tbody>${rows || '<tr><td colspan="11" class="empty">No agents yet.</td></tr>'}
+    <th>vs hold BTC</th><th>Max DD</th><th>Trades</th><th>Win</th><th>PF</th><th>Fees</th><th>Sharpe</th><th>Open</th><th title="Estimated Claude API cost">AI cost</th><th title="Return after paying for the model">After AI</th></tr></thead>
+    <tbody>${rows || '<tr><td colspan="13" class="empty">No agents yet.</td></tr>'}
     <tr class="bench"><td>BTC buy &amp; hold</td><td>${fmt(bh.equity)}</td><td>${pct(bh.return_pct)}</td><td>–</td>
-      <td>${bh.max_drawdown_pct ? "-" + fmt(bh.max_drawdown_pct) + "%" : "0%"}</td><td colspan="6"></td></tr>
-    <tr class="bench"><td>Do nothing</td><td>${fmt(d.starting_balance)}</td><td>0.00%</td><td colspan="8"></td></tr>
+      <td>${bh.max_drawdown_pct ? "-" + fmt(bh.max_drawdown_pct) + "%" : "0%"}</td><td colspan="8"></td></tr>
+    <tr class="bench"><td>Do nothing</td><td>${fmt(d.starting_balance)}</td><td>0.00%</td><td colspan="10"></td></tr>
     </tbody></table></div>${d.reliability ? `<div class="note">⚠ ${esc(d.reliability)}</div>` : ""}`;
 }
 
@@ -258,7 +260,7 @@ function agents(d) {
   return d.agents.map(a => `<div class="trade"><div class="top"><b>${esc(a.name)}</b>
     <span class="tag">${esc(a.model || "")}</span><span class="note" style="margin:0">every ${a.runs_every_minutes} min</span></div>
     <div class="why">${esc(a.strategy)}</div>
-    ${a.runs.length ? a.runs.map(r => `<div class="note">${when(r.started_at)} · ${r.seconds ?? "…"}s · ${r.tool_calls ?? 0} tools · ${fmt(r.tokens, 0)} tokens${r.error ? ` · <span class="down">${esc(r.error)}</span>` : ""}${r.summary ? `<div class="why">${esc(r.summary)}</div>` : ""}</div>`).join("")
+    ${a.runs.length ? a.runs.map(r => `<div class="note">${when(r.started_at)} · ${r.seconds ?? "…"}s · ${r.tool_calls ?? 0} tools · ${fmt(r.tokens, 0)} tokens${r.cost_usd != null ? " · $" + fmt(r.cost_usd, 3) : ""}${r.error ? ` · <span class="down">${esc(r.error)}</span>` : ""}${r.summary ? `<div class="why">${esc(r.summary)}</div>` : ""}</div>`).join("")
       : '<div class="note">Not run yet.</div>'}</div>`).join("") || '<div class="empty">No agents yet.</div>';
 }
 

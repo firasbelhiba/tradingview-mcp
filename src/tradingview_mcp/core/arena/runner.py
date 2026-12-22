@@ -193,7 +193,8 @@ def run_agent(agent: Dict[str, Any], arena: Dict[str, Any],
     """One run, in the agent's space. Records it and returns the record."""
     model = agent.get("model") or "claude-opus-5-6"
     run_id = store.start_run(agent["id"], model)
-    totals = {"input_tokens": 0, "output_tokens": 0, "tool_calls": 0}
+    totals = {"input_tokens": 0, "output_tokens": 0, "tool_calls": 0,
+              "uncached": 0, "cache_read": 0, "cache_write": 0}
     summary: Optional[str] = None
     error: Optional[str] = None
     max_turns = _int_env("TRADINGVIEW_MCP_AGENT_MAX_TURNS", 20, 1, 100)
@@ -214,9 +215,12 @@ def run_agent(agent: Dict[str, Any], arena: Dict[str, Any],
         for _turn in range(max_turns):
             response = _request(c, model, system, tools, messages)
             u = response.usage
-            totals["input_tokens"] += (u.input_tokens or 0) + \
-                (getattr(u, "cache_read_input_tokens", 0) or 0) + \
-                (getattr(u, "cache_creation_input_tokens", 0) or 0)
+            read = getattr(u, "cache_read_input_tokens", 0) or 0
+            write = getattr(u, "cache_creation_input_tokens", 0) or 0
+            totals["uncached"] += u.input_tokens or 0
+            totals["cache_read"] += read
+            totals["cache_write"] += write
+            totals["input_tokens"] += (u.input_tokens or 0) + read + write
             totals["output_tokens"] += u.output_tokens or 0
             text = " ".join(b.text for b in response.content
                             if getattr(b, "type", "") == "text").strip()
@@ -258,14 +262,25 @@ def run_agent(agent: Dict[str, Any], arena: Dict[str, Any],
         contextvars.Context().run(body)
     except Exception as exc:  # noqa: BLE001 - recorded on the run
         error = f"{type(exc).__name__}: {str(exc)[:400]}"
+    from tradingview_mcp.core.arena import pricing
+    cost = pricing.cost_usd(model, totals["uncached"], totals["output_tokens"],
+                            totals["cache_read"], totals["cache_write"])
     store.finish_run(run_id, input_tokens=totals["input_tokens"],
                      output_tokens=totals["output_tokens"],
+                     cache_read_tokens=totals["cache_read"],
+                     cache_write_tokens=totals["cache_write"],
+                     cost_usd=cost,
                      tool_calls=totals["tool_calls"],
                      summary=(summary or "")[:2000] or None, error=error)
     _note(f"{arena['name']}/{agent['name']}: {totals['tool_calls']} tool calls, "
           f"{totals['input_tokens'] + totals['output_tokens']} tokens"
           + (f", {error}" if error else ""))
-    return {"run_id": run_id, "model": model, **totals,
+    return {"run_id": run_id, "model": model,
+            "input_tokens": totals["input_tokens"],
+            "output_tokens": totals["output_tokens"],
+            "cache_read_tokens": totals["cache_read"],
+            "tool_calls": totals["tool_calls"],
+            "estimated_cost_usd": cost,
             "summary": summary, "error": error}
 
 

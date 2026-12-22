@@ -9,6 +9,7 @@ What matters most:
   * the numbers are right: equity per hour, buy-and-hold, ranking, drawdown.
 """
 import contextvars
+import math
 
 import pytest
 
@@ -357,3 +358,57 @@ def test_the_owners_morning_summary_carries_the_leaderboard(monkeypatch):
 
     spaces.add("friend")
     assert "⚔️" not in as_space("friend", daily_summary.build, remember=False)
+
+
+# ── Skill or luck ─────────────────────────────────────────────────────────────
+
+def _series(fn, hours=200):
+    return [{"hour_ms": h * 3_600_000, "equity": fn(h)} for h in range(hours)]
+
+
+def test_a_steady_edge_is_called_strong_and_noise_is_not():
+    import random
+
+    rng = random.Random(1)
+    bench_vals = [10_000.0]
+    for _ in range(199):
+        bench_vals.append(bench_vals[-1] * (1 + rng.gauss(0, 0.004)))
+    bench = _series(lambda h: bench_vals[h])
+    winner = _series(lambda h: bench_vals[h] * 1.0015 ** h)  # +0.15%/h over BTC
+    out = stats.edge(winner, bench, competitors=3)
+    assert out["p_beats_buy_and_hold"] > 0.99
+    assert out["read"] == "strong evidence it beats holding BTC"
+
+    rng2 = random.Random(2)
+    noisy_vals = [10_000.0]
+    for _ in range(199):
+        noisy_vals.append(noisy_vals[-1] * (1 + rng2.gauss(0, 0.004)))
+    noise = _series(lambda h: noisy_vals[h])
+    read = stats.edge(noise, bench, competitors=3)["read"]
+    assert "strong evidence it beats" not in read
+
+
+def test_edge_waits_for_enough_hours():
+    short = _series(lambda h: 10_000 + h, hours=50)
+    assert stats.edge(short, short)["read"].startswith("needs more than 72 hours")
+
+
+def test_more_competitors_raise_the_bar():
+    import random
+
+    rng = random.Random(3)
+    bench_vals = [10_000.0]
+    for _ in range(149):
+        bench_vals.append(bench_vals[-1] * (1 + rng.gauss(0, 0.004)))
+    bench = _series(lambda h: bench_vals[h], 150)
+    mild = _series(lambda h: bench_vals[h] * 1.0003 ** h * (1 + 0.003 * math.sin(h)), 150)
+    one = stats.edge(mild, bench, competitors=1)
+    many = stats.edge(mild, bench, competitors=20)
+    assert many["bar_for_strong"] > one["bar_for_strong"]
+
+
+def test_probabilistic_sharpe_is_a_probability():
+    up = [0.001 + 0.002 * ((-1) ** i) for i in range(100)]
+    p = stats.probabilistic_sharpe(up)
+    assert 0.5 < p <= 1.0
+    assert stats.probabilistic_sharpe(up[:10]) is None

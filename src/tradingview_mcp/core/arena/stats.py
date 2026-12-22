@@ -107,3 +107,96 @@ def reliability_note(hours: int, trades: int) -> Optional[str]:
             "from luck. Look again after at least 30 trades and two weeks."
         )
     return None
+
+
+# ── Skill or luck ─────────────────────────────────────────────────────────────
+
+MIN_EDGE_HOURS = 72
+
+
+def _log_returns(values: List[float]) -> List[float]:
+    return [math.log(b / a) for a, b in zip(values, values[1:]) if a > 0 and b > 0]
+
+
+def probabilistic_sharpe(returns: List[float]) -> Optional[float]:
+    """Probability that the true Sharpe ratio is above zero (Bailey and
+    Lopez de Prado), allowing for a short sample, skew and fat tails."""
+    n = len(returns)
+    if n < MIN_EDGE_HOURS:
+        return None
+    mean = sum(returns) / n
+    var = sum((r - mean) ** 2 for r in returns) / (n - 1)
+    if var <= 0:
+        return None
+    sd = math.sqrt(var)
+    sr = mean / sd
+    skew = sum(((r - mean) / sd) ** 3 for r in returns) / n
+    kurt = sum(((r - mean) / sd) ** 4 for r in returns) / n
+    denom = 1 - skew * sr + (kurt - 1) / 4 * sr ** 2
+    if denom <= 0:
+        return None
+    z = sr * math.sqrt(n - 1) / math.sqrt(denom)
+    return 0.5 * (1 + math.erf(z / math.sqrt(2)))
+
+
+def bootstrap_beats(excess: List[float], block: int = 24, draws: int = 2000,
+                    seed: int = 7) -> Optional[float]:
+    """Share of block-bootstrap resamples whose mean excess return is above
+    zero. Blocks of a day keep the hour-to-hour dependence of the series."""
+    import random
+
+    n = len(excess)
+    if n < MIN_EDGE_HOURS:
+        return None
+    rng = random.Random(seed)
+    block = max(1, min(block, n // 3))
+    above = 0
+    for _ in range(draws):
+        total, count = 0.0, 0
+        while count < n:
+            start = rng.randrange(n)
+            for i in range(block):
+                if count >= n:
+                    break
+                total += excess[(start + i) % n]
+                count += 1
+        if total > 0:
+            above += 1
+    return above / draws
+
+
+def edge(agent_series: List[Dict[str, Any]], bench_series: List[Dict[str, Any]],
+         competitors: int = 1) -> Dict[str, Any]:
+    """Evidence that an agent beats holding the benchmark, on matching hours."""
+    bench = {r["hour_ms"]: float(r["equity"]) for r in bench_series}
+    pairs = [(float(r["equity"]), bench[r["hour_ms"]])
+             for r in agent_series if r["hour_ms"] in bench]
+    hours = len(pairs)
+    if hours <= MIN_EDGE_HOURS:
+        return {"hours": hours, "read": f"needs more than {MIN_EDGE_HOURS} hours "
+                                         f"of data, has {hours}"}
+    mine = _log_returns([a for a, _ in pairs])
+    theirs = _log_returns([b for _, b in pairs])
+    excess = [a - b for a, b in zip(mine, theirs)]
+    beats = bootstrap_beats(excess)
+    psr = probabilistic_sharpe(mine)
+    # With several agents, the best of them looks good by chance alone, so
+    # the bar for "strong" rises with the number competing (Bonferroni).
+    strong = 1 - 0.05 / max(1, competitors)
+    if beats is None:
+        read = "not enough data"
+    elif beats >= strong:
+        read = "strong evidence it beats holding BTC"
+    elif beats >= 0.80:
+        read = "some evidence it beats holding BTC, not conclusive"
+    elif beats <= 1 - strong:
+        read = "strong evidence it does worse than holding BTC"
+    else:
+        read = "no evidence either way yet: could be luck"
+    return {
+        "hours": hours,
+        "p_beats_buy_and_hold": round(beats, 3) if beats is not None else None,
+        "p_sharpe_above_zero": round(psr, 3) if psr is not None else None,
+        "bar_for_strong": round(strong, 4),
+        "read": read,
+    }

@@ -243,3 +243,30 @@ def test_an_unfinished_run_blocks_a_second_one_until_it_looks_crashed():
     now = store.now_ms()
     assert runner.due_agents(now + 30 * 60_000) == [], "still running"
     assert len(runner.due_agents(now + 61 * 60_000)) == 1, "crashed: try again"
+
+
+# ── Cost ──────────────────────────────────────────────────────────────────────
+
+def test_a_run_is_priced_and_standings_net_it_out():
+    from tradingview_mcp.core.arena import pricing
+
+    agent, arena = _arena_and_agent()  # claude-opus-5-6: 4 / 20 / 0.20
+    resp = _resp("end_turn", _text("Nothing to do."), tokens=(10_000, 2_000))
+    resp.usage.cache_read_input_tokens = 100_000
+    resp.usage.cache_creation_input_tokens = 8_000
+    out = runner.run_agent(agent, arena, client=FakeClaude(resp))
+    expected = (10_000 * 4 + 2_000 * 20 + 100_000 * 0.20 + 8_000 * 4 * 1.25) / 1e6
+    assert out["estimated_cost_usd"] == pytest.approx(expected)
+    assert pricing.cost_usd("unknown-model", 1, 1) is None
+
+    store.record_equity(arena["id"], agent["id"], store.now_ms(), 10_100)
+    row = service.standings("war")["leaderboard"][0]
+    assert row["runs"] == 1 and row["ai_cost_usd"] == round(expected, 2)
+    assert row["pnl_after_ai_cost"] == pytest.approx(100 - expected, abs=0.01)
+
+
+def test_prices_can_be_overridden(monkeypatch):
+    from tradingview_mcp.core.arena import pricing
+
+    monkeypatch.setenv("TRADINGVIEW_MCP_PRICE_CLAUDE_OPUS_5_6", "1,2,0.1")
+    assert pricing.cost_usd("claude-opus-5-6", 1_000_000, 1_000_000) == 3.0
