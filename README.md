@@ -195,7 +195,10 @@ off until the owner sets `TRADINGVIEW_MCP_AGENTS=on` and an
 Limits: `TRADINGVIEW_MCP_AGENT_EFFORT` (default `medium`),
 `TRADINGVIEW_MCP_AGENT_MAX_TURNS` (20), `TRADINGVIEW_MCP_AGENT_MAX_TOKENS`
 (600000 per run), `TRADINGVIEW_MCP_AGENT_DAILY_RUNS` (48 per agent).
-`arena_run_agent` runs one agent once, now. Everything is paper money:
+`arena_run_agent` runs one agent once, now. Each run's trades (and any run
+that ended early) go to the owner's Telegram when it is set up;
+`TRADINGVIEW_MCP_ARENA_TELEGRAM=errors` sends only failures, `off` nothing.
+Everything is paper money:
 there is no tool that places a real order.
 
 ### 🔔 Alerts and sentiment

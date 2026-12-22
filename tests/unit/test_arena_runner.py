@@ -270,3 +270,47 @@ def test_prices_can_be_overridden(monkeypatch):
 
     monkeypatch.setenv("TRADINGVIEW_MCP_PRICE_CLAUDE_OPUS_5_6", "1,2,0.1")
     assert pricing.cost_usd("claude-opus-5-6", 1_000_000, 1_000_000) == 3.0
+
+
+# ── Telling the owner ─────────────────────────────────────────────────────────
+
+def test_the_owner_hears_about_each_runs_trades(monkeypatch):
+    from tradingview_mcp.core import notify
+
+    monkeypatch.setenv("TRADINGVIEW_MCP_TELEGRAM_TOKEN", "test")
+    monkeypatch.setenv("TRADINGVIEW_MCP_TELEGRAM_CHAT_ID", "1")
+    agent, arena = _arena_and_agent()
+    fake = FakeClaude(
+        _resp("tool_use", _use(1, "paper_trade_open", symbol="BTCUSDT", side="long",
+                               notional=1000, stop_loss=95, note="higher low")),
+        _resp("end_turn", _text("done")),
+    )
+    runner.run_agent(agent, arena, client=fake)
+    texts = [m["text"] for m in notify.pending()]
+    assert len(texts) == 1
+    assert texts[0].startswith("⚔️ bot · war")
+    assert "🟢 long BTCUSDT $1,000" in texts[0] and "higher low" in texts[0]
+
+    quiet = FakeClaude(_resp("end_turn", _text("nothing to do")))
+    runner.run_agent(agent, arena, client=quiet)
+    assert len(notify.pending()) == 1, "a run with no trade sends nothing"
+
+
+def test_errors_only_and_off(monkeypatch):
+    from tradingview_mcp.core import notify
+
+    monkeypatch.setenv("TRADINGVIEW_MCP_TELEGRAM_TOKEN", "test")
+    monkeypatch.setenv("TRADINGVIEW_MCP_TELEGRAM_CHAT_ID", "1")
+    monkeypatch.setenv("TRADINGVIEW_MCP_ARENA_TELEGRAM", "errors")
+    agent, arena = _arena_and_agent()
+    runner.run_agent(agent, arena, client=FakeClaude(
+        _resp("tool_use", _use(1, "paper_trade_open", symbol="BTCUSDT", side="long",
+                               notional=1000, stop_loss=95)),
+        _resp("end_turn", _text("ok"))))
+    assert notify.pending() == []
+    runner.run_agent(agent, arena, client=FakeClaude(_resp("max_tokens", _text("…"))))
+    assert "run ended early" in notify.pending()[0]["text"]
+
+    monkeypatch.setenv("TRADINGVIEW_MCP_ARENA_TELEGRAM", "off")
+    runner.run_agent(agent, arena, client=FakeClaude(_resp("max_tokens", _text("…"))))
+    assert len(notify.pending()) == 1

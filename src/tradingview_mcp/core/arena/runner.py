@@ -272,6 +272,10 @@ def run_agent(agent: Dict[str, Any], arena: Dict[str, Any],
                      cost_usd=cost,
                      tool_calls=totals["tool_calls"],
                      summary=(summary or "")[:2000] or None, error=error)
+    try:
+        _tell_owner(agent, arena, run_id, error)
+    except Exception as exc:  # noqa: BLE001 - a message must never break a run
+        _note(f"telegram note failed: {type(exc).__name__}: {exc}")
     _note(f"{arena['name']}/{agent['name']}: {totals['tool_calls']} tool calls, "
           f"{totals['input_tokens'] + totals['output_tokens']} tokens"
           + (f", {error}" if error else ""))
@@ -282,6 +286,83 @@ def run_agent(agent: Dict[str, Any], arena: Dict[str, Any],
             "tool_calls": totals["tool_calls"],
             "estimated_cost_usd": cost,
             "summary": summary, "error": error}
+
+
+# ── Telling the owner ─────────────────────────────────────────────────────────
+
+def _run_trades(space: str, since_ms: int,
+                closed_since_ms: Optional[int] = None) -> Dict[str, List[Dict[str, Any]]]:
+    """Opened during this run; closed since the previous run ended, so a stop
+    that filled between runs is reported too, once."""
+    closed_since_ms = since_ms if closed_since_ms is None else closed_since_ms
+
+    def read() -> Dict[str, List[Dict[str, Any]]]:
+        from tradingview_mcp.core.services import paper_store
+
+        spaces.CURRENT.set(space)
+        paper_store.select_wallet(None)
+        if paper_store.get_wallet() is None:
+            return {"opened": [], "closed": []}
+        rows = paper_store.list_positions()
+        return {
+            "opened": [p for p in rows if p["opened_ms"] >= since_ms],
+            "closed": [p for p in rows if (p.get("closed_ms") or 0) >= closed_since_ms],
+        }
+    return contextvars.Context().run(read)
+
+
+def owner_message(agent: Dict[str, Any], arena: Dict[str, Any],
+                  trades: Dict[str, List[Dict[str, Any]]],
+                  error: Optional[str]) -> Optional[str]:
+    """What the owner hears about one run: its trades and any error. None
+    when the run did nothing worth a message."""
+    from tradingview_mcp.core.notify import _px
+
+    lines = []
+    for p in trades["opened"]:
+        lines.append(
+            f"🟢 {p['side']} {p['symbol']} ${p['notional']:,.0f}"
+            + (f" x{p['leverage']:g}" if (p.get("leverage") or 1) != 1 else "")
+            + f" at {_px(p['entry_price'])}"
+            + (f", stop {_px(p['stop_loss'])}" if p.get("stop_loss") else "")
+            + (f", target {_px(p['take_profit'])}" if p.get("take_profit") else "")
+            + (f"\n   “{p['note'][:200]}”" if p.get("note") else ""))
+    for p in trades["closed"]:
+        pnl = p.get("realised_pnl")
+        lines.append(
+            f"{'✅' if (pnl or 0) >= 0 else '🔴'} closed {p['side']} {p['symbol']}"
+            + (f" at {_px(p['exit_price'])}" if p.get("exit_price") else "")
+            + (f": {pnl:+,.2f}" if pnl is not None else "")
+            + (f" ({p['close_reason']})" if p.get("close_reason") else ""))
+    if error:
+        lines.append(f"⚠️ run ended early: {error[:200]}")
+    if not lines:
+        return None
+    return f"⚔️ {agent['name']} · {arena.get('title') or arena['name']}\n" + "\n".join(lines)
+
+
+def _tell_owner(agent: Dict[str, Any], arena: Dict[str, Any], run_id: int,
+                error: Optional[str]) -> None:
+    """Queue the run's trades for the owner's Telegram. Off with
+    TRADINGVIEW_MCP_ARENA_TELEGRAM=off; 'errors' sends only failures."""
+    mode = os.environ.get("TRADINGVIEW_MCP_ARENA_TELEGRAM", "trades").strip().lower()
+    if mode in ("off", "no", "0", "false"):
+        return
+    from tradingview_mcp.core import notify
+
+    runs = store.list_runs(agent["id"], 5)
+    run = next((r for r in runs if r["id"] == run_id), None)
+    since = run["started_ms"] if run else store.now_ms()
+    before = next((r for r in runs if r["id"] < run_id and r.get("finished_ms")), None)
+    trades = ({"opened": [], "closed": []} if mode == "errors"
+              else _run_trades(agent["space"], since,
+                               before["finished_ms"] if before else since))
+    text = owner_message(agent, arena, trades, error)
+    if text:
+        def queue() -> None:
+            spaces.CURRENT.set(None)
+            notify.record(f"arena-run-{agent['id']}-{run_id}", text)
+        contextvars.Context().run(queue)
 
 
 # ── Schedule ──────────────────────────────────────────────────────────────────
