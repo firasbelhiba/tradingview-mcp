@@ -58,6 +58,8 @@ class ErrorCode(str, Enum):
     # This server refusing work, as opposed to an upstream refusing it.
     RATE_LIMITED = "RATE_LIMITED"
     LIMIT_REACHED = "LIMIT_REACHED"
+    # An arena's competition rules refused a trade (see core/arena/rules.py).
+    ARENA_RULE = "ARENA_RULE"
     DEPENDENCY_MISSING = "DEPENDENCY_MISSING"
     INTERNAL_ERROR = "INTERNAL_ERROR"
 

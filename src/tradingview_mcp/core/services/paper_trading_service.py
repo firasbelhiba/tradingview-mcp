@@ -103,6 +103,11 @@ def _use_wallet(name):
     Returns an error envelope on a bad name and None on success, so callers
     read `if error: return error` exactly as they do for a missing wallet.
     """
+    from tradingview_mcp.core.arena import rules as arena_rules
+
+    refused = arena_rules.check_wallet(name)
+    if refused:
+        return refused
     try:
         store.select_wallet(name)
     except store.BadWalletName as exc:
@@ -143,7 +148,9 @@ def reset_wallet(balance: float, currency: str = "USDT",
     """
     # Before anything reads or writes: a name settled after the first
     # database touch would already have created the wrong file.
-    error = _use_wallet(wallet)
+    from tradingview_mcp.core.arena import rules as arena_rules
+
+    error = _use_wallet(wallet) or arena_rules.check_reset()
     if error:
         return error
     # A wallet is a file. Without a ceiling, a loop over wallet names is
@@ -516,6 +523,13 @@ def open_trade(symbol: str, side: str, notional: float,
                 f"A short's target must be below entry: target {take_profit} vs "
                 f"price {price}",
             )
+
+    from tradingview_mcp.core.arena import rules as arena_rules
+
+    refused = arena_rules.check_open(symbol, side, notional, market, leverage,
+                                     stop_loss, price)
+    if refused:
+        return refused
 
     opened_ms = store.now_ms()
     from datetime import datetime, timezone

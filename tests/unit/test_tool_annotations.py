@@ -33,6 +33,11 @@ _STATEFUL_TOOLS = {
     "paper_order_place": "writes a resting order row and holds its margin",
     "paper_order_cancel": "takes a resting order off the book",
     "paper_copy_trader": "opens simulated positions mirroring a lead trader",
+    "arena_create": "writes an arena row (owner only)",
+    "arena_add_agent": "creates an agent's space and funded wallet (owner only)",
+    "arena_stop": "ends an arena and records its final values (owner only)",
+    "arena_retire_agent": "stops an agent opening trades (owner only)",
+    "journal_write": "appends a note to this link's own journal",
 }
 
 
@@ -88,7 +93,7 @@ def test_every_tool_explicitly_declares_destructiveness():
         if t.annotations and sdk.field(t.annotations, "destructiveHint") is True
     }
     assert destructive <= {"alert_manage", "paper_wallet_reset",
-                           "paper_order_cancel"}, (
+                           "paper_order_cancel", "arena_stop"}, (
         f"unexpected tools declaring destructiveHint=True: {sorted(destructive)}"
     )
 

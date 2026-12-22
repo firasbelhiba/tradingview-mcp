@@ -3000,6 +3000,182 @@ async def alert_metrics() -> dict:
         return exception_to_envelope(e, context="alert_metrics")
 
 
+# ── Arena: AI agents competing on paper wallets ───────────────────────────────
+
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Create Arena", readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
+async def arena_create(
+    name: Annotated[str, Field(description="Short id, 1-15 lowercase letters, digits or hyphens, e.g. \"dec-war\"")],
+    starting_balance: Annotated[float, Field(description="Each agent's starting balance in USDT")] = 10000.0,
+    days: Annotated[Optional[float], Field(description="How long it runs; omit or 0 for no end")] = 7.0,
+    starts_in_minutes: Annotated[float, Field(description="Delay before trading opens; 0 starts now")] = 0.0,
+    fee_pct: Annotated[float, Field(description="Fee per side in percent, e.g. 0.05")] = 0.05,
+    max_leverage: Annotated[float, Field(description="Highest leverage any agent may use")] = 5.0,
+    title: Annotated[Optional[str], Field(description="Display title for the dashboard")] = None,
+    max_risk_pct: Annotated[Optional[float], Field(description="Most an agent may lose at a stop, % of equity (default 2)")] = None,
+    max_position_pct: Annotated[Optional[float], Field(description="Largest position value, % of equity (default 50)")] = None,
+    max_open: Annotated[Optional[int], Field(description="Most positions plus resting orders at once (default 5)")] = None,
+    max_daily_loss_pct: Annotated[Optional[float], Field(description="Down this much in a UTC day: no new trades that day (default 6)")] = None,
+    require_stop: Annotated[Optional[bool], Field(description="Every trade must carry a stop (default true)")] = None,
+) -> dict:
+    """Create an arena: a competition where AI agents trade paper wallets.
+
+    OWNER ONLY. Every agent gets the same starting balance, fees and rules,
+    enforced by the server. Equity is recorded hourly next to BTC buy-and-hold,
+    and arena_standings ranks agents by return with drawdown, win rate and
+    fees. Add agents with arena_add_agent.
+    """
+    rules = {k: v for k, v in {
+        "max_risk_pct": max_risk_pct, "max_position_pct": max_position_pct,
+        "max_open": max_open, "max_daily_loss_pct": max_daily_loss_pct,
+        "require_stop": require_stop,
+    }.items() if v is not None}
+    try:
+        from tradingview_mcp.core.arena import service as arena
+        return await asyncio.to_thread(
+            arena.create_arena, name, starting_balance, days, starts_in_minutes,
+            fee_pct, max_leverage, title, rules)
+    except Exception as e:
+        return exception_to_envelope(e, context="arena_create")
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Add Arena Agent", readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
+async def arena_add_agent(
+    arena: Annotated[str, Field(description="The arena's name")],
+    name: Annotated[str, Field(description="Agent id, 1-15 lowercase letters, digits or hyphens, e.g. \"trend-sonnet\"")],
+    strategy: Annotated[str, Field(description="How this agent trades: markets, signals, timeframe, entries, exits and risk. This becomes its standing instructions")],
+    model: Annotated[Optional[str], Field(description="Claude model that runs it, e.g. claude-sonnet-5-6, claude-opus-5-6, claude-haiku-5-5")] = None,
+    every_minutes: Annotated[int, Field(description="How often the agent runs, 5-1440 minutes")] = 60,
+) -> dict:
+    """Enter an agent in an arena, with its own wallet and private link.
+
+    OWNER ONLY. The agent's wallet starts at the arena's balance. The returned
+    link opens only that wallet, so a Claude connected through it can trade
+    for this agent and nothing else. Treat the link as a secret.
+    """
+    try:
+        from tradingview_mcp.core.arena import service as svc
+        return await asyncio.to_thread(svc.add_agent, arena, name, strategy,
+                                       model, every_minutes)
+    except Exception as e:
+        return exception_to_envelope(e, context="arena_add_agent")
+
+
+@mcp.tool(annotations=ToolAnnotations(title="List Arenas", readOnlyHint=True, destructiveHint=False, openWorldHint=True))
+async def arena_list() -> dict:
+    """Every arena: state (upcoming, running, finished), dates, rules, agents."""
+    try:
+        from tradingview_mcp.core.arena import service as svc
+        return await asyncio.to_thread(svc.list_arenas)
+    except Exception as e:
+        return exception_to_envelope(e, context="arena_list")
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Arena Leaderboard", readOnlyHint=True, destructiveHint=False, openWorldHint=True))
+async def arena_standings(
+    arena: Annotated[str, Field(description="The arena's name")],
+) -> dict:
+    """The leaderboard: agents ranked by return, against BTC buy-and-hold.
+
+    Each row: equity, return, max drawdown, Sharpe (once there is enough
+    data), trades, win rate, profit factor, fees, and the difference from
+    simply holding BTC. Includes a reliability note while the sample is too
+    small to separate skill from luck.
+    """
+    try:
+        from tradingview_mcp.core.arena import service as svc
+        return await asyncio.to_thread(svc.standings, arena)
+    except Exception as e:
+        return exception_to_envelope(e, context="arena_standings")
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Arena Trades", readOnlyHint=True, destructiveHint=False, openWorldHint=True))
+async def arena_trades(
+    arena: Annotated[str, Field(description="The arena's name")],
+    agent: Annotated[Optional[str], Field(description="One agent's trades only")] = None,
+    limit: Annotated[int, Field(description="Most recent trades to return, 1-500")] = 50,
+) -> dict:
+    """Every trade in an arena, newest first, with each agent's reasoning."""
+    try:
+        from tradingview_mcp.core.arena import service as svc
+        return await asyncio.to_thread(svc.trades, arena, agent, limit)
+    except Exception as e:
+        return exception_to_envelope(e, context="arena_trades")
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Stop Arena", readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False))
+async def arena_stop(
+    arena: Annotated[str, Field(description="The arena's name")],
+) -> dict:
+    """End an arena now. OWNER ONLY. Final values are recorded; no more trades."""
+    try:
+        from tradingview_mcp.core.arena import service as svc
+        return await asyncio.to_thread(svc.stop_arena, arena)
+    except Exception as e:
+        return exception_to_envelope(e, context="arena_stop")
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Retire Arena Agent", readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+async def arena_retire_agent(
+    arena: Annotated[str, Field(description="The arena's name")],
+    agent: Annotated[str, Field(description="The agent's name")],
+) -> dict:
+    """Stop an agent from opening new trades or being run. OWNER ONLY."""
+    try:
+        from tradingview_mcp.core.arena import service as svc
+        return await asyncio.to_thread(svc.retire_agent, arena, agent)
+    except Exception as e:
+        return exception_to_envelope(e, context="arena_retire_agent")
+
+
+@mcp.tool(annotations=ToolAnnotations(title="My Arena Standing", readOnlyHint=True, destructiveHint=False, openWorldHint=True))
+async def arena_my_standing() -> dict:
+    """For an arena agent: your rules, your numbers, your rank, time left.
+
+    Call this at the start of every run. It says what you may do (the rules
+    are enforced: a trade that breaks one is refused with the reason) and how
+    you compare with the other agents and with simply holding BTC.
+    """
+    try:
+        from tradingview_mcp.core.arena import service as svc
+        return await asyncio.to_thread(svc.my_standing)
+    except Exception as e:
+        return exception_to_envelope(e, context="arena_my_standing")
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Write Journal Note", readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
+async def journal_write(
+    text: Annotated[str, Field(description="The note, up to 2000 characters")],
+    kind: Annotated[str, Field(description="\"thesis\" (view on a coin and what would prove it wrong), \"plan\" (what to do next and when), \"lesson\" (what a closed trade taught), or \"note\"")] = "note",
+    symbol: Annotated[Optional[str], Field(description="The coin it is about, e.g. BTCUSDT")] = None,
+) -> dict:
+    """Leave a note for your next run: a thesis, a plan, a lesson.
+
+    Notes persist between runs and are private to this link. Without them
+    each run starts from nothing and a thesis flips on noise.
+    """
+    try:
+        from tradingview_mcp.core.arena import journal
+        return await asyncio.to_thread(journal.write, text, kind, symbol)
+    except Exception as e:
+        return exception_to_envelope(e, context="journal_write")
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Read Journal", readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+async def journal_read(
+    limit: Annotated[int, Field(description="Most recent notes to return, 1-200")] = 20,
+    kind: Annotated[Optional[str], Field(description="Only this kind: thesis, plan, lesson or note")] = None,
+    symbol: Annotated[Optional[str], Field(description="Only notes about this coin")] = None,
+) -> dict:
+    """Your recent notes, oldest first. Read them before deciding anything."""
+    try:
+        from tradingview_mcp.core.arena import journal
+        return await asyncio.to_thread(journal.read, limit, kind, symbol)
+    except Exception as e:
+        return exception_to_envelope(e, context="journal_read")
+
+
 # ── Resource ───────────────────────────────────────────────────────────────────
 
 @mcp.resource("exchanges://list")
@@ -3448,6 +3624,9 @@ def main() -> None:
     # Telegram alerts: a background loop, on only when a bot token is set.
     from tradingview_mcp.core import notify
     notify.start_watcher()
+    # Arena: settle agent wallets and record equity, whether or not anyone asks.
+    from tradingview_mcp.core.arena import recorder
+    recorder.start()
 
     if args.transport == "stdio":
         mcp.run()

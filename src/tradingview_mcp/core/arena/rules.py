@@ -1,0 +1,208 @@
+"""
+Arena rules — the risk guards an agent cannot argue with.
+
+The paper wallet calls in here before it opens a position, places an order,
+resets a wallet or picks a wallet by name. Outside an arena agent's space
+every check returns None and nothing changes, so the owner's and friends'
+wallets behave exactly as before.
+
+Inside one, the arena's rules apply:
+
+  * trading only while the arena runs, and only in the agent's one wallet;
+  * no reset, so a loss cannot be wiped and the start replayed;
+  * a stop on every position and order (``require_stop``);
+  * the loss at that stop within ``max_risk_pct`` of equity;
+  * the position's value within ``max_position_pct`` of equity;
+  * leverage within the arena's maximum;
+  * at most ``max_open`` positions plus resting orders;
+  * no new trade once the day's loss passes ``max_daily_loss_pct``.
+
+Each refusal says which rule, the numbers, and what would be allowed, so an
+agent can correct the trade rather than guess.
+"""
+from __future__ import annotations
+
+from typing import Any, Dict, Optional, Tuple
+
+from tradingview_mcp.core import spaces
+from tradingview_mcp.core.arena import store
+from tradingview_mcp.core.errors import ErrorCode, make_error
+
+
+def current() -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """``(agent, arena)`` for the space this call runs in, or ``(None, None)``."""
+    try:
+        agent = store.agent_by_space(spaces.CURRENT.get())
+    except Exception:  # noqa: BLE001 - an unreadable arena must not stop trading
+        return None, None
+    if agent is None:
+        return None, None
+    return agent, store.get_arena(agent["arena_id"])
+
+
+def _refuse(rule: str, message: str, **extra: Any) -> dict:
+    return make_error(ErrorCode.ARENA_RULE, message, rule=rule,
+                      retryable=False, **extra)
+
+
+def check_wallet(name: Optional[str]) -> Optional[dict]:
+    """An arena agent has one wallet, the default one."""
+    agent, _ = current()
+    if agent is None:
+        return None
+    if name is None or str(name).strip().lower() in ("", "main"):
+        return None
+    return _refuse(
+        "one_wallet",
+        "In an arena each agent trades one wallet, the default one. Leave "
+        "out the wallet name.",
+        wallet=name,
+    )
+
+
+def check_reset() -> Optional[dict]:
+    agent, arena = current()
+    if agent is None:
+        return None
+    return _refuse(
+        "no_reset",
+        f"Agents in arena {arena['name']!r} cannot reset their wallet: the "
+        "starting balance is set by the arena and a loss stays on the record.",
+    )
+
+
+def wallet_equity() -> Optional[float]:
+    """The current wallet's equity at live marks, or None if unreadable."""
+    from tradingview_mcp.core.services import paper_pricing as px
+    from tradingview_mcp.core.services import paper_store as wallet_store
+
+    wallet = wallet_store.get_wallet()
+    if not wallet:
+        return None
+    equity = wallet["cash"]
+    for position in wallet_store.list_positions(wallet_store.OPEN):
+        equity += position["margin"]
+        try:
+            mark, _ = px.mark_price(position["symbol"], position["market"])
+        except Exception:  # noqa: BLE001
+            continue  # unmarked: counted at its margin
+        equity += px.position_pnl(position["side"], position["entry_price"],
+                                  mark, position["quantity"])
+    for order in wallet_store.list_orders(wallet_store.PENDING):
+        equity += order["margin_held"]
+    return equity
+
+
+def day_start_equity(agent: Dict[str, Any], arena: Dict[str, Any]) -> float:
+    """Equity at the first record of today (UTC), else the starting balance."""
+    now = store.now_ms()
+    day_start = now - now % 86_400_000
+    for row in store.equity_series(arena["id"], agent["id"]):
+        if row["hour_ms"] >= day_start:
+            return float(row["equity"])
+    return float(arena["starting_balance"])
+
+
+def check_open(symbol: str, side: str, notional: float, market: str,
+               leverage: float, stop_loss: Optional[float],
+               entry_price: Optional[float], kind: str = "position") -> Optional[dict]:
+    """Refuse a new position or order that breaks the arena's rules."""
+    agent, arena = current()
+    if agent is None:
+        return None
+    if arena is None:
+        return _refuse("arena_missing", "This agent's arena no longer exists.")
+    if agent.get("retired_ms"):
+        return _refuse("retired", f"Agent {agent['name']!r} has been retired "
+                       "from the arena and cannot open trades.")
+
+    state = store.arena_state(arena)
+    if state == "upcoming":
+        return _refuse(
+            "not_started",
+            f"Arena {arena['name']!r} starts at {store.iso(arena['starts_ms'])}; "
+            "no trading before then.",
+            starts_at=store.iso(arena["starts_ms"]),
+        )
+    if state == "finished":
+        return _refuse(
+            "finished",
+            f"Arena {arena['name']!r} is over "
+            f"({store.iso(store.arena_end_ms(arena))}); the results are final.",
+        )
+
+    rules = {**store.DEFAULT_RULES, **(arena.get("rules") or {})}
+    what = "order" if kind == "order" else "position"
+
+    if leverage and leverage > arena["max_leverage"]:
+        return _refuse(
+            "max_leverage",
+            f"Leverage {leverage:g}x is over the arena's maximum of "
+            f"{arena['max_leverage']:g}x.",
+            max_leverage=arena["max_leverage"],
+        )
+
+    if rules.get("require_stop") and stop_loss is None:
+        return _refuse(
+            "require_stop",
+            f"Every {what} in arena {arena['name']!r} needs a stop_loss. Decide "
+            "where the idea is wrong and put the stop there.",
+        )
+
+    from tradingview_mcp.core.services import paper_store as wallet_store
+
+    open_now = (len(wallet_store.list_positions(wallet_store.OPEN))
+                + len(wallet_store.list_orders(wallet_store.PENDING)))
+    if open_now >= int(rules["max_open"]):
+        return _refuse(
+            "max_open",
+            f"{open_now} positions and orders are already open; the arena "
+            f"allows {int(rules['max_open'])}. Close or cancel one first.",
+            open_now=open_now, max_open=int(rules["max_open"]),
+        )
+
+    equity = wallet_equity()
+    if equity is None or equity <= 0:
+        return _refuse("no_equity", "The wallet has nothing left to trade with.")
+
+    start = day_start_equity(agent, arena)
+    if start > 0:
+        day_loss_pct = (start - equity) / start * 100
+        if day_loss_pct >= float(rules["max_daily_loss_pct"]):
+            return _refuse(
+                "max_daily_loss",
+                f"Down {day_loss_pct:.1f}% today (from {start:,.2f} to "
+                f"{equity:,.2f}); the arena stops new trades at "
+                f"{float(rules['max_daily_loss_pct']):g}% for the rest of the "
+                "UTC day. Existing positions keep their stops.",
+                day_loss_pct=round(day_loss_pct, 2),
+            )
+
+    max_notional = equity * float(rules["max_position_pct"]) / 100
+    if notional > max_notional * 1.0001:
+        return _refuse(
+            "max_position",
+            f"A {notional:,.2f} {what} is "
+            f"{notional / equity * 100:.1f}% of equity ({equity:,.2f}); the "
+            f"arena allows {float(rules['max_position_pct']):g}%, so at most "
+            f"{max_notional:,.2f}.",
+            max_notional=round(max_notional, 2),
+        )
+
+    if stop_loss is not None and entry_price:
+        distance = abs(entry_price - float(stop_loss)) / entry_price
+        risk = notional * distance
+        max_risk = equity * float(rules["max_risk_pct"]) / 100
+        if risk > max_risk * 1.0001:
+            allowed = max_risk / distance if distance else 0.0
+            return _refuse(
+                "max_risk",
+                f"With the stop {distance * 100:.2f}% from entry, this {what} "
+                f"loses {risk:,.2f} at the stop, "
+                f"{risk / equity * 100:.2f}% of equity; the arena allows "
+                f"{float(rules['max_risk_pct']):g}% ({max_risk:,.2f}). Either "
+                f"size it at most {allowed:,.2f} or move the stop closer.",
+                risk_at_stop=round(risk, 2), max_risk=round(max_risk, 2),
+                max_notional_for_this_stop=round(allowed, 2),
+            )
+    return None

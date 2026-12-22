@@ -229,6 +229,13 @@ def place_order(symbol: str, side: str, notional: float, limit_price: float,
                 f"{take_profit} vs limit {limit_price}",
             )
 
+    from tradingview_mcp.core.arena import rules as arena_rules
+
+    refused = arena_rules.check_open(symbol, side, notional, market, leverage,
+                                     stop_loss, limit_price, kind="order")
+    if refused:
+        return refused
+
     resting = len(store.list_orders(store.PENDING))
     if resting >= limits.MAX_PENDING_ORDERS:
         return make_error(

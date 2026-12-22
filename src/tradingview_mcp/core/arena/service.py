@@ -1,0 +1,399 @@
+"""
+Arena operations: create a competition, enter agents, read the standings.
+
+Creating and changing arenas is the owner's alone: a friend's space or an
+agent's own space gets a refusal, because an agent able to change its arena
+could change its rules or its rivals' balances.
+"""
+from __future__ import annotations
+
+import contextvars
+from typing import Any, Dict, List, Optional
+
+from tradingview_mcp.core import spaces
+from tradingview_mcp.core.arena import stats, store
+from tradingview_mcp.core.errors import ErrorCode, make_error
+
+_DEFAULT_MODEL = "claude-sonnet-5-6"
+_ALLOWED_RULES = set(store.DEFAULT_RULES)
+
+
+def _owner_only(action: str) -> Optional[dict]:
+    if spaces.CURRENT.get() is None:
+        return None
+    return make_error(
+        ErrorCode.INVALID_PARAMETER,
+        f"Only the server's owner can {action}. This link belongs to a "
+        "friend or to an arena agent.",
+        retryable=False,
+    )
+
+
+def space_name(arena: str, agent: str) -> str:
+    return f"ar-{arena}-{agent}"[:32]
+
+
+def in_space(space: Optional[str], fn, *args, **kwargs):
+    """Run ``fn`` as if called through ``space``'s own link."""
+    def run():
+        spaces.CURRENT.set(space)
+        return fn(*args, **kwargs)
+    return contextvars.Context().run(run)
+
+
+# ── Create ────────────────────────────────────────────────────────────────────
+
+def create_arena(name: str, starting_balance: float = 10_000.0,
+                 days: Optional[float] = 7.0, starts_in_minutes: float = 0.0,
+                 fee_pct: float = 0.05, max_leverage: float = 5.0,
+                 title: Optional[str] = None,
+                 rules: Optional[Dict[str, Any]] = None) -> dict:
+    refused = _owner_only("create an arena")
+    if refused:
+        return refused
+    name = (name or "").strip().lower()
+    if not store.NAME_RE.match(name):
+        return make_error(
+            ErrorCode.INVALID_PARAMETER,
+            "An arena name is 1-15 characters: lowercase letters, digits and "
+            "hyphens, starting with a letter or digit, e.g. 'dec-war'.",
+            name=name,
+        )
+    if store.get_arena(name):
+        return make_error(ErrorCode.INVALID_PARAMETER,
+                          f"An arena called {name!r} already exists.", name=name)
+    try:
+        starting_balance = float(starting_balance)
+        fee_pct = float(fee_pct)
+        max_leverage = float(max_leverage)
+        starts_in_minutes = float(starts_in_minutes or 0)
+        days = None if days in (None, 0, "") else float(days)
+    except (TypeError, ValueError):
+        return make_error(ErrorCode.INVALID_PARAMETER,
+                          "starting_balance, days, fee_pct, max_leverage and "
+                          "starts_in_minutes must be numbers")
+    if not 100 <= starting_balance <= 10_000_000:
+        return make_error(ErrorCode.INVALID_PARAMETER,
+                          "starting_balance must be 100 to 10,000,000")
+    if not 0 <= fee_pct <= 1:
+        return make_error(ErrorCode.INVALID_PARAMETER, "fee_pct must be 0 to 1")
+    if not 1 <= max_leverage <= 50:
+        return make_error(ErrorCode.INVALID_PARAMETER,
+                          "max_leverage must be 1 to 50")
+    if days is not None and not 0.04 <= days <= 366:
+        return make_error(ErrorCode.INVALID_PARAMETER,
+                          "days must be about an hour (0.04) to 366, or omitted "
+                          "for no end")
+    merged = dict(store.DEFAULT_RULES)
+    for key, value in (rules or {}).items():
+        if key not in _ALLOWED_RULES:
+            return make_error(
+                ErrorCode.INVALID_PARAMETER,
+                f"Unknown rule {key!r}. Rules: {', '.join(sorted(_ALLOWED_RULES))}",
+            )
+        merged[key] = bool(value) if key == "require_stop" else float(value)
+
+    starts_ms = store.now_ms() + int(starts_in_minutes * 60_000)
+    ends_ms = None if days is None else starts_ms + int(days * 86_400_000)
+    arena = store.add_arena(name, title, starts_ms, ends_ms, starting_balance,
+                            fee_pct, max_leverage, merged)
+    return {
+        "created": describe_arena(arena),
+        "next": "Add agents with arena_add_agent; each gets its own wallet "
+                "and private link.",
+    }
+
+
+def add_agent(arena: str, name: str, strategy: str,
+              model: Optional[str] = None, every_minutes: int = 60) -> dict:
+    """Enter an agent: a private space with one wallet at the arena's balance."""
+    refused = _owner_only("add agents")
+    if refused:
+        return refused
+    record = store.get_arena((arena or "").strip().lower())
+    if not record:
+        return make_error(ErrorCode.RECORD_NOT_FOUND, f"No arena {arena!r}.",
+                          retryable=False)
+    if store.arena_state(record) == "finished":
+        return make_error(ErrorCode.INVALID_PARAMETER,
+                          f"Arena {record['name']!r} is over.")
+    name = (name or "").strip().lower()
+    if not store.NAME_RE.match(name):
+        return make_error(
+            ErrorCode.INVALID_PARAMETER,
+            "An agent name is 1-15 characters: lowercase letters, digits and "
+            "hyphens, e.g. 'trend-sonnet'.",
+        )
+    if store.agent_by_name(record["id"], name):
+        return make_error(ErrorCode.INVALID_PARAMETER,
+                          f"Arena {record['name']!r} already has {name!r}.")
+    if not (strategy or "").strip():
+        return make_error(ErrorCode.INVALID_PARAMETER,
+                          "Give the agent a strategy: what it trades, when, "
+                          "and how it manages risk.")
+    try:
+        every_minutes = int(every_minutes)
+    except (TypeError, ValueError):
+        every_minutes = 60
+    every_minutes = max(5, min(every_minutes, 1440))
+
+    space = space_name(record["name"], name)
+    key = spaces.add(space)
+    agent = store.add_agent(record["id"], name, space, model or _DEFAULT_MODEL,
+                            strategy.strip(), every_minutes)
+
+    # The wallet is made as the owner would make it, before the guards know
+    # the space is an agent's: the rules forbid an agent from resetting.
+    def make_wallet():
+        spaces.CURRENT.set(space)
+        from tradingview_mcp.core.services import paper_store
+        paper_store.select_wallet(None)
+        paper_store.reset_wallet(record["starting_balance"], record["currency"],
+                                 record["fee_pct"], record["max_leverage"],
+                                 note=f"arena {record['name']} / {name}")
+    contextvars.Context().run(make_wallet)
+
+    return {
+        "agent": describe_agent(agent),
+        "link_suffix": spaces.link_suffix(key),
+        "link_note": (
+            "This link opens ONLY this agent's wallet. Append it to the "
+            "server's base address (in place of /mcp) to connect a Claude to "
+            "it. Treat it as a secret: whoever has it trades for this agent."
+        ),
+    }
+
+
+def stop_arena(arena: str) -> dict:
+    refused = _owner_only("stop an arena")
+    if refused:
+        return refused
+    record = store.get_arena((arena or "").strip().lower())
+    if not record:
+        return make_error(ErrorCode.RECORD_NOT_FOUND, f"No arena {arena!r}.")
+    if store.arena_state(record) == "finished":
+        return {"already_finished": describe_arena(record)}
+    from tradingview_mcp.core.arena import recorder
+
+    stopped = store.now_ms()
+    store.update_arena(record["id"], stopped_ms=stopped)
+    final = store.get_arena(record["id"])
+    recorder.record_arena(final, stopped)  # the final values, at the end
+    return {"stopped": describe_arena(final),
+            "final": standings(final["name"]).get("leaderboard")}
+
+
+def retire_agent(arena: str, agent: str) -> dict:
+    refused = _owner_only("retire agents")
+    if refused:
+        return refused
+    record = store.get_arena((arena or "").strip().lower())
+    found = record and store.agent_by_name(record["id"], (agent or "").lower())
+    if not found:
+        return make_error(ErrorCode.RECORD_NOT_FOUND,
+                          f"No agent {agent!r} in arena {arena!r}.")
+    store.update_agent(found["id"], retired_ms=store.now_ms())
+    return {"retired": describe_agent(store.get_agent(found["id"])),
+            "note": "It keeps its positions and place on the board; it opens "
+                    "nothing new and is no longer run."}
+
+
+# ── Read ──────────────────────────────────────────────────────────────────────
+
+def describe_arena(arena: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "name": arena["name"],
+        "title": arena.get("title"),
+        "state": store.arena_state(arena),
+        "starts_at": store.iso(arena["starts_ms"]),
+        "ends_at": store.iso(store.arena_end_ms(arena)),
+        "starting_balance": arena["starting_balance"],
+        "currency": arena["currency"],
+        "fee_pct_per_side": arena["fee_pct"],
+        "max_leverage": arena["max_leverage"],
+        "rules": {**store.DEFAULT_RULES, **(arena.get("rules") or {})},
+        "benchmark": f"{arena['benchmark']} buy and hold",
+    }
+
+
+def describe_agent(agent: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "name": agent["name"],
+        "model": agent.get("model"),
+        "strategy": agent.get("strategy"),
+        "runs_every_minutes": agent.get("every_minutes"),
+        "retired": bool(agent.get("retired_ms")),
+    }
+
+
+def list_arenas() -> dict:
+    arenas = store.list_arenas() if store.db_path().exists() else []
+    return {
+        "arenas": [
+            {**describe_arena(a),
+             "agents": len(store.list_agents(a["id"]))}
+            for a in arenas
+        ],
+        "count": len(arenas),
+    }
+
+
+def _closed_positions(space: str) -> List[Dict[str, Any]]:
+    from tradingview_mcp.core.services import paper_store
+
+    def read():
+        paper_store.select_wallet(None)
+        if not paper_store.db_path(None).exists():
+            return []
+        return paper_store.list_positions(paper_store.CLOSED)
+    return in_space(space, read)
+
+
+def _all_positions(space: str) -> List[Dict[str, Any]]:
+    from tradingview_mcp.core.services import paper_store
+
+    def read():
+        paper_store.select_wallet(None)
+        if not paper_store.db_path(None).exists():
+            return []
+        return paper_store.list_positions(None)
+    return in_space(space, read)
+
+
+def standings(arena: str) -> dict:
+    """The leaderboard: every agent ranked by return, with what it cost."""
+    record = store.get_arena((arena or "").strip().lower()) if store.db_path().exists() else None
+    if not record:
+        return make_error(ErrorCode.RECORD_NOT_FOUND, f"No arena {arena!r}.",
+                          retryable=False)
+    start = float(record["starting_balance"])
+    rows = []
+    for agent in store.list_agents(record["id"]):
+        series = store.equity_series(record["id"], agent["id"])
+        values = [float(r["equity"]) for r in series]
+        equity = values[-1] if values else start
+        closed = _closed_positions(agent["space"])
+        trades = stats.trade_stats(closed)
+        last = store.last_run(agent["id"])
+        rows.append({
+            "agent": agent["name"],
+            "model": agent.get("model"),
+            "equity": round(equity, 2),
+            "return_pct": round(stats.total_return_pct(start, equity) or 0.0, 2),
+            "max_drawdown_pct": round(stats.max_drawdown_pct([start, *values]), 2),
+            "sharpe": (round(s, 2) if (s := stats.sharpe(values)) is not None else None),
+            "open_positions": series[-1]["open_count"] if series else 0,
+            **{k: trades[k] for k in ("trades", "win_rate_pct", "profit_factor",
+                                      "fees_paid", "best", "worst")},
+            "last_run_at": store.iso(last["started_ms"]) if last else None,
+            "retired": bool(agent.get("retired_ms")),
+        })
+    rows.sort(key=lambda r: (-r["return_pct"], r["max_drawdown_pct"]))
+    for rank, row in enumerate(rows, 1):
+        row["rank"] = rank
+
+    bench = store.equity_series(record["id"], 0)
+    bench_equity = float(bench[-1]["equity"]) if bench else start
+    bench_return = stats.total_return_pct(start, bench_equity) or 0.0
+    for row in rows:
+        row["vs_buy_and_hold_pct"] = round(row["return_pct"] - bench_return, 2)
+
+    hours = len(bench) or max((len(store.equity_series(record["id"], a["id"]))
+                               for a in store.list_agents(record["id"])), default=0)
+    total_trades = sum(r["trades"] for r in rows)
+    return {
+        "arena": describe_arena(record),
+        "leaderboard": rows,
+        "benchmarks": {
+            "buy_and_hold": {
+                "symbol": record["benchmark"],
+                "equity": round(bench_equity, 2),
+                "return_pct": round(bench_return, 2),
+                "max_drawdown_pct": round(stats.max_drawdown_pct(
+                    [start, *[float(r["equity"]) for r in bench]]), 2),
+            },
+            "do_nothing": {"equity": start, "return_pct": 0.0},
+        },
+        "hours_recorded": hours,
+        "reliability": stats.reliability_note(
+            hours, min((r["trades"] for r in rows), default=0)),
+        "as_of": store.iso(store.now_ms()),
+        "display_hint": (
+            "If the person is looking at this, draw the leaderboard as a "
+            "table with the buy-and-hold and do-nothing rows included, and "
+            "say plainly whether anyone beats simply holding BTC."
+        ),
+    }
+
+
+def trades(arena: str, agent: Optional[str] = None, limit: int = 50) -> dict:
+    """Every agent's positions, newest first, with the reasoning in its note."""
+    record = store.get_arena((arena or "").strip().lower()) if store.db_path().exists() else None
+    if not record:
+        return make_error(ErrorCode.RECORD_NOT_FOUND, f"No arena {arena!r}.")
+    agents = store.list_agents(record["id"])
+    if agent:
+        agents = [a for a in agents if a["name"] == agent.lower()]
+        if not agents:
+            return make_error(ErrorCode.RECORD_NOT_FOUND,
+                              f"No agent {agent!r} in arena {record['name']!r}.")
+    out = []
+    for a in agents:
+        for p in _all_positions(a["space"]):
+            out.append({
+                "agent": a["name"],
+                "position_id": p["id"],
+                "symbol": p["symbol"],
+                "side": p["side"],
+                "market": p["market"],
+                "leverage": p["leverage"],
+                "notional": round(p["notional"], 2),
+                "entry_price": p["entry_price"],
+                "stop_loss": p["stop_loss"],
+                "take_profit": p["take_profit"],
+                "status": p["status"],
+                "exit_price": p.get("exit_price"),
+                "close_reason": p.get("close_reason"),
+                "realised_pnl": (round(p["realised_pnl"], 2)
+                                 if p.get("realised_pnl") is not None else None),
+                "opened_at": p["opened_at"],
+                "opened_ms": p["opened_ms"],
+                "closed_at": p.get("closed_at"),
+                "reasoning": p.get("note"),
+            })
+    out.sort(key=lambda t: t["opened_ms"], reverse=True)
+    limit = max(1, min(int(limit or 50), 500))
+    return {"arena": record["name"], "trades": out[:limit],
+            "count": len(out), "shown": min(len(out), limit)}
+
+
+def my_standing() -> dict:
+    """For an agent: its arena's rules, its numbers and its rank."""
+    from tradingview_mcp.core.arena import rules
+
+    agent, arena = rules.current()
+    if agent is None:
+        return make_error(
+            ErrorCode.NO_DATA,
+            "This link is not an arena agent's, so there are no arena rules "
+            "here. The owner sees arenas with arena_list.",
+        )
+    board = standings(arena["name"])
+    mine = next((r for r in board.get("leaderboard", [])
+                 if r["agent"] == agent["name"]), None)
+    end = store.arena_end_ms(arena)
+    return {
+        "you_are": agent["name"],
+        "strategy": agent.get("strategy"),
+        "arena": describe_arena(arena),
+        "time_left_hours": (round((end - store.now_ms()) / 3_600_000, 1)
+                            if end else None),
+        "your_standing": mine,
+        "agents_in_arena": len(board.get("leaderboard", [])),
+        "buy_and_hold_return_pct": board["benchmarks"]["buy_and_hold"]["return_pct"],
+        "how_to_win": (
+            "Rank is by return; the board also shows drawdown and whether you "
+            "beat holding BTC. Every trade needs a stop and is capped by the "
+            "rules above; a refused trade says which rule and what would fit."
+        ),
+    }
