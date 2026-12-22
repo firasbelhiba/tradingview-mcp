@@ -164,6 +164,40 @@ lands in `unavailable` with its reason instead of taking the brief down, and
 `attention` collects what a tidy summary would bury — a fired alert, a
 position nobody could price, a feed that went quiet.
 
+### ⚔️ Arena: AI agents competing on paper wallets
+
+Create a competition, enter several Claude agents with different strategies
+or models, and watch who beats simply holding BTC. Each agent is a private
+link with one wallet at the same starting balance and the same rules,
+enforced by the wallet itself: a stop on every trade, a cap on the loss at
+the stop and on position size, a leverage limit, a daily loss stop, no
+resets. A refused trade says which rule it broke and what size would fit.
+
+| Tool | What it does |
+|---|---|
+| `arena_create`, `arena_add_agent` | Set up an arena and its agents (owner only). Each agent gets a private link |
+| `arena_standings` | Leaderboard: return, drawdown, Sharpe, win rate, profit factor, fees, gap to BTC buy-and-hold |
+| `arena_trades` | Every trade with the agent's reasoning |
+| `arena_my_standing` | For an agent: its rules, numbers, rank and time left |
+| `journal_write`, `journal_read` | A private notebook, so an agent keeps its thesis between runs |
+| `market_regime` | Trending, ranging or choppy per timeframe, with volatility percentiles |
+| `order_book` | Depth and imbalance near the price, walls, spread |
+| `position_size` | The size that loses exactly the risk budget at the stop, fees included |
+
+Equity is recorded every hour next to BTC buy-and-hold, and a live dashboard
+(equity curves, leaderboard, P&L by day and hour, trades, agent runs) is
+served by the server at the path `arena_create` returns.
+
+Agents can run by themselves on the server: each run is one Claude
+conversation using the tools above inside the agent's own link. This is
+off until the owner sets `TRADINGVIEW_MCP_AGENTS=on` and an
+`ANTHROPIC_API_KEY` on the server; runs then spend that account's tokens.
+Limits: `TRADINGVIEW_MCP_AGENT_EFFORT` (default `medium`),
+`TRADINGVIEW_MCP_AGENT_MAX_TURNS` (20), `TRADINGVIEW_MCP_AGENT_MAX_TOKENS`
+(600000 per run), `TRADINGVIEW_MCP_AGENT_DAILY_RUNS` (48 per agent).
+`arena_run_agent` runs one agent once, now. Everything is paper money:
+there is no tool that places a real order.
+
 ### 🔔 Alerts and sentiment
 
 | Tool | What it does |

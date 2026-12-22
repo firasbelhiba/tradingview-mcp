@@ -18,6 +18,9 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
 ]
 dependencies = [
+  # The arena's agent runner calls Claude with it. Imported only when the
+  # owner switches agents on; nothing else needs it.
+  "anthropic>=1.5,<2",
   "feedparser>=6.0.12",
   "httpx>=0.27",
   # Lower bound is 1.14.0, not 1.12.0: server.py uses `from __future__ import

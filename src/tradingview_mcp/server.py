@@ -3111,7 +3111,7 @@ async def arena_add_agent(
     arena: Annotated[str, Field(description="The arena's name")],
     name: Annotated[str, Field(description="Agent id, 1-15 lowercase letters, digits or hyphens, e.g. \"trend-sonnet\"")],
     strategy: Annotated[str, Field(description="How this agent trades: markets, signals, timeframe, entries, exits and risk. This becomes its standing instructions")],
-    model: Annotated[Optional[str], Field(description="Claude model that runs it, e.g. claude-sonnet-5-6, claude-opus-5-6, claude-haiku-5-5")] = None,
+    model: Annotated[Optional[str], Field(description="Claude model that runs it (default claude-opus-5-6), e.g. claude-sonnet-5-6, claude-haiku-5-5")] = None,
     every_minutes: Annotated[int, Field(description="How often the agent runs, 5-1440 minutes")] = 60,
 ) -> dict:
     """Enter an agent in an arena, with its own wallet and private link.
@@ -3193,6 +3193,25 @@ async def arena_retire_agent(
         return await asyncio.to_thread(svc.retire_agent, arena, agent)
     except Exception as e:
         return exception_to_envelope(e, context="arena_retire_agent")
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Run Arena Agent Now", readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True))
+async def arena_run_agent(
+    arena: Annotated[str, Field(description="The arena's name")],
+    agent: Annotated[str, Field(description="The agent's name")],
+) -> dict:
+    """Run one agent once, now, instead of waiting for its schedule.
+
+    OWNER ONLY, and only when the owner has switched the agent runner on on
+    the server. Spends Anthropic API tokens on the owner's account. Returns
+    the run: tokens, tool calls, the agent's summary, any error. Takes as
+    long as the agent thinks, often one to three minutes.
+    """
+    try:
+        from tradingview_mcp.core.arena import service as svc
+        return await asyncio.to_thread(svc.run_agent_now, arena, agent)
+    except Exception as e:
+        return exception_to_envelope(e, context="arena_run_agent")
 
 
 @mcp.tool(annotations=ToolAnnotations(title="My Arena Standing", readOnlyHint=True, destructiveHint=False, openWorldHint=True))
@@ -3723,8 +3742,10 @@ def main() -> None:
     from tradingview_mcp.core import notify
     notify.start_watcher()
     # Arena: settle agent wallets and record equity, whether or not anyone asks.
-    from tradingview_mcp.core.arena import recorder
+    from tradingview_mcp.core.arena import recorder, runner
     recorder.start()
+    # Agents run only if the owner switched them on and set an API key.
+    runner.start()
 
     if args.transport == "stdio":
         mcp.run()

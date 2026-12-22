@@ -14,7 +14,7 @@ from tradingview_mcp.core import spaces
 from tradingview_mcp.core.arena import stats, store
 from tradingview_mcp.core.errors import ErrorCode, make_error
 
-_DEFAULT_MODEL = "claude-sonnet-5-6"
+_DEFAULT_MODEL = "claude-opus-5-6"
 _ALLOWED_RULES = set(store.DEFAULT_RULES)
 
 
@@ -248,9 +248,41 @@ def list_arenas() -> dict:
         ],
         "count": len(arenas),
     }
-    if arenas and spaces.CURRENT.get() is None:
-        out.update(dashboard_link())
+    if spaces.CURRENT.get() is None:
+        if arenas:
+            out.update(dashboard_link())
+        from tradingview_mcp.core.arena import runner
+        on, why = runner.enabled()
+        out["agent_runner"] = {"on": on, "reason": None if on else why}
     return out
+
+
+def run_agent_now(arena: str, agent: str) -> Dict[str, Any]:
+    """Run one agent once, now, whatever its schedule. Owner only."""
+    refused = _owner_only("run an agent")
+    if refused:
+        return refused
+    from tradingview_mcp.core.arena import runner
+
+    on, why = runner.enabled()
+    if not on:
+        return make_error(
+            ErrorCode.DEPENDENCY_MISSING,
+            f"The agent runner is off: {why}. On the server, the owner sets "
+            "TRADINGVIEW_MCP_AGENTS=on and ANTHROPIC_API_KEY, then restarts.",
+            retryable=False)
+    record = store.get_arena(arena)
+    if not record:
+        return make_error(ErrorCode.RECORD_NOT_FOUND, f"no arena named {arena}")
+    found = store.agent_by_name(record["id"], agent)
+    if not found:
+        return make_error(ErrorCode.RECORD_NOT_FOUND, f"no agent {agent} in {arena}")
+    if found.get("retired_ms"):
+        return make_error(ErrorCode.INVALID_PARAMETER, f"{agent} is retired")
+    if store.arena_state(record) != "running":
+        return make_error(ErrorCode.INVALID_PARAMETER,
+                          f"{arena} is {store.arena_state(record)}, not running")
+    return {"run": runner.run_agent(found, record)}
 
 
 def _closed_positions(space: str) -> List[Dict[str, Any]]:
