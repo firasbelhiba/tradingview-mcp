@@ -116,12 +116,32 @@ def dashboard_link() -> Dict[str, str]:
     }
 
 
-def add_agent(arena: str, name: str, strategy: str,
-              model: Optional[str] = None, every_minutes: int = 60) -> dict:
-    """Enter an agent: a private space with one wallet at the arena's balance."""
+def add_agent(arena: str, name: str, strategy: Optional[str] = None,
+              model: Optional[str] = None, every_minutes: Optional[int] = None,
+              template: Optional[str] = None) -> dict:
+    """Enter an agent: a private space with one wallet at the arena's balance.
+
+    ``template`` fills in the strategy (and the interval, unless given) from
+    a ready-made one; a strategy given as well is added to it.
+    """
     refused = _owner_only("add agents")
     if refused:
         return refused
+    if template:
+        from tradingview_mcp.core.arena import templates
+
+        chosen = templates.get(template)
+        if not chosen:
+            return make_error(
+                ErrorCode.INVALID_PARAMETER,
+                f"No template {template!r}. Templates: "
+                + ", ".join(templates.TEMPLATES) + ".")
+        extra = (strategy or "").strip()
+        strategy = str(chosen["strategy"]) + (f"\n\nAlso: {extra}" if extra else "")
+        if every_minutes is None:
+            every_minutes = int(chosen["every_minutes"])
+    if every_minutes is None:
+        every_minutes = 60
     record = store.get_arena((arena or "").strip().lower())
     if not record:
         return make_error(ErrorCode.RECORD_NOT_FOUND, f"No arena {arena!r}.",
@@ -236,6 +256,14 @@ def describe_agent(agent: Dict[str, Any]) -> Dict[str, Any]:
         "runs_every_minutes": agent.get("every_minutes"),
         "retired": bool(agent.get("retired_ms")),
     }
+
+
+def strategy_templates() -> dict:
+    from tradingview_mcp.core.arena import templates
+
+    return {"templates": templates.catalogue(),
+            "use": "arena_add_agent with template=<name>; add a strategy to "
+                   "append your own instructions to it."}
 
 
 def list_arenas() -> dict:

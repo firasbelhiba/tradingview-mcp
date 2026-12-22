@@ -3110,9 +3110,10 @@ async def arena_create(
 async def arena_add_agent(
     arena: Annotated[str, Field(description="The arena's name")],
     name: Annotated[str, Field(description="Agent id, 1-15 lowercase letters, digits or hyphens, e.g. \"trend-sonnet\"")],
-    strategy: Annotated[str, Field(description="How this agent trades: markets, signals, timeframe, entries, exits and risk. This becomes its standing instructions")],
+    strategy: Annotated[Optional[str], Field(description="How this agent trades: markets, signals, timeframe, entries, exits and risk. Its standing instructions. With a template, added to it")] = None,
     model: Annotated[Optional[str], Field(description="Claude model that runs it (default claude-opus-5-6), e.g. claude-sonnet-5-6, claude-haiku-5-5")] = None,
-    every_minutes: Annotated[int, Field(description="How often the agent runs, 5-1440 minutes")] = 60,
+    every_minutes: Annotated[Optional[int], Field(description="How often the agent runs, 5-1440 minutes (default 60, or the template's)")] = None,
+    template: Annotated[Optional[str], Field(description="A ready-made strategy from arena_templates: trend, range, breakout, positioning, rotation, firas-swing")] = None,
 ) -> dict:
     """Enter an agent in an arena, with its own wallet and private link.
 
@@ -3123,9 +3124,24 @@ async def arena_add_agent(
     try:
         from tradingview_mcp.core.arena import service as svc
         return await asyncio.to_thread(svc.add_agent, arena, name, strategy,
-                                       model, every_minutes)
+                                       model, every_minutes, template)
     except Exception as e:
         return exception_to_envelope(e, context="arena_add_agent")
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Arena Strategy Templates", readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+async def arena_templates() -> dict:
+    """Ready-made agent strategies to enter in an arena and compare.
+
+    Trend following, range trading, volatility breakouts, fading crowded
+    funding, momentum rotation, and a support/resistance + RSI + Fibonacci +
+    EMA 50 swing method. Starting points to test, not recommendations.
+    """
+    try:
+        from tradingview_mcp.core.arena import service as svc
+        return await asyncio.to_thread(svc.strategy_templates)
+    except Exception as e:
+        return exception_to_envelope(e, context="arena_templates")
 
 
 @mcp.tool(annotations=ToolAnnotations(title="List Arenas", readOnlyHint=True, destructiveHint=False, openWorldHint=True))

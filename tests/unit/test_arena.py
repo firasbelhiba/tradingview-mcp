@@ -412,3 +412,21 @@ def test_probabilistic_sharpe_is_a_probability():
     p = stats.probabilistic_sharpe(up)
     assert 0.5 < p <= 1.0
     assert stats.probabilistic_sharpe(up[:10]) is None
+
+
+# ── Templates ─────────────────────────────────────────────────────────────────
+
+def test_an_agent_can_start_from_a_template():
+    from tradingview_mcp.core.arena import templates
+
+    _arena()
+    out = service.add_agent("war", "swing", template="firas-swing",
+                            strategy="Only trade during European hours.")
+    assert "agent" in out, out
+    agent = store.agent_by_name(store.get_arena("war")["id"], "swing")
+    assert agent["strategy"].startswith(str(templates.TEMPLATES["firas-swing"]["strategy"]))
+    assert agent["strategy"].endswith("Also: Only trade during European hours.")
+    assert agent["every_minutes"] == 120
+    assert "error" in service.add_agent("war", "x", template="moonshot")
+    names = [t["template"] for t in service.strategy_templates()["templates"]]
+    assert {"trend", "range", "breakout", "positioning", "rotation", "firas-swing"} == set(names)
