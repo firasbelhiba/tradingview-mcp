@@ -260,6 +260,19 @@ tradingview-mcp streamable-http --host 0.0.0.0 --port 8000 \
   copy of the wallets and alerts using SQLite's backup API and keeps the
   newest 14; run it from cron. On the same disk it guards against
   mistakes, not against losing the machine.
+- **Telegram alerts, so an alert reaches a phone.** MCP cannot push, so
+  an alert that fired at 3am used to wait until someone asked. Set
+  `TRADINGVIEW_MCP_TELEGRAM_TOKEN` (a bot from @BotFather) and
+  `TRADINGVIEW_MCP_TELEGRAM_CHAT_ID` (your chat with it) and the server
+  checks every alert and settles every paper wallet itself every
+  `TRADINGVIEW_MCP_WATCH_MINUTES` (default 5), then sends a message when
+  an alert fires, a paper trade hits its stop, target or liquidation, or
+  a limit order fills or expires. Each event is sent once, whichever
+  call decided it. To find a chat number, write to the bot and run
+  `python -m tradingview_mcp.core.notify chats`; `test` sends a test
+  message. A friend's space gets its own messages once the owner runs
+  `notify link NAME CHAT`; a friend cannot attach a chat themselves.
+  Without a token nothing changes and nothing is collected.
 - **What a caller can create is capped**, with or without those
   switches: 25 wallets, 50 open positions and 50 resting orders per
   wallet, 200 alerts. Each has a `TRADINGVIEW_MCP_MAX_...` variable.

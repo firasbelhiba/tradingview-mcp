@@ -183,6 +183,27 @@ def alert_schedule_recipe(every_minutes: int = 15) -> dict:
         )
 
     alerts = _alert_state()
+    from tradingview_mcp.core import notify
+
+    push = notify.status()
+    if push["telegram"] == "on":
+        return {
+            "not_needed": (
+                f"This server already checks every alert itself every "
+                f"{push['checked_every_minutes']:g} minutes and sends a "
+                "Telegram message when one fires, and when a paper trade hits "
+                "its stop or target or a limit order fills. No scheduled task "
+                "is needed."
+            ),
+            "armed_now": alerts["armed"],
+            "push": push,
+            "caveats": [
+                "The check reads the price at check time, so a wick that came "
+                "and went between two checks is missed.",
+                "A one-shot alert turns off when it fires; create it with "
+                "repeat_after_fire if it should keep watching.",
+            ],
+        }
     return {
         "why": (
             "Alerts are stored and evaluated on demand, so nothing fires them "

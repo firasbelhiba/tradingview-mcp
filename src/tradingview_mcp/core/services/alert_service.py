@@ -412,8 +412,14 @@ def check_alerts(include_triggered: bool = False) -> dict:
             waiting.append(entry)
             store.record_check(a["id"], value)
 
+    from tradingview_mcp.core import notify
+
+    for entry in fired:
+        notify.alert_fired(entry)
+
     return {
         "checked": len(alerts),
+        "push": notify.status(),
         "fired": fired,
         "fired_count": len(fired),
         "still_waiting": waiting,

@@ -329,8 +329,15 @@ def cancel_order(order_id: int, note: Optional[str] = None,
             order_id=order_id, status=order["status"],
         )
 
-    store.resolve_order(order["id"], store.CANCELLED,
-                        note or "cancelled before it filled")
+    if not store.resolve_order(order["id"], store.CANCELLED,
+                               note or "cancelled before it filled"):
+        latest = store.get_order(order["id"]) or {}
+        return make_error(
+            ErrorCode.INVALID_PARAMETER,
+            f"Order {order_id} was {latest.get('status')} a moment ago "
+            f"({latest.get('resolution')})",
+            order_id=order_id, status=latest.get("status"),
+        )
     store.adjust_cash(order["margin_held"])
     return {
         "cancelled": _order_row(store.get_order(order["id"])),
@@ -384,11 +391,12 @@ def settle_orders(wallet: Dict[str, Any]) -> Tuple[List[dict], List[dict]]:
         # Expiry is checked only after the fill scan: an order that was
         # reached on Tuesday and expired on Wednesday was filled on Tuesday.
         if order["expires_ms"] is not None and store.now_ms() > order["expires_ms"]:
-            store.resolve_order(
+            if not store.resolve_order(
                 order["id"], store.EXPIRED,
                 "the time limit passed without the price reaching it",
                 resolved_ms=order["expires_ms"],
-            )
+            ):
+                continue  # resolved by someone else a moment ago
             store.adjust_cash(order["margin_held"])
             resolved.append({
                 "order_id": order["id"],
@@ -412,12 +420,13 @@ def _fill(order: Dict[str, Any], hit: Dict[str, Any],
     # the wallet cannot pay it the order dies rather than opening a position
     # the wallet cannot afford.
     if entry_fee > store.get_wallet()["cash"]:
-        store.resolve_order(
+        if not store.resolve_order(
             order["id"], store.CANCELLED,
             f"reached {price} but the wallet could not pay the "
             f"{entry_fee:.2f} entry fee",
             resolved_ms=filled_ms,
-        )
+        ):
+            return None
         store.adjust_cash(order["margin_held"])
         return {
             "order_id": order["id"],
@@ -427,6 +436,11 @@ def _fill(order: Dict[str, Any], hit: Dict[str, Any],
             "margin_released": round(order["margin_held"], 2),
         }
 
+    # Claim the order before the position exists: whoever claims it first
+    # opens the one position; a second settlement finds it no longer pending.
+    if not store.resolve_order(order["id"], store.FILLED,
+                               f"reached {price}", resolved_ms=filled_ms):
+        return None
     quantity = order["notional"] / price
     position = store.add_position(
         symbol=order["symbol"], market=order["market"], side=order["side"],
@@ -438,9 +452,9 @@ def _fill(order: Dict[str, Any], hit: Dict[str, Any],
         note=order["note"] or f"filled from resting order {order['id']}",
     )
     store.adjust_cash(-entry_fee)
-    store.resolve_order(order["id"], store.FILLED,
-                        f"reached {price} and opened position {position['id']}",
-                        position_id=position["id"], resolved_ms=filled_ms)
+    store.link_order_position(order["id"], position["id"])
+    store.set_order_resolution(
+        order["id"], f"reached {price} and opened position {position['id']}")
     return {
         "order_id": order["id"],
         "symbol": order["symbol"],

@@ -3445,6 +3445,10 @@ def main() -> None:
         import sys
         print(f"[DEBUG_MCP] pkg cwd={os.getcwd()} argv={sys.argv} file={__file__}", file=sys.stderr, flush=True)
 
+    # Telegram alerts: a background loop, on only when a bot token is set.
+    from tradingview_mcp.core import notify
+    notify.start_watcher()
+
     if args.transport == "stdio":
         mcp.run()
     else:

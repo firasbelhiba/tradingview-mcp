@@ -27,6 +27,7 @@ pay funding and can be liquidated.
 from __future__ import annotations
 from tradingview_mcp.core.utils.rounding import keep_digits as round  # noqa: A001 - a small price must keep its digits
 
+import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 from tradingview_mcp.core import limits
@@ -268,10 +269,11 @@ def _settle_one(position: Dict[str, Any], wallet: Dict[str, Any]) -> Optional[di
         # A liquidation takes the margin; it cannot take more than that here.
         realised = max(realised, -position["margin"])
 
-    store.close_position(
+    if not store.close_position(
         position["id"], exit_price, realised, hit["reason"], exit_fee,
         funding, closed_ms,
-    )
+    ):
+        return None  # settled by someone else a moment ago
     store.adjust_cash(position["margin"] + realised)
     return {
         "position_id": position["id"],
@@ -317,16 +319,35 @@ def settle_everything(
     resolve both in one check on Friday — and it carries the existing bias
     with it, since a bar holding both the fill and the stop ends as a loss.
     """
+    from tradingview_mcp.core import notify
     from tradingview_mcp.core.services import paper_orders
 
     wallet = wallet or store.get_wallet()
     if not wallet:
         return [], [], [], []
-    orders_resolved, orders_unchecked = paper_orders.settle_orders(wallet)
-    if orders_resolved:
-        wallet = store.get_wallet()  # a fill moves cash
-    fills, failures = _settle_positions(wallet)
+    # One settlement per wallet at a time: the background watcher and a
+    # person's tool call can arrive together, and the store's guards only
+    # make the loser a no-op — the lock makes it wait and see the result.
+    with _settle_lock(str(store.db_path())):
+        orders_resolved, orders_unchecked = paper_orders.settle_orders(wallet)
+        if orders_resolved:
+            wallet = store.get_wallet()  # a fill moves cash
+        fills, failures = _settle_positions(wallet)
+    name = store.active_wallet()
+    for result in orders_resolved:
+        notify.order_resolved(result, name)
+    for fill in fills:
+        notify.position_settled(fill, name, wallet.get("currency") or "USDT")
     return orders_resolved, orders_unchecked, fills, failures
+
+
+_settle_locks: Dict[str, threading.Lock] = {}
+_settle_locks_guard = threading.Lock()
+
+
+def _settle_lock(key: str) -> threading.Lock:
+    with _settle_locks_guard:
+        return _settle_locks.setdefault(key, threading.Lock())
 
 
 def settle(wallet: Optional[Dict[str, Any]] = None) -> Tuple[List[dict], List[dict]]:
@@ -627,8 +648,15 @@ def close_trade(position_id: int, note: Optional[str] = None,
             position["opened_ms"], closed_ms,
         )
     realised = gross - exit_fee - funding
-    store.close_position(position["id"], price, realised, "manual", exit_fee,
-                         funding, closed_ms)
+    if not store.close_position(position["id"], price, realised, "manual",
+                                exit_fee, funding, closed_ms):
+        latest = store.get_position(position["id"]) or {}
+        return make_error(
+            ErrorCode.INVALID_PARAMETER,
+            f"Position {position_id} was closed a moment ago "
+            f"({latest.get('close_reason')}) at {latest.get('exit_price')}.",
+            position_id=position_id,
+        )
     store.adjust_cash(position["margin"] + realised)
 
     held_h = (closed_ms - position["opened_ms"]) / 3_600_000.0

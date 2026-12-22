@@ -398,39 +398,61 @@ def list_orders(status: Optional[str] = None,
 
 def resolve_order(order_id: int, status: str, resolution: str,
                   position_id: Optional[int] = None,
-                  resolved_ms: Optional[int] = None) -> None:
-    """Take an order out of PENDING, recording what became of it."""
+                  resolved_ms: Optional[int] = None) -> bool:
+    """Take an order out of PENDING, recording what became of it.
+
+    False when it was no longer pending: two settlements running at once
+    (the background watcher and a tool call) must not both fill one order
+    or both hand its margin back.
+    """
     resolved_ms = resolved_ms if resolved_ms is not None else now_ms()
     from datetime import datetime as _dt
     resolved_at = _dt.fromtimestamp(
         resolved_ms / 1000.0, tz=timezone.utc
     ).isoformat(timespec="seconds")
     with _connect() as conn:
-        conn.execute(
+        cur = conn.execute(
             "UPDATE orders SET status = ?, resolution = ?, position_id = ?, "
-            "resolved_at = ?, resolved_ms = ? WHERE id = ?",
+            "resolved_at = ?, resolved_ms = ? WHERE id = ? AND status = ?",
             (status, resolution, position_id, resolved_at, resolved_ms,
-             order_id),
+             order_id, PENDING),
         )
+    return cur.rowcount > 0
+
+
+def link_order_position(order_id: int, position_id: int) -> None:
+    """Record which position a filled order opened."""
+    with _connect() as conn:
+        conn.execute("UPDATE orders SET position_id = ? WHERE id = ?",
+                     (position_id, order_id))
 
 
 def close_position(position_id: int, exit_price: float, realised_pnl: float,
                    reason: str, exit_fee: float, funding_paid: float,
-                   closed_ms: Optional[int] = None) -> None:
+                   closed_ms: Optional[int] = None) -> bool:
+    """Close an open position. False when it was already closed, so a
+    watcher and a tool call settling at once cannot both pay it out."""
     closed_ms = closed_ms if closed_ms is not None else now_ms()
     from datetime import datetime as _dt
     closed_at = _dt.fromtimestamp(closed_ms / 1000.0, tz=timezone.utc).isoformat(
         timespec="seconds"
     )
     with _connect() as conn:
-        conn.execute(
+        cur = conn.execute(
             """
             UPDATE positions
                SET status = ?, exit_price = ?, realised_pnl = ?, close_reason = ?,
                    exit_fee = ?, funding_paid = ?, closed_at = ?, closed_ms = ?
-             WHERE id = ?
+             WHERE id = ? AND status = ?
             """,
             (CLOSED, float(exit_price), float(realised_pnl), reason,
              float(exit_fee), float(funding_paid), closed_at, closed_ms,
-             position_id),
+             position_id, OPEN),
         )
+    return cur.rowcount > 0
+
+
+def set_order_resolution(order_id: int, resolution: str) -> None:
+    with _connect() as conn:
+        conn.execute("UPDATE orders SET resolution = ? WHERE id = ?",
+                     (resolution, order_id))
