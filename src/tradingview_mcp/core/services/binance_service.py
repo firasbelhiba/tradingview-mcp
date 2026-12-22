@@ -117,7 +117,7 @@ class BinanceUnavailable(RuntimeError):
 
 
 def _fetch(path: str, params: Optional[Dict[str, Any]] = None,
-           base: Optional[str] = None) -> Any:
+           base: Optional[str] = None, stale_ok: bool = True) -> Any:
     """GET a public endpoint, with cache, retries and a stale fallback.
 
     ``base`` selects the futures host (default) or the spot host; it is part
@@ -155,7 +155,7 @@ def _fetch(path: str, params: Optional[Dict[str, Any]] = None,
 
     # Serve the last good answer rather than failing outright: positioning
     # from a few minutes ago still beats nothing.
-    stale = _cache_get(key, allow_stale=True)
+    stale = _cache_get(key, allow_stale=True) if stale_ok else None
     if stale is not None:
         return stale
     raise BinanceUnavailable(f"{path} failed: {last_exc}") from last_exc
@@ -379,6 +379,15 @@ def get_taker_flow(symbol: str, period: str = "4h", limit: int = 1) -> list:
         "/futures/data/takerlongshortRatio",
         {"symbol": symbol, "period": period, "limit": limit},
     )
+
+
+def get_depth(symbol: str, market: str = "futures", limit: int = 500) -> dict:
+    """The order book. Never served stale: a book from minutes ago is wrong."""
+    if market == "spot":
+        return _fetch("/api/v3/depth", {"symbol": symbol, "limit": limit},
+                      base=_SPOT_BASE, stale_ok=False)
+    return _fetch("/fapi/v1/depth", {"symbol": symbol, "limit": limit},
+                  stale_ok=False)
 
 
 def get_ticker_24h(symbol: str) -> dict:

@@ -15,7 +15,7 @@ import asyncio
 import json
 import os
 import sys
-from typing import Annotated, Optional
+from typing import Annotated, List, Optional
 
 from pydantic import BeforeValidator, Field
 
@@ -2998,6 +2998,72 @@ async def alert_metrics() -> dict:
                 "note": "operators test the value at check time, not a crossing"}
     except Exception as e:
         return exception_to_envelope(e, context="alert_metrics")
+
+
+# ── Decision tools: order book, regime, sizing ────────────────────────────────
+
+@mcp.tool(annotations=ToolAnnotations(title="Order Book Depth", readOnlyHint=True, destructiveHint=False, openWorldHint=True))
+async def order_book(
+    symbol: Annotated[str, Field(description="Coin or pair, e.g. BTC or SOLUSDT")],
+    market: Annotated[str, Field(description="\"futures\" (perpetual) or \"spot\"")] = "futures",
+) -> dict:
+    """Who is waiting where: depth each side of the price, imbalance, walls.
+
+    Bid and ask value within 0.1% to 2% of the mid, the imbalance (+1 all
+    bids, -1 all asks), the three biggest walls each side within 2%, and the
+    spread. Live, never cached for more than a minute. A snapshot: walls get
+    pulled, so weigh it with price action.
+    """
+    try:
+        from tradingview_mcp.core.services import decision_service as d
+        return await asyncio.to_thread(d.order_book, symbol, market)
+    except Exception as e:
+        return exception_to_envelope(e, context="order_book")
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Market Regime", readOnlyHint=True, destructiveHint=False, openWorldHint=True))
+async def market_regime(
+    symbol: Annotated[str, Field(description="Coin or pair, e.g. BTC or ETHUSDT")],
+    timeframes: Annotated[Optional[List[str]], Field(description="Up to 5, e.g. [\"1h\",\"4h\",\"1d\"] (the default)")] = None,
+) -> dict:
+    """Trending, ranging or choppy, per timeframe, and how volatile.
+
+    Read this before choosing a setup: trend-following loses in ranges and
+    fading loses in trends. Per timeframe: the regime (from ADX and the
+    EMA 20/50/200 stack), ATR as % of price and its percentile over 200
+    bars, Bollinger width percentile (a squeeze shows here), and where price
+    sits in its 50-bar range. Then whether the timeframes agree.
+    """
+    try:
+        from tradingview_mcp.core.services import decision_service as d
+        return await asyncio.to_thread(d.market_regime, symbol, timeframes)
+    except Exception as e:
+        return exception_to_envelope(e, context="market_regime")
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Position Size", readOnlyHint=True, destructiveHint=False, openWorldHint=True))
+async def position_size(
+    symbol: Annotated[str, Field(description="Coin or pair, e.g. BTC")],
+    stop: Annotated[float, Field(description="Stop-loss price; below entry for a long, above for a short")],
+    entry: Annotated[Optional[float], Field(description="Entry price; omit to use the current price")] = None,
+    risk_pct: Annotated[Optional[float], Field(description="Equity to lose if the stop fills, in % (default: the arena's maximum, else 1)")] = None,
+    risk_amount: Annotated[Optional[float], Field(description="Or the loss in USDT instead of a %")] = None,
+    take_profit: Annotated[Optional[float], Field(description="Target, to get reward-to-risk and break-even win rate")] = None,
+    leverage: Annotated[float, Field(description="Leverage for the margin figure (size does not change with it)")] = 1.0,
+) -> dict:
+    """How big, so that being stopped out costs exactly the risk budget.
+
+    Uses the paper wallet's equity and fees. From an arena agent's link the
+    size also fits the arena's rules, so paper_trade_open will accept it.
+    Returns notional, quantity, margin, loss at the stop including fees,
+    reward-to-risk and break-even win rate, and the paper_trade_open call.
+    """
+    try:
+        from tradingview_mcp.core.services import decision_service as d
+        return await asyncio.to_thread(d.position_size, symbol, entry, stop,
+                                       risk_pct, risk_amount, take_profit, leverage)
+    except Exception as e:
+        return exception_to_envelope(e, context="position_size")
 
 
 # ── Arena: AI agents competing on paper wallets ───────────────────────────────
