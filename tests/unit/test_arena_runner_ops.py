@@ -147,7 +147,7 @@ def _tomorrow(hours, minutes=0):
 # ── Pacing ────────────────────────────────────────────────────────────────────
 
 def test_a_turn_over_the_pace_is_skipped_and_recorded_once(monkeypatch):
-    clock = _clock(monkeypatch, _tomorrow(6))
+    clock = _clock(monkeypatch, _tomorrow(6, 5))
     monkeypatch.setenv("TRADINGVIEW_MCP_AGENT_DAILY_USD", "10")
     agent, arena = _arena()
     service.add_agent("war", "spender", "x")
@@ -159,13 +159,14 @@ def test_a_turn_over_the_pace_is_skipped_and_recorded_once(monkeypatch):
     assert runner.tick(on=True, client=fake) == {"ran": 0, "skipped": 1}
     skipped = store.last_run(agent["id"], include_skipped=True)
     assert skipped["skipped"] == "budget pacing" and fake.requests == []
-    assert "$6.00 spent by 06:00 UTC" in skipped["summary"]
+    assert "$6.00 spent by 06:05 UTC" in skipped["summary"]
     assert "estimate" in skipped["summary"], "no run measured yet: the yardstick"
     assert store.last_run(agent["id"]) is None, "a skip is not a run"
 
-    clock["now"] += 30 * MIN
-    assert runner.tick(on=True, client=fake) == {"ran": 0, "skipped": 0}, "retried hourly"
-    clock["now"] += 31 * MIN
+    clock["now"] += 30 * MIN  # 06:35
+    assert runner.tick(on=True, client=fake) == {"ran": 0, "skipped": 0}, \
+        "retried at the next hourly slot"
+    clock["now"] += 31 * MIN  # 07:06
     runner.tick(on=True, client=fake)
     rows = store.list_runs(agent["id"])
     assert len(rows) == 1 and rows[0]["skip_count"] == 2, "a streak stays one row"
@@ -237,6 +238,62 @@ def test_other_intervals_keep_the_gap_since_the_last_start(monkeypatch):
     assert runner.due_agents(clock["now"] + 44 * MIN) == []
     assert len(runner.due_agents(clock["now"] + 45 * MIN)) == 1
     assert "every 45 minutes" in runner.system_prompt(arena, agent)
+
+
+def test_a_skipped_agent_is_due_at_the_next_slot_with_the_last_winner(monkeypatch):
+    clock = _clock(monkeypatch, _tomorrow(5, 2))
+    winner, arena = _arena(name="winner", every=60)
+    service.add_agent("war", "waiter", "Trend following on BTC 1h.", None, 60)
+    waiter = store.agent_by_name(arena["id"], "waiter")
+    store.finish_run(store.start_run(winner["id"], "m"))  # won the 05:02 slot...
+    clock["now"] += 3 * MIN
+    store.skip_run(waiter["id"], "m", runner._SKIP_PACING, "x")  # ...waiter passed over at 05:05
+    hour = 60 * MIN
+    assert runner.due_agents(clock["now"] + 30 * MIN) == []
+    assert runner.due_agents(clock["now"] + hour - 4 * MIN) == [], "06:01: the close is not in"
+    due = [a["name"] for a, _ in runner.due_agents(clock["now"] + hour - 3 * MIN)]
+    assert due == ["waiter", "winner"], "06:02: both, the least recently run first"
+
+
+def test_a_skipped_four_hour_agent_is_retried_at_the_next_hourly_slot(monkeypatch):
+    clock = _clock(monkeypatch, _tomorrow(0, 2))
+    agent, arena = _arena(every=240)
+    store.finish_run(store.start_run(agent["id"], "m"))  # ran at 00:02
+    clock["now"] += 4 * 60 * MIN + 3 * MIN  # 04:05, passed over
+    store.skip_run(agent["id"], "m", runner._SKIP_PACING, "x")
+    assert runner.due_agents(clock["now"] + 56 * MIN) == [], "05:01"
+    assert len(runner.due_agents(clock["now"] + 57 * MIN)) == 1, "05:02, not 08:02"
+
+
+def test_a_tight_budget_rotates_between_hourly_agents(monkeypatch):
+    """Three hourly agents, a budget for about 1.3 runs an hour, runs that
+    take 3 minutes, for half a day. A skip used to be held one hour from
+    the skip, so the hold ended just after the next slot, when only the
+    last winner was due: one agent took nearly every run ([11, 3, 3])."""
+    start = _tomorrow(0)
+    first = start + 2 * MIN
+    clock = _clock(monkeypatch, first)
+    monkeypatch.setenv("TRADINGVIEW_MCP_AGENT_DAILY_USD", "0.19")  # a fake run is $0.006
+    service.create_arena("war", starting_balance=10_000)
+    for name in ("aa", "bb", "cc"):
+        service.add_agent("war", name, "Trend following on BTC 1h.", None, 60)
+    arena = store.get_arena("war")
+    ids = [store.agent_by_name(arena["id"], n)["id"] for n in ("aa", "bb", "cc")]
+
+    def three_minutes(_n):
+        clock["now"] += 3 * MIN
+
+    fake = FakeClaude(_resp("end_turn", _text("done")), on_call=three_minutes)
+    # A pass every 15 minutes from :02 (the loop passes every minute; the
+    # passes in between change nothing here, and SQLite writes are slow).
+    step = 15 * MIN
+    while clock["now"] < start + DAY // 2:
+        runner.tick(on=True, client=fake)
+        clock["now"] = first + ((clock["now"] - first) // step + 1) * step
+    counts = [store.run_cost(i)["runs"] for i in ids]
+    assert sum(counts) >= 12, counts
+    assert min(counts) * 2 >= max(counts), f"runs per agent over 12 hours: {counts}"
+    assert store.total_cost_since(start) <= 0.19 / 2 + 0.006
 
 
 def test_the_pause_settings_are_honoured(monkeypatch):

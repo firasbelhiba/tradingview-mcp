@@ -1041,18 +1041,31 @@ def recover_interrupted(now_ms: Optional[int] = None) -> int:
                                   "interrupted: the server stopped during the run")
 
 
+def _slot_start(now_ms: int, period_ms: int) -> int:
+    """The latest run slot at or before ``now_ms``: just after a candle close."""
+    return now_ms - (now_ms - _SLOT_DELAY_MS) % period_ms
+
+
 def _is_due(agent: Dict[str, Any], now_ms: int) -> bool:
     every = max(1, int(agent.get("every_minutes") or 60))
     period = every * 60_000
     latest = store.last_run(agent["id"], include_skipped=True)
-    if latest and latest.get("skipped") and now_ms - latest["started_ms"] < min(period, 3_600_000):
-        return False  # passed over lately: try again in an hour at most
+    if latest and latest.get("skipped"):
+        # Passed over lately: try again at the next hourly slot, together
+        # with the agent that won this one, so the least recently run goes
+        # first and the budget rotates (a fixed hour from the skip would
+        # end just after the next slot, when only the last winner is due).
+        if _aligned(every):
+            if latest["started_ms"] >= _slot_start(now_ms, 3_600_000):
+                return False
+        elif now_ms - latest["started_ms"] < min(period, 3_600_000):
+            return False
     last = store.last_run(agent["id"])
     if last is None:
         return True
     gap = now_ms - last["started_ms"]
     if _aligned(every):
-        ready = now_ms - (now_ms - _SLOT_DELAY_MS) % period  # just after the last close
+        ready = _slot_start(now_ms, period)  # just after the last close
         return last["started_ms"] < ready and gap >= period // 2
     return gap >= period
 
