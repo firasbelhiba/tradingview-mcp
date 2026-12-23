@@ -535,6 +535,14 @@ def test_an_unlisted_coin_says_stocktwits_has_no_stream(monkeypatch):
     assert out["sources"]["reddit"]["subreddits"] == ["r/CryptoMarkets", "r/CryptoCurrency"]
 
 
+def test_messages_all_in_one_second_give_no_rate_rather_than_a_huge_one(monkeypatch):
+    routes = _routes([])
+    routes["api.stocktwits.com"] = stocktwits(["Bullish"] * 3, span_min=0.0)
+    _install(monkeypatch, routes)
+    st = svc.social_sentiment("BTC", now=NOW)["sources"]["stocktwits"]
+    assert st["messages"] == 3 and st["per_hour"] is None and st["attention_ratio"] is None
+
+
 def test_a_bad_symbol_is_refused():
     assert svc.social_sentiment("B T C!")["error"]["code"] == "INVALID_PARAMETER"
 

@@ -741,8 +741,9 @@ def _stocktwits(sym: str, now: float) -> Tuple[_Got, Optional[Dict[str, Any]]]:
     bear = sum(1 for m in msgs if m["label"] == "Bearish")
     newest = max(m["ts"] for m in msgs)
     oldest = min(m["ts"] for m in msgs)
-    span_h = max((newest - oldest) / 3600.0, 1e-6)
-    per_hour = round((len(msgs) - 1) / span_h, 1) if len(msgs) > 1 else None
+    span_h = (newest - oldest) / 3600.0
+    # Messages stamped in the same second give no span to divide by.
+    per_hour = round((len(msgs) - 1) / span_h, 1) if len(msgs) > 1 and span_h > 0 else None
     labelled = bull + bear
     out: Dict[str, Any] = {
         **_status(got),
