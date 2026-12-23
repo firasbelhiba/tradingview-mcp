@@ -283,6 +283,7 @@ def test_cancel_is_refused_when_the_bars_cannot_be_read(market, monkeypatch):
     assert store.get_order(oid)["status"] == store.PENDING
     assert store.get_wallet()["cash"] == pytest.approx(9_000.0)
 
+
 def _dead_feed(monkeypatch, *symbols):
     """From now on these symbols' bars cannot be read (a delisted pair)."""
     working = px.bars_since
@@ -779,15 +780,17 @@ def test_an_old_file_is_migrated_in_place_once(tmp_path, monkeypatch):
     path = tmp_path / "paper.sqlite3"
     _old_file(path)
     store._initialised.clear()
+    monkeypatch.setattr(store, "now_ms", lambda: T0)
 
     closed = store.list_positions(store.CLOSED)[0]
     assert closed["realised_pnl"] == pytest.approx(9.5), "entry fee taken off"
     assert closed["fees_in_pnl"] == 1
     open_row = store.list_positions(store.OPEN)[0]
     assert open_row["initial_stop"] is None, "unknown for a pre-existing trade"
+    # When the levels were set is not known, so they count from the upgrade.
     levels = store.list_levels(open_row["id"])
     assert {(r["kind"], r["price"], r["effective_ms"]) for r in levels} == {
-        ("stop_loss", 95.0, 1000), ("take_profit", 110.0, 1000)}
+        ("stop_loss", 95.0, T0), ("take_profit", 110.0, T0)}
     assert store.get_order(1) is None  # the orders table works with its new column
 
     # An older build opening the file writes user_version 2 back. The next
@@ -814,3 +817,148 @@ def test_a_migrated_wallet_passes_the_ledger_check(tmp_path, monkeypatch):
     status = svc.wallet_status()
     assert "ledger_mismatch" not in status
     assert status["wallet"]["realised_pnl"] == pytest.approx(9.5)
+
+
+def _v2_file_with(path, positions, cash=10_000.0):
+    """A file as the build before dated levels left it, with these rows."""
+    conn = sqlite3.connect(str(path))
+    for ddl in (_V2_WALLET, _V2_POSITIONS, _V2_ORDERS):
+        conn.execute(ddl)
+    conn.execute("INSERT INTO wallet VALUES (1, 'USDT', 10000, ?, 0, 20, "
+                 "'2026-01-01', 0, NULL)", (cash,))
+    for row in positions:
+        conn.execute(
+            f"INSERT INTO positions ({', '.join(row)}) "
+            f"VALUES ({', '.join('?' for _ in row)})", list(row.values()))
+    conn.execute("PRAGMA user_version = 2")
+    conn.commit()
+    conn.close()
+
+
+def _long(**fields):
+    row = dict(symbol="BTCUSDT", market="futures", side="long", quantity=10.0,
+               entry_price=100.0, notional=1000.0, leverage=1.0, margin=1000.0,
+               stop_loss=None, take_profit=None, status="open", opened_at="t",
+               opened_ms=T0, entry_fee=0.0)
+    row.update(fields)
+    return row
+
+
+def test_an_upgrade_does_not_test_a_trailed_spot_stop_against_old_lows(
+        tmp_path, market):
+    """Spot long at 100 with stop 96; a dip to 99 an hour in; the old build
+    trailed the stop to 102 at 20 hours with price at 105. Old spot reads
+    saw only the newest 1000 bars, so they never met the dip. Dating the
+    backfilled stop from the open closed the trade at 102 at the upgrade,
+    stamped seconds after the open, with price at 105."""
+    market.flat(T0, T0 + HOUR, 100.0)
+    market.bar(T0 + HOUR, 100.0, 100.0, 99.0, 100.0)
+    market.flat(T0 + HOUR + MIN, T0 + 21 * HOUR, 105.0)
+    _v2_file_with(tmp_path / "paper.sqlite3",
+                  [_long(market="spot", stop_loss=102.0, opened_ms=T0 + 30_000)],
+                  cash=9_000.0)
+    store._initialised.clear()
+
+    upgrade = T0 + 20 * HOUR + 5 * MIN
+    market.now = upgrade
+    status = svc.wallet_status()
+    assert status["open_count"] == 1, "102 was set at 20h; the 99 low came at 1h"
+    pid = status["open_positions"][0]["position_id"]
+    assert [(r["kind"], r["price"], r["effective_ms"])
+            for r in store.list_levels(pid)] == [("stop_loss", 102.0, upgrade)]
+
+    # From the upgrade on, the stop is enforced as usual.
+    market.bar(T0 + 20 * HOUR + 10 * MIN, 105.0, 105.0, 101.5, 103.0)
+    market.now = T0 + 20 * HOUR + 12 * MIN
+    fill = svc.wallet_status()["settled_this_check"][0]
+    assert fill["reason"] == "stop_loss" and fill["exit_price"] == 102.0
+    assert store.get_position(pid)["closed_ms"] == T0 + 20 * HOUR + 10 * MIN
+
+
+def test_a_stop_moved_by_an_older_build_is_enforced_after_the_upgrade(market):
+    """A rollback: this build opens a long at 100 with stop 96; the older
+    build moves the stop to 98 by writing the column alone. Settlement kept
+    using the 96 row while the wallet showed 98, so a later dip to 97.5
+    did not stop it."""
+    _wallet()
+    market.flat(T0, T0 + 40 * MIN, 100.0)
+    market.now = T0 + 30_000
+    pid = svc.open_trade("BTCUSDT", "long", 1000.0, "futures", 1.0,
+                         stop_loss=96.0)["opened"]["position_id"]
+    market.now = T0 + 10 * MIN
+    svc.wallet_status()
+
+    conn = sqlite3.connect(str(store.db_path()))
+    conn.execute("UPDATE positions SET stop_loss = 98 WHERE id = ?", (pid,))
+    conn.execute("PRAGMA user_version = 2")  # what the older build writes
+    conn.commit()
+    conn.close()
+    store._initialised.clear()  # this build starts again
+
+    # The dip to 97 came before the upgrade, and when the stop moved to 98
+    # is not known, so it is not taken as a stop-out at 98.
+    market.bar(T0 + 40 * MIN, 100.0, 100.0, 97.0, 100.0)
+    market.flat(T0 + 41 * MIN, T0 + 46 * MIN, 100.0)
+    market.now = T0 + 45 * MIN
+    status = svc.wallet_status()
+    assert status["open_count"] == 1
+    assert status["open_positions"][0]["stop_loss"] == 98.0
+    last = store.list_levels(pid)[-1]
+    assert (last["kind"], last["price"], last["effective_ms"]) == (
+        "stop_loss", 98.0, T0 + 45 * MIN)
+    assert "older build" in last["note"]
+
+    market.bar(T0 + 47 * MIN, 100.0, 100.0, 97.5, 99.0)
+    market.flat(T0 + 48 * MIN, T0 + 50 * MIN, 99.0)
+    market.now = T0 + 49 * MIN
+    fill = svc.wallet_status()["settled_this_check"][0]
+    assert fill["reason"] == "stop_loss" and fill["exit_price"] == 98.0
+    assert store.get_position(pid)["initial_stop"] == 96.0
+
+
+def test_a_rerun_migration_adds_rows_only_where_a_column_moved(monkeypatch):
+    """After a rollback each open position's columns are compared with its
+    latest dated rows: unchanged ones get nothing, a stop the older build
+    added becomes the first stop, and a position the older build opened
+    gets rows from the upgrade on."""
+    clock = {"now": T0}
+    monkeypatch.setattr(store, "now_ms", lambda: clock["now"])
+    store.reset_wallet(10_000.0, "USDT", 0.0, 20.0)
+    kept = store.add_position(**_long(stop_loss=96.0, take_profit=110.0,
+                                      opened_ms=T0 - HOUR))["id"]
+    no_stop = store.add_position(**_long(take_profit=110.0,
+                                         opened_ms=T0 - HOUR))["id"]
+    # A filled order's target counts from the bar after the fill, which can
+    # be ahead of the clock when the older build moves it.
+    ahead = store.add_position(target_from_ms=T0 + HOUR + MIN,
+                               **_long(take_profit=110.0, opened_ms=T0))["id"]
+
+    conn = sqlite3.connect(str(store.db_path()))
+    conn.execute("UPDATE positions SET stop_loss = 95 WHERE id = ?", (no_stop,))
+    conn.execute("UPDATE positions SET take_profit = 108 WHERE id = ?", (ahead,))
+    conn.execute(
+        "INSERT INTO positions (symbol, market, side, quantity, entry_price, "
+        "notional, leverage, margin, stop_loss, status, opened_at, opened_ms, "
+        "entry_fee) VALUES ('ETHUSDT', 'futures', 'long', 1, 100, 100, 1, 100, "
+        "90, 'open', 't', ?, 0)", (T0 + 10 * MIN,))
+    conn.execute("PRAGMA user_version = 2")
+    conn.commit()
+    conn.close()
+    store._initialised.clear()
+    clock["now"] = T0 + HOUR
+
+    assert len(store.list_levels(kept)) == 2, "nothing moved, nothing added"
+    added = store.list_levels(no_stop)[-1]
+    assert (added["kind"], added["price"], added["effective_ms"]) == (
+        "stop_loss", 95.0, T0 + HOUR)
+    assert store.get_position(no_stop)["initial_stop"] == 95.0
+    moved = store.list_levels(ahead)
+    assert [(r["price"], r["effective_ms"]) for r in moved] == [
+        (110.0, T0 + HOUR + MIN), (108.0, T0 + HOUR + MIN)]
+    assert px.level_in_force(moved, "take_profit", T0 + HOUR + MIN) == 108.0
+    opened_by_old = store.list_positions(store.OPEN)[0]
+    assert opened_by_old["symbol"] == "ETHUSDT"
+    assert opened_by_old["initial_stop"] is None, "unknown: it had no rows"
+    assert [(r["kind"], r["price"], r["effective_ms"])
+            for r in store.list_levels(opened_by_old["id"])] == [
+        ("stop_loss", 90.0, T0 + HOUR)]

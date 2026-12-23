@@ -319,8 +319,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
     Runs when the file's user_version is older than this code's. Each step
     is also safe to run twice, because an older build that opens the file
     later writes its own, lower user_version back: the next start runs this
-    again, and the per-row marker below keeps the fee from being taken off
-    a second time.
+    again, the per-row marker below keeps the fee from being taken off a
+    second time, and the level check adds a row only where a position's
+    stop or target no longer matches its latest dated row.
     """
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version >= _SCHEMA_VERSION:
@@ -341,27 +342,68 @@ def _migrate(conn: sqlite3.Connection) -> None:
         f"AND realised_pnl IS NOT NULL"
     )
 
-    # Open positions from before levels were dated keep their stop and
-    # target as rows dated from the open: when they were last moved is not
-    # known, and that is what the settler assumed for them until now.
-    undated = conn.execute(
-        f"""
-        SELECT id, stop_loss, take_profit, opened_ms FROM positions
-         WHERE status = '{OPEN}'
-           AND (stop_loss IS NOT NULL OR take_profit IS NOT NULL)
-           AND id NOT IN (SELECT position_id FROM position_levels)
-        """
+    _date_undated_levels(conn)
+
+
+def _date_undated_levels(conn: sqlite3.Connection) -> None:
+    """Give each open position a dated row for the stop and target it shows.
+
+    Settlement enforces the latest dated row of each kind, while the
+    positions' columns are what wallet status shows. Two things leave them
+    apart: a file from before levels were dated has no rows at all, and
+    after a rollback an older build moved a stop by writing the column
+    alone (rule bots trail theirs on every run). When either change was
+    made is not known, so the missing row counts from now.
+
+    Dating it from the open instead tested a stop trailed weeks later
+    against lows from before it existed: old spot reads saw only the newest
+    1000 bars, so a spot trade the old build had kept open was stopped out
+    at the upgrade, at a price set long after the low that "hit" it. The
+    cost of dating from now is that a level crossed between the old build's
+    last check and the upgrade, and recovered, is not booked. Liquidation
+    is not a dated level and is still checked from the open.
+    """
+    stamp = now_ms()
+    positions = conn.execute(
+        f"SELECT id, stop_loss, take_profit, initial_stop FROM positions "
+        f"WHERE status = '{OPEN}'"
     ).fetchall()
-    for row in undated:
+    for row in positions:
+        dated = conn.execute(
+            "SELECT kind, price, effective_ms FROM position_levels "
+            "WHERE position_id = ? ORDER BY effective_ms, id", (row["id"],),
+        ).fetchall()
+        latest = {level["kind"]: level for level in dated}
+        note = (
+            "changed by an older build; time unknown" if dated
+            else "set by an older build that did not date levels; time unknown"
+        )
         for kind in (STOP, TARGET):
-            if row[kind] is not None:
-                conn.execute(
-                    "INSERT INTO position_levels (position_id, kind, price, "
-                    "set_ms, effective_ms, note) VALUES (?, ?, ?, ?, ?, ?)",
-                    (row["id"], kind, float(row[kind]), int(row["opened_ms"]),
-                     int(row["opened_ms"]),
-                     "set before levels were dated; time unknown"),
-                )
+            shown = row[kind]
+            start = stamp
+            if kind in latest:
+                if _same_level(latest[kind]["price"], shown):
+                    continue
+                # Never behind the row it replaces (a target dated from the
+                # bar after a fill can sit a minute ahead), or that row
+                # would take over again once its time came.
+                start = max(stamp, int(latest[kind]["effective_ms"]))
+            elif shown is None:
+                continue
+            _insert_level(conn, row["id"], kind, shown, stamp, start, note)
+            # A stop added by an older build to a trade this build opened
+            # without one is its first stop. A trade with no rows at all
+            # was opened by an older build: its first stop stays unknown.
+            if (kind == STOP and shown is not None and dated
+                    and STOP not in latest and row["initial_stop"] is None):
+                conn.execute("UPDATE positions SET initial_stop = ? WHERE id = ?",
+                             (float(shown), row["id"]))
+
+
+def _same_level(a: Optional[float], b: Optional[float]) -> bool:
+    if a is None or b is None:
+        return a is None and b is None
+    return float(a) == float(b)
 
 
 def _now() -> str:
