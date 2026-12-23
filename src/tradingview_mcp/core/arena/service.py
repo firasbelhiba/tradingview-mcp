@@ -1263,9 +1263,11 @@ def _heartbeats_block() -> Dict[str, Any]:
     return out
 
 
-def standings(arena: str) -> dict:
+def standings(arena: str, include_series: bool = False) -> dict:
     """The leaderboard: every agent ranked by return after AI cost, each
-    against BTC over its own window, with what it cost and what it is doing."""
+    against BTC over its own window, with what it cost and what it is doing.
+    ``include_series`` adds each agent's hourly equity and BTC buy-and-hold,
+    thinned to at most SERIES_MAX_POINTS points, and P&L per UTC day."""
     record = store.get_arena((arena or "").strip().lower()) if store.db_path().exists() else None
     if not record:
         return make_error(ErrorCode.RECORD_NOT_FOUND, f"No arena {arena!r}.",
@@ -1280,8 +1282,10 @@ def standings(arena: str) -> dict:
     agents = store.list_agents(record["id"])
     bench = store.equity_series(record["id"], 0)
     bench_equity = float(bench[-1]["equity"]) if bench else start
+    recorded: Dict[str, List[Dict[str, Any]]] = {}
     for agent in agents:
         series = store.equity_series(record["id"], agent["id"])
+        recorded[agent["name"]] = series
         values = [float(r["equity"]) for r in series]
         equity = values[-1] if values else start
         closed = _closed_positions(agent["space"])
@@ -1357,7 +1361,7 @@ def standings(arena: str) -> dict:
     hours = len(bench) or max((len(store.equity_series(record["id"], a["id"]))
                                for a in store.list_agents(record["id"])), default=0)
     total_trades = sum(r["trades"] for r in rows)
-    return {
+    out = {
         "arena": describe_arena(record),
         "leaderboard": rows,
         "ranking": (
@@ -1392,6 +1396,85 @@ def standings(arena: str) -> dict:
             "each agent's status, and say plainly whether anyone beats simply "
             "holding BTC after AI cost. If heartbeats.stale, say so first."
         ),
+    }
+    if include_series:
+        out["series"] = _series_block(record, recorded, bench)
+        out["display_hint"] += (
+            " With series: draw one equity line per agent and a dashed BTC "
+            "buy-and-hold line, with the starting balance as a reference, and a "
+            "daily P&L bar strip under it.")
+    return out
+
+
+# ── Equity over time ──────────────────────────────────────────────────────────
+
+SERIES_MAX_POINTS = 200
+_HOUR_MS = 3_600_000
+_DAY_MS = 86_400_000
+
+
+def series_step_ms(first_ms: Optional[int], last_ms: Optional[int],
+                   max_points: int = SERIES_MAX_POINTS) -> int:
+    """The window that keeps every line at or under ``max_points`` points:
+    one hour, or as many whole hours as needed. One window for every line,
+    so they stay aligned."""
+    if first_ms is None or last_ms is None:
+        return _HOUR_MS
+    hours = (last_ms - first_ms) // _HOUR_MS + 1
+    return _HOUR_MS * max(1, -(-hours // (max_points - 2)))
+
+
+def thin_series(points: List[List[Any]], step_ms: int) -> List[List[Any]]:
+    """The first point, then each window's close (its last point), so the
+    newest value is always kept. At most series_step_ms's ``max_points``
+    points when ``step_ms`` comes from it over the same span."""
+    if step_ms <= _HOUR_MS or len(points) <= 2:
+        return list(points)
+    out = [points[0]]
+    window = None
+    for p in points[1:]:
+        w = p[0] - p[0] % step_ms
+        if w == window:
+            out[-1] = p
+        else:
+            out.append(p)
+            window = w
+    return out
+
+
+def _daily(rows: List[Dict[str, Any]], start: float) -> List[Dict[str, Any]]:
+    return [{"day": (store.iso(d["period_ms"]) or "")[:10], "pnl": d["pnl"],
+             "equity": d["equity"]}
+            for d in stats.period_pnl(rows, _DAY_MS, start)]
+
+
+def _series_block(record: Dict[str, Any], recorded: Dict[str, List[Dict[str, Any]]],
+                  bench: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Hourly equity per agent and for BTC buy-and-hold, as [time, equity]
+    pairs thinned to at most SERIES_MAX_POINTS, and P&L per UTC day."""
+    start = float(record["starting_balance"])
+    lines = {name: [[r["hour_ms"], round(float(r["equity"]), 2)] for r in rows]
+             for name, rows in recorded.items()}
+    bench_line = [[r["hour_ms"], round(float(r["equity"]), 2)] for r in bench]
+    ends = [p[0] for line in [*lines.values(), bench_line] for p in line[:1] + line[-1:]]
+    step = series_step_ms(min(ends, default=None), max(ends, default=None))
+
+    def shown(line: List[List[Any]]) -> List[List[Any]]:
+        return [[store.iso(t), v] for t, v in thin_series(line, step)]
+    return {
+        "equity": {name: shown(line) for name, line in lines.items()},
+        "benchmark": shown(bench_line),
+        "benchmark_name": f"{record['benchmark']} buy and hold",
+        "starting_balance": start,
+        "step_hours": step // _HOUR_MS,
+        "points_max": SERIES_MAX_POINTS,
+        "daily_pnl": {name: _daily(rows, start) for name, rows in recorded.items()},
+        "benchmark_daily_pnl": _daily(bench, start),
+        "note": ("Measured equity, recorded each hour, before AI cost; each point "
+                 "is the hour's close (the current hour: its latest value). Lines "
+                 "longer than the limit keep one point per window of step_hours "
+                 "(that window's close). daily_pnl is the change per UTC day; the "
+                 "days add up to the total."),
     }
 
 

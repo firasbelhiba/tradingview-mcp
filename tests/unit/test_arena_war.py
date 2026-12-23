@@ -547,3 +547,94 @@ def test_the_recipe_prompt_leaves_out_a_rule_the_arena_turned_off():
     service.add_agent("war", "bot", "x")
     prompt = service.agent_recipe("war", "bot")["task_prompt"]
     assert "below the starting balance" not in prompt and "needs a stop" not in prompt
+
+
+# ── Equity series in the standings ────────────────────────────────────────────
+
+@pytest.mark.parametrize("hours", [1, 2, 50, 198, 199, 200, 201, 397, 1000, 8760])
+@pytest.mark.parametrize("offset_hours", [0, 5])
+def test_thinning_keeps_every_line_within_200_points_with_first_and_last(hours, offset_hours):
+    t0 = 1_700_000_000_000 - 1_700_000_000_000 % HOUR + offset_hours * HOUR
+    line = [[t0 + i * HOUR, float(i)] for i in range(hours)]
+    late = line[hours // 3:]  # a late joiner: same window, fewer points
+    step = service.series_step_ms(line[0][0], line[-1][0])
+    for points in (line, late):
+        if not points:
+            continue
+        out = service.thin_series(points, step)
+        assert len(out) <= service.SERIES_MAX_POINTS
+        assert out[0] == points[0] and out[-1] == points[-1]
+        assert [p[0] for p in out] == sorted({p[0] for p in out})
+    if hours <= 198:
+        assert service.thin_series(line, step) == line, "short lines are not thinned"
+
+
+def _record_hours(arena, hours, per_hour):
+    """Hourly equity rows for every agent and the benchmark, in one go."""
+    start = arena["starts_ms"] - arena["starts_ms"] % HOUR
+    agents = store.list_agents(arena["id"])
+    rows = [(arena["id"], aid, start + h * HOUR, start + h * HOUR + 60_000,
+             per_hour(aid, h))
+            for aid in [0] + [a["id"] for a in agents] for h in range(hours)]
+    with store._connect() as conn:
+        conn.executemany("INSERT INTO equity (arena_id, agent_id, hour_ms, at_ms, equity) "
+                         "VALUES (?, ?, ?, ?, ?)", rows)
+    return start
+
+
+def test_standings_with_series_give_thinned_curves_and_daily_pnl():
+    arena = _war(starting_balance=1000)
+    service.add_agent("war", "bull", "x")
+    service.add_agent("war", "flat", "x")
+    bull, flat = _agent("bull")["id"], _agent("flat")["id"]
+    first = _record_hours(arena, 300, lambda aid, h: 1000.0 + (h if aid == bull else
+                                                            0.0 if aid == flat else h / 2))
+    plain = service.standings("war")
+    assert "series" not in plain
+    out = service.standings("war", include_series=True)
+    series = out["series"]
+    assert set(series["equity"]) == {"bull", "flat"}
+    assert series["step_hours"] == 2 and series["points_max"] == 200
+    for line in [*series["equity"].values(), series["benchmark"]]:
+        assert 2 < len(line) <= 200
+        assert line[0][0] == store.iso(first)
+    assert series["equity"]["bull"][-1] == [store.iso(first + 299 * HOUR), 1299.0]
+    assert series["benchmark"][-1][1] == 1149.5
+    assert series["benchmark_name"] == "BTCUSDT buy and hold"
+    days = series["daily_pnl"]["bull"]
+    assert sum(d["pnl"] for d in days) == pytest.approx(299.0)
+    assert days[0]["day"] == store.iso(first)[:10] and len(days[0]["day"]) == 10
+    assert all(d["pnl"] == 0 for d in series["daily_pnl"]["flat"])
+    assert sum(d["pnl"] for d in series["benchmark_daily_pnl"]) == pytest.approx(149.5)
+    assert "before AI cost" in series["note"] and "With series" in out["display_hint"]
+    assert out["leaderboard"] == plain["leaderboard"], "the rows are unchanged"
+
+
+def test_a_short_arena_series_is_every_hour():
+    arena = _war()
+    service.add_agent("war", "bot", "x")
+    _record_hours(arena, 3, lambda aid, h: 10_000.0 + h)
+    series = service.standings("war", include_series=True)["series"]
+    assert series["step_hours"] == 1 and len(series["equity"]["bot"]) == 3
+
+
+def test_series_of_an_arena_with_nothing_recorded_are_empty():
+    _war()
+    service.add_agent("war", "bot", "x")
+    series = service.standings("war", include_series=True)["series"]
+    assert series["equity"] == {"bot": []} and series["benchmark"] == []
+    assert series["daily_pnl"] == {"bot": []} and series["step_hours"] == 1
+
+
+def test_the_standings_tool_passes_include_series():
+    import asyncio
+
+    from tradingview_mcp import sdk, server
+
+    _war()
+    service.add_agent("war", "bot", "x")
+    out = asyncio.run(server.mcp.call_tool("arena_standings",
+                                           {"arena": "war", "include_series": True}))
+    assert "series" in json.loads(sdk.result_text(out))
+    out = asyncio.run(server.mcp.call_tool("arena_standings", {"arena": "war"}))
+    assert "series" not in json.loads(sdk.result_text(out))

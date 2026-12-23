@@ -3270,20 +3270,22 @@ async def arena_list() -> dict:
 @mcp.tool(annotations=ToolAnnotations(title="Arena Leaderboard", readOnlyHint=True, destructiveHint=False, openWorldHint=True))
 async def arena_standings(
     arena: Annotated[str, Field(description="The arena's name")],
+    include_series: Annotated[bool, Field(description="Also return each agent's hourly equity and BTC buy-and-hold (at most 200 points per line) and P&L per UTC day, to draw the race as a chart")] = False,
 ) -> dict:
     """The leaderboard: agents ranked by return after AI cost, against BTC.
 
-    Each row: status (running, idle, paused, failing...), equity, return
-    before and after the estimated AI cost, max drawdown, Sharpe (once there
-    is enough data), trades, win rate, profit factor, fees, and the
-    difference from holding BTC since that agent joined. A Claude agent that
-    never ran has no rank. Includes a reliability note while the sample is
-    too small to separate skill from luck, and when the recorder or runner
-    last made a pass.
+    Each row: status (running, idle, paused, failing...), template, effort,
+    equity, return before and after the estimated AI cost, max drawdown,
+    Sharpe (once there is enough data), trades, win rate, profit factor,
+    fees, and the difference from holding BTC since that agent joined. A
+    Claude agent that never ran has no rank. Includes a reliability note
+    while the sample is too small to separate skill from luck, and when the
+    recorder or runner last made a pass. include_series adds the equity
+    curves and daily P&L.
     """
     try:
         from tradingview_mcp.core.arena import service as svc
-        return await asyncio.to_thread(svc.standings, arena)
+        return await asyncio.to_thread(svc.standings, arena, include_series)
     except Exception as e:
         return exception_to_envelope(e, context="arena_standings")
 
