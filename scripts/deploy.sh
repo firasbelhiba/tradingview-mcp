@@ -26,7 +26,9 @@
 # "rollback" (or the automatic one) restarts exactly what ran before.
 # After a healthy deploy, this project's other images are removed: those
 # labelled app=tradingview-mcp or named <name>, other than :local and
-# :previous. Other projects' images and the build cache are never touched.
+# :previous. An image any other repository names stays (a second instance's
+# :previous is its rollback). Other projects' images and the build cache
+# are never touched.
 set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -102,9 +104,23 @@ backup_data() {
   say "data backed up to $dest (newest $KEEP_BACKUPS kept)"
 }
 
-# This project's images other than :local and :previous. Each is removed
-# without force: one a container still uses, or one tagged in another
-# repository too, is refused by docker and stays.
+# True when every tag of image $1 is in repository $2, or it has none. The
+# label is on every image built from this Dockerfile, in any repository: an
+# image another repository names (a second instance's :previous, which no
+# container uses) is that instance's rollback, and docker would delete it.
+only_ours() {
+  local tags tag
+  tags="$(docker image inspect -f '{{range .RepoTags}}{{println .}}{{end}}' "$1" 2>/dev/null)" || return 1
+  while IFS= read -r tag; do
+    [ -n "$tag" ] || continue
+    case "$tag" in "$2":*) ;; *) return 1 ;; esac
+  done <<< "$tags"
+  return 0
+}
+
+# This project's images other than :local and :previous, and only those no
+# other repository names. Each is removed without force: one a container
+# still uses is refused by docker and stays.
 cleanup_images() {
   local keep repo
   keep="$(docker image inspect -f '{{.Id}}' "$IMAGE" "$PREVIOUS" 2>/dev/null || true)"
@@ -127,6 +143,7 @@ cleanup_images() {
     while read -r id; do
       [ -n "$id" ] || continue
       if printf '%s\n' "$keep" | grep -qxF "$id"; then continue; fi
+      only_ours "$id" "$repo" || continue
       if docker image rm "$id" >/dev/null 2>&1; then removed=$((removed + 1)); fi
     done
     say "removed $removed old image(s) of this project"
