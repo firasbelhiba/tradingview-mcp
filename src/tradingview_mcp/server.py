@@ -3298,6 +3298,25 @@ async def arena_trades(
         return exception_to_envelope(e, context="arena_trades")
 
 
+@mcp.tool(annotations=ToolAnnotations(title="Arena Head to Head", readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+async def arena_head_to_head(
+    arena: Annotated[str, Field(description="The arena's name")],
+) -> dict:
+    """Does each Claude agent beat the free rule bots once it pays for the model?
+
+    Each Claude agent against each rule bot, BTC buy-and-hold and doing
+    nothing, after its AI cost (estimated from tokens), on the hours both
+    were recorded: the return gap, the share of hours ahead, a bootstrap read
+    of whether the gap is more than luck ("too early" under 72 hours together
+    or 10 closed trades), and each agent's beta and correlation to BTC.
+    """
+    try:
+        from tradingview_mcp.core.arena import stats
+        return await asyncio.to_thread(stats.head_to_head, arena)
+    except Exception as e:
+        return exception_to_envelope(e, context="arena_head_to_head")
+
+
 @mcp.tool(annotations=ToolAnnotations(title="Stop Arena", readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False))
 async def arena_stop(
     arena: Annotated[str, Field(description="The arena's name")],

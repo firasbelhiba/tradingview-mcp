@@ -4,12 +4,13 @@ Leaderboard numbers from an agent's recorded equity and its closed trades.
 Pure functions over plain lists, so every number here can be checked by
 hand. Each says what it is and when it is too thin to mean much: a Sharpe
 ratio from three days of hourly points is mostly noise, and a 100% win rate
-over two trades is two trades.
+over two trades is two trades. head_to_head alone reads the arena store, to
+put those functions together for a whole arena.
 """
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 HOURS_PER_YEAR = 24 * 365
 
@@ -215,4 +216,414 @@ def edge(agent_series: List[Dict[str, Any]], bench_series: List[Dict[str, Any]],
     if few:
         out["withheld"] = (f"the probabilities are shown from {MIN_EDGE_TRADES} "
                            f"closed trades; {trades} so far")
+    return out
+
+
+# ── Trade results in R ────────────────────────────────────────────────────────
+
+def r_multiple(p: Dict[str, Any]) -> Optional[float]:
+    """A closed trade's net result in units of the risk taken at its first
+    stop: realised P&L / (|entry - first stop| x quantity). None without a
+    first stop (or one at the entry price): the risk is then not known."""
+    if p.get("realised_pnl") is None or p.get("initial_stop") is None:
+        return None
+    try:
+        risk = abs(float(p["entry_price"]) - float(p["initial_stop"])) * float(p["quantity"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if risk <= 0:
+        return None
+    return float(p["realised_pnl"]) / risk
+
+
+def pct_of_notional(p: Dict[str, Any]) -> Optional[float]:
+    """A closed trade's net result as a share of its size, in %."""
+    try:
+        notional = float(p.get("notional") or 0.0)
+    except (TypeError, ValueError):
+        return None
+    if p.get("realised_pnl") is None or notional <= 0:
+        return None
+    return float(p["realised_pnl"]) / notional * 100
+
+
+def r_stats(rs: Sequence[float]) -> Dict[str, Any]:
+    """Expectancy and the spread of results, in R."""
+    wins = [r for r in rs if r > 0]
+    losses = [r for r in rs if r <= 0]
+
+    def avg(xs: Sequence[float]) -> Optional[float]:
+        return round(sum(xs) / len(xs), 2) if xs else None
+    return {
+        "trades_in_r": len(rs),
+        "expectancy_r": avg(rs),
+        "avg_win_r": avg(wins),
+        "avg_loss_r": avg(losses),
+        "best_r": round(max(rs), 2) if rs else None,
+        "worst_r": round(min(rs), 2) if rs else None,
+    }
+
+
+def losing_streak(pnls: Sequence[float]) -> int:
+    """Most losing trades in a row (a trade at zero counts as a loss)."""
+    worst = run = 0
+    for x in pnls:
+        run = run + 1 if x <= 0 else 0
+        worst = max(worst, run)
+    return worst
+
+
+_STEPS = (0.1, 0.25, 0.5, 1.0, 2.0, 2.5, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0)
+
+
+def _quantile(sorted_values: Sequence[float], q: float) -> float:
+    return sorted_values[min(len(sorted_values) - 1, max(0, round(q * (len(sorted_values) - 1))))]
+
+
+def nice_step(values: Sequence[float], bins: int = 10) -> float:
+    """A round bin width that spreads the middle 90% of ``values`` over at
+    most ``bins`` bins."""
+    if not values:
+        return 1.0
+    ordered = sorted(values)
+    span = _quantile(ordered, 0.95) - _quantile(ordered, 0.05)
+    return next((s for s in _STEPS if span / s <= bins), _STEPS[-1])
+
+
+def histogram(values: Sequence[float], step: float, lo: Optional[float] = None,
+              hi: Optional[float] = None) -> List[Dict[str, Any]]:
+    """Counts of ``values`` in bins ``step`` wide, each centred on a multiple
+    of ``step`` (so a stop-out at -1R lands in the -1 bin). Values past
+    ``lo`` or ``hi`` are counted in the end bin, flagged ``or_less`` or
+    ``or_more``. Empty bins in between are kept, so the bars sit on an even
+    scale."""
+    if not values or step <= 0:
+        return []
+
+    def clamp(c: float) -> float:
+        if lo is not None:
+            c = max(c, lo)
+        if hi is not None:
+            c = min(c, hi)
+        return c
+    centres = [round(v / step) * step for v in values]
+    first, last = clamp(min(centres)), clamp(max(centres))
+    count = int(round((last - first) / step)) + 1
+    bins: List[Dict[str, Any]] = [{"at": round(first + i * step, 6), "count": 0, "wins": 0}
+                                  for i in range(count)]
+    for v, c in zip(values, centres):
+        b = bins[int(round((clamp(c) - first) / step))]
+        b["count"] += 1
+        b["wins"] += 1 if v > 0 else 0
+    if min(centres) < first:
+        bins[0]["or_less"] = True
+    if max(centres) > last:
+        bins[-1]["or_more"] = True
+    return bins
+
+
+# ── Head to head, after AI cost ───────────────────────────────────────────────
+#
+# Firas's question: does a Claude agent beat a free rule bot once it has paid
+# for the model? Each Claude agent is set against each rule bot, BTC
+# buy-and-hold and doing nothing, on the hours both were recorded.
+
+_HOUR_MS = 3_600_000
+# A resample costs one step per day-block; long series get fewer resamples
+# (never under 500) so a year-long arena stays quick.
+H2H_DRAWS = 2000
+H2H_WORK = 200_000
+_BOOT_CACHE: Dict[tuple, float] = {}
+
+
+def after_cost(series: Sequence[Dict[str, Any]],
+               runs: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Hourly equity less the AI cost of every run started by that hour."""
+    costs = sorted((int(r["started_ms"]), float(r.get("cost_usd") or 0.0)) for r in runs)
+    out, spent, i = [], 0.0, 0
+    for row in series:
+        while i < len(costs) and costs[i][0] <= row["at_ms"]:
+            spent += costs[i][1]
+            i += 1
+        out.append({**row, "equity": float(row["equity"]) - spent,
+                    "equity_before_cost": float(row["equity"]), "ai_cost": spent})
+    return out
+
+
+def block_bootstrap_beats(excess: Sequence[float], block: int = 24,
+                          draws: int = H2H_DRAWS, seed: int = 7,
+                          max_work: int = H2H_WORK) -> Optional[float]:
+    """Share of resamples whose total excess return is above zero.
+
+    The same resampling as bootstrap_beats (circular blocks of a day, which
+    keep the hour-to-hour dependence), summed from prefix sums so a resample
+    costs one step per block rather than one per hour. Cached on its inputs:
+    the same hours give the same answer."""
+    import random
+
+    n = len(excess)
+    if n < 2:
+        return None
+    block = max(1, min(block, n // 3))
+    full, rem = divmod(n, block)
+    per_draw = full + (1 if rem else 0)
+    draws = max(500, min(draws, max_work // per_draw))
+    key = (block, draws, seed, n, hash(tuple(excess)))
+    hit = _BOOT_CACHE.get(key)
+    if hit is not None:
+        return hit
+    prefix = [0.0]
+    for x in list(excess) * 2:
+        prefix.append(prefix[-1] + x)
+    rng = random.Random(seed)
+    above = 0
+    for _ in range(draws):
+        total = 0.0
+        for _ in range(full):
+            s = rng.randrange(n)
+            total += prefix[s + block] - prefix[s]
+        if rem:
+            s = rng.randrange(n)
+            total += prefix[s + rem] - prefix[s]
+        if total > 1e-12:  # prefix sums round: a flat series is not "above"
+            above += 1
+    share = above / draws
+    if len(_BOOT_CACHE) > 2000:
+        _BOOT_CACHE.clear()
+    _BOOT_CACHE[key] = share
+    return share
+
+
+def _r2(x: Optional[float]) -> Optional[float]:
+    """Two decimals, and never "-0.0" on the page."""
+    return None if x is None else round(x, 2) + 0.0
+
+
+def beta_and_correlation(xs: Sequence[float], ys: Sequence[float]
+                         ) -> Tuple[Optional[float], Optional[float]]:
+    """Beta of ``xs`` on ``ys`` and their correlation, from paired returns.
+    A flat ``xs`` has beta 0 and no correlation; a flat ``ys`` has neither."""
+    n = len(xs)
+    if n < 3 or n != len(ys):
+        return None, None
+    mx, my = sum(xs) / n, sum(ys) / n
+    cov = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / (n - 1)
+    vx = sum((x - mx) ** 2 for x in xs) / (n - 1)
+    vy = sum((y - my) ** 2 for y in ys) / (n - 1)
+    if vy <= 1e-18:
+        return None, None
+    beta = cov / vy
+    corr = cov / math.sqrt(vx * vy) if vx > 1e-18 else None
+    return beta, (max(-1.0, min(1.0, corr)) if corr is not None else None)
+
+
+def _paired_returns(a: Sequence[float], b: Sequence[float], log: bool
+                    ) -> Tuple[List[float], List[float]]:
+    """Hour-to-hour returns of two aligned series, where both are positive."""
+    ra, rb = [], []
+    for i in range(1, len(a)):
+        if a[i - 1] > 0 and a[i] > 0 and b[i - 1] > 0 and b[i] > 0:
+            if log:
+                ra.append(math.log(a[i] / a[i - 1]))
+                rb.append(math.log(b[i] / b[i - 1]))
+            else:
+                ra.append(a[i] / a[i - 1] - 1)
+                rb.append(b[i] / b[i - 1] - 1)
+    return ra, rb
+
+
+def _verdict(p: float, bar: float, vs: str) -> Tuple[str, str]:
+    if p >= bar:
+        return "ahead", f"strong evidence it beats {vs} after AI cost"
+    if p >= 0.80:
+        return "likely ahead", f"some evidence it beats {vs} after AI cost, not conclusive"
+    if p <= 1 - bar:
+        return "behind", f"strong evidence it does worse than {vs} after AI cost"
+    if p <= 0.20:
+        return ("likely behind",
+                f"some evidence it does worse than {vs} after AI cost, not conclusive")
+    return "unclear", "no evidence either way yet: could be luck"
+
+
+def _pct(new: float, old: float) -> Optional[float]:
+    return round((new / old - 1) * 100, 2) if old > 0 else None
+
+
+def compare(mine: Dict[str, Any], theirs: Dict[str, Any], vs: str, trades: int,
+            bar: float, now_ms: int, flat: bool = False) -> Dict[str, Any]:
+    """One cell: an agent (``mine``) against one opponent (``theirs``) on the
+    hours both were recorded. Each is ``{"net": {hour: equity after AI cost},
+    "raw": {hour: equity}}``; ``flat`` marks doing nothing (no returns to
+    correlate). ``vs`` names the opponent in the read ("holding BTC")."""
+    from tradingview_mcp.core.arena import store
+
+    hours = sorted(h for h in mine["net"] if h in theirs["net"])
+    n = len(hours)
+    cell: Dict[str, Any] = {"hours": n}
+    if n < 2:
+        cell.update(verdict="too early", p_ahead=None,
+                    read=f"too early: {n} h together, needs more than {MIN_EDGE_HOURS}")
+        return cell
+    a = [mine["net"][h] for h in hours]
+    b = [theirs["net"][h] for h in hours]
+    ar, br = _pct(a[-1], a[0]), _pct(b[-1], b[0])
+    ahead = sum(1 for i in range(1, n) if a[0] > 0 and b[0] > 0
+                and a[i] / a[0] > b[i] / b[0] * (1 + 1e-12))
+    cell.update({
+        "from": store.iso(hours[0]), "to": store.iso(hours[-1]),
+        "agent_return_pct": ar, "opponent_return_pct": br,
+        "gap_pct": round(ar - br, 2) if ar is not None and br is not None else None,
+        "hours_ahead_pct": round(ahead / (n - 1) * 100, 1),
+        "correlation": None, "p_ahead": None,
+    })
+    if n <= MIN_EDGE_HOURS:
+        cell.update(verdict="too early",
+                    read=f"too early: {n} h together, needs more than {MIN_EDGE_HOURS}")
+        return cell
+    if not flat:
+        _, corr = beta_and_correlation(*_paired_returns(
+            [mine["raw"][h] for h in hours], [theirs["raw"][h] for h in hours], log=False))
+        cell["correlation"] = _r2(corr)
+    # Completed hours only: the newest hour is rewritten on every tick until
+    # it closes, and leaving it out keeps the read (and its cache) still.
+    settled = n if hours[-1] + _HOUR_MS <= now_ms else n - 1
+    ra, rb = _paired_returns(a[:settled], b[:settled], log=True)
+    p = block_bootstrap_beats([x - y for x, y in zip(ra, rb)])
+    if trades < MIN_EDGE_TRADES:
+        cell.update(verdict="too early",
+                    read=f"too early: {trades} closed trade(s), needs {MIN_EDGE_TRADES}")
+        return cell
+    if p is None:
+        cell.update(verdict="too early", read="too early: not enough completed hours")
+        return cell
+    verdict, read = _verdict(p, bar, vs)
+    cell.update(p_ahead=round(p, 3), verdict=verdict, read=read)
+    return cell
+
+
+def _closed_count(space: str) -> int:
+    """Closed trades in an agent's wallet, read in its own space (0 if the
+    wallet cannot be read)."""
+    from tradingview_mcp.core.arena import service
+    from tradingview_mcp.core.services import paper_store
+
+    def read() -> int:
+        paper_store.select_wallet(None)
+        if not paper_store.db_path(None).exists():
+            return 0
+        return len(paper_store.list_positions(paper_store.CLOSED))
+    try:
+        return int(service.in_space(space, read))
+    except Exception:  # noqa: BLE001  an unreadable wallet counts as no trades
+        return 0
+
+
+def head_to_head(arena: Any, trade_counts: Optional[Dict[str, int]] = None,
+                 now_ms: Optional[int] = None) -> Dict[str, Any]:
+    """Each Claude agent against each rule bot, BTC buy-and-hold and doing
+    nothing, after AI cost, from the arena's recorded hours.
+
+    ``arena`` is a name or an arena record; ``trade_counts`` maps agent names
+    to closed trades when the caller has them (otherwise each wallet is read).
+    """
+    from tradingview_mcp.core.arena import rulebots, store
+    from tradingview_mcp.core.errors import ErrorCode, make_error
+
+    record = arena if isinstance(arena, dict) else (
+        store.get_arena((arena or "").strip().lower()) if store.db_path().exists() else None)
+    if not record:
+        return make_error(ErrorCode.RECORD_NOT_FOUND, f"No arena {arena!r}.",
+                          retryable=False)
+    now = now_ms if now_ms is not None else store.now_ms()
+    start = float(record["starting_balance"])
+    agents = store.list_agents(record["id"])
+    lines: Dict[str, Dict[str, Any]] = {}
+    for agent in agents:
+        runs = store.list_runs(agent["id"], 100_000)
+        rows = after_cost(store.equity_series(record["id"], agent["id"]), runs)
+        lines[agent["name"]] = {
+            "net": {r["hour_ms"]: r["equity"] for r in rows},
+            "raw": {r["hour_ms"]: r["equity_before_cost"] for r in rows},
+            "ai_cost": sum(float(r.get("cost_usd") or 0.0) for r in runs),
+        }
+    bench_rows = store.equity_series(record["id"], 0)
+    bench = {"net": {r["hour_ms"]: float(r["equity"]) for r in bench_rows}}
+    bench["raw"] = bench["net"]
+    claude = [a for a in agents if not rulebots.is_rule(a.get("model"))]
+    bots = [a for a in agents if rulebots.is_rule(a.get("model"))]
+    columns = ([{"name": b["name"], "kind": "rule bot", "model": b.get("model")} for b in bots]
+               + [{"name": "BTC buy & hold", "kind": "benchmark"},
+                  {"name": "Do nothing", "kind": "benchmark"}])
+    # Every cell is a test: with many, one looks good by chance alone, so the
+    # bar for "strong" rises with their number (Bonferroni), as in edge().
+    bar = 1 - 0.05 / max(1, len(claude) * len(columns))
+    rows_out = []
+    for agent in claude:
+        name = agent["name"]
+        mine = lines[name]
+        if trade_counts is not None and name in trade_counts:
+            trades = int(trade_counts[name] or 0)
+        else:
+            trades = _closed_count(agent["space"])
+        flat = {"net": {h: start for h in mine["net"]}}
+        flat["raw"] = flat["net"]
+        opponents = ([(b["name"], lines[b["name"]], b["name"], False) for b in bots]
+                     + [("BTC buy & hold", bench, "holding BTC", False),
+                        ("Do nothing", flat, "doing nothing", True)])
+        cells = [{"vs": col, **compare(mine, theirs, said, trades, bar, now, flat=is_flat)}
+                 for col, theirs, said, is_flat in opponents]
+        hours = sorted(h for h in mine["raw"] if h in bench["raw"])
+        beta = corr = None
+        if len(hours) > MIN_EDGE_HOURS:
+            beta, corr = beta_and_correlation(*_paired_returns(
+                [mine["raw"][h] for h in hours], [bench["raw"][h] for h in hours], log=False))
+        rows_out.append({
+            "agent": name,
+            "model": agent.get("model"),
+            "retired": bool(agent.get("retired_ms")),
+            "closed_trades": trades,
+            "ai_cost_usd": round(mine["ai_cost"], 2),
+            "hours": len(mine["net"]),
+            "beta_to_btc": _r2(beta),
+            "correlation_to_btc": _r2(corr),
+            **({} if len(hours) > MIN_EDGE_HOURS else {
+                "beta_note": f"too early: {len(hours)} h with BTC, needs more than "
+                             f"{MIN_EDGE_HOURS}"}),
+            "cells": cells,
+        })
+    out: Dict[str, Any] = {
+        "arena": record["name"],
+        "columns": columns,
+        "rows": rows_out,
+        "bar_for_strong": round(bar, 4),
+        "minimums": {"hours_together_more_than": MIN_EDGE_HOURS,
+                     "closed_trades": MIN_EDGE_TRADES},
+        "how_to_read": (
+            "Each Claude agent's equity has the AI cost of every run started by "
+            "that hour taken off (estimated from token counts; rule bots cost "
+            "nothing). On the hours both were recorded: gap_pct is the agent's "
+            "return minus the other's, in points; hours_ahead_pct the share of "
+            "those hours it was ahead; p_ahead the share of day-block bootstrap "
+            "resamples of the hourly difference that come out above zero "
+            "(completed hours). p_ahead needs more than "
+            f"{MIN_EDGE_HOURS} hours together and {MIN_EDGE_TRADES} closed trades; "
+            "before that the cell says too early. 'Strong' needs p_ahead above "
+            "bar_for_strong, which rises with the number of cells. Beta and "
+            "correlation use hourly returns before AI cost: beta 1 moves like "
+            "holding BTC, 0 not at all."
+        ),
+        "as_of": store.iso(now),
+        "display_hint": (
+            "If the person is looking at this, draw a matrix: Claude agents as "
+            "rows; rule bots, BTC buy & hold and doing nothing as columns; each "
+            "cell the gap after AI cost, green or red, with its verdict. Say "
+            "'too early' plainly where it applies, and give each agent's beta "
+            "to BTC."
+        ),
+    }
+    if not claude:
+        out["note"] = "No Claude agents in this arena yet: nothing to compare."
+    elif not bots:
+        out["note"] = ("No rule bots in this arena: add one (arena_templates lists "
+                       "them) to compare with a free strategy.")
     return out
