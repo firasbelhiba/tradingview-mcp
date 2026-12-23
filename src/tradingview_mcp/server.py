@@ -2689,6 +2689,10 @@ async def paper_trade_modify(
             "for the default one. Each name is a separate balance, with its "
             "own positions, orders and history"),
     ] = None,
+    note: Annotated[
+        Optional[str],
+        Field(description="Why the level moved, kept in the position's history"),
+    ] = None,
 ) -> dict:
     """Set or move the stop and target on an open simulated position.
 
@@ -2706,7 +2710,7 @@ async def paper_trade_modify(
     """
     try:
         return await asyncio.to_thread(
-            _paper_modify, position_id, stop_loss, take_profit, wallet
+            _paper_modify, position_id, stop_loss, take_profit, wallet, note
         )
     except Exception as e:
         return exception_to_envelope(e, context="paper_trade_modify")

@@ -625,7 +625,7 @@ def test_an_agent_line_reads_only_what_the_standings_carry():
                            "trades": 4, "status": "failing: timeout"})
     assert "(+1.20% after AI cost)" in line and "(-0.50% vs BTC)" in line
     assert line.endswith("· failing: timeout")
-    assert ds._agent_line({"agent": "x"}) == "?. x · 0 trades"
+    assert ds._agent_line({"agent": "x"}) == "– x · 0 trades", "no rank: a dash, never None or ?"
 
 
 def _summary_env(monkeypatch):

@@ -177,7 +177,8 @@ def run(agent: Dict[str, Any], arena: Dict[str, Any],
             summary = f"Closed {symbol}: {d['reason']}."
         elif d["action"] == "trail" and pos is not None and d.get("stop") \
                 and d["stop"] > (pos.get("stop_loss") or 0) and d["stop"] < _live(symbol) * 0.998:
-            call("paper_trade_modify", {"position_id": pos["id"], "stop_loss": round(d["stop"], 8)})
+            call("paper_trade_modify", {"position_id": pos["id"], "stop_loss": round(d["stop"], 8),
+                                        "note": d["reason"]})
             summary = f"Raised the stop on {symbol} to {d['stop']:.2f}."
         else:
             summary = f"No trade: {d['reason']}."

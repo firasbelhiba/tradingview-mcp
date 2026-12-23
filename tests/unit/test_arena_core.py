@@ -687,7 +687,7 @@ def test_the_dashboard_draws_an_unranked_agent_without_a_number():
 
     page = dashboard.page()
     assert "${r.rank}." not in page
-    assert '${r.rank == null ? "–" : r.rank + "."}' in page
+    assert 'const place = r => r.rank == null ? "–" : Number(r.rank) + ".";' in page
     # The Leader card is the agent ranked first, never an unranked one.
     assert "d.leaderboard.find(r => r.rank === 1)" in page
     assert "const lead = d.leaderboard[0]" not in page
