@@ -3077,7 +3077,8 @@ async def position_size(
     Returns notional, quantity, margin, loss at the stop including fees,
     reward-to-risk and break-even win rate, and the paper_trade_open call,
     plus the wallet's open risk to stops and BTC-beta exposure before and
-    after, with a warning past the limit.
+    after. Warns past the open-risk limit, on a stop inside one 4h ATR, and
+    with a high-impact USD release within 6 hours.
     """
     try:
         from tradingview_mcp.core.services import decision_service as d

@@ -37,6 +37,12 @@ def _isolated(tmp_path, monkeypatch):
         monkeypatch.setattr(mod, "mark_price", lambda s, m: (100.0, "test"))
         monkeypatch.setattr(mod, "bars_since", lambda s, since, m, now_ms=None: ([], "1m"))
         monkeypatch.setattr(mod, "funding_cost", lambda *a, **k: (0.0, 0))
+
+    def offline(*a, **k):
+        raise bn.BinanceUnavailable("offline in tests")
+    # Sizing reads the 4h ATR and betas from Binance; tests that need
+    # candles fake them on top of this.
+    monkeypatch.setattr(bn, "fetch_candles", offline)
     d._beta_cache.clear()
     yield
     d._beta_cache.clear()
@@ -369,3 +375,47 @@ def test_trade_context_shows_open_risk_with_a_wallet(monkeypatch):
 def test_bar_length_uses_binance_spelling():
     assert d._bar_ms("1D") == DAY and d._bar_ms("4h") == H4
     assert d._bar_ms("1M") is None  # a month, not a minute
+
+
+# ── Sizing warnings: a stop inside noise, a release about to land ────────────
+
+def test_sizing_warns_on_a_stop_inside_one_4h_atr(monkeypatch):
+    monkeypatch.setattr(d, "_atr_4h", lambda s: 10.0)
+    paper_store.reset_wallet(10_000.0, "USDT", 0.0, 10.0)
+    out = d.position_size("BTC", 100.0, 95.0, risk_pct=1.0)
+    assert out["stop_atr_4h"] == 0.5
+    assert "0.5 of one 4h ATR" in out["warning"]
+    monkeypatch.setattr(d, "_atr_4h", lambda s: 4.0)
+    out = d.position_size("BTC", 100.0, 95.0, risk_pct=1.0)
+    assert out["stop_atr_4h"] == 1.25 and "warning" not in out
+
+
+def test_sizing_warns_on_a_release_within_six_hours(monkeypatch):
+    monkeypatch.setattr(d, "_macro_within", lambda h: {"title": "Core PCE", "in_hours": 0.8})
+    paper_store.reset_wallet(10_000.0, "USDT", 0.0, 10.0)
+    out = d.position_size("BTC", 100.0, 95.0, risk_pct=1.0)
+    assert "Core PCE in 0.8 h" in out["warning"]
+
+
+def test_macro_within_reads_the_calendar(monkeypatch):
+    nxt = {"title": "CPI", "in_hours": 3.0}
+    monkeypatch.setattr(calendar_service, "upcoming", lambda h, imp, c: {"next": nxt})
+    assert d._macro_within(6) == nxt
+    monkeypatch.setattr(calendar_service, "upcoming",
+                        lambda h, imp, c: {"next": {"title": "CPI", "in_hours": 9.0}})
+    assert d._macro_within(6) is None
+    monkeypatch.setattr(calendar_service, "upcoming",
+                        lambda h, imp, c: {"error": {"message": "down"}})
+    assert d._macro_within(6) is None
+
+
+def test_atr_4h_is_the_closed_bar_wilder_atr(monkeypatch):
+    now = int(time.time() * 1000)
+    bars = _dated(300, H4, now - now % H4)
+    monkeypatch.setattr(bn, "fetch_candles", lambda s, tf, limit: (bars, "test"))
+    from tradingview_mcp.core.services.indicators_calc import calc_atr
+    closed = bars[:-1]
+    want = calc_atr([c["high"] for c in closed], [c["low"] for c in closed],
+                    [c["close"] for c in closed], 14)[-1]
+    assert d._atr_4h("BTCUSDT") == pytest.approx(want)
+    assert d.market_regime("BTC", ["4h"])["timeframes"][0]["atr"] == pytest.approx(want, rel=1e-6)

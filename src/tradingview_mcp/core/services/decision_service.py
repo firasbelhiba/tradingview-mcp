@@ -503,6 +503,7 @@ _DEFAULT_RISK_PCT = 1.0
 _OPEN_RISK_LIMIT_PCT = 6.0
 _BETA_BARS = 180          # 4h bars: 30 days
 _BETA_TTL_S = 3600.0
+_MACRO_WARN_H = 6
 _beta_cache: Dict[str, tuple] = {}
 
 
@@ -596,6 +597,31 @@ def open_risk(equity: float, limit_pct: float = _OPEN_RISK_LIMIT_PCT) -> dict:
     return out
 
 
+def _atr_4h(symbol: str) -> Optional[float]:
+    """The 4h Wilder ATR on Binance closed bars, as market_regime reads it."""
+    try:
+        candles, _ = bn.fetch_candles(symbol, "4h", 300)
+    except Exception:  # noqa: BLE001 - the check is skipped
+        return None
+    closed = candles[:-1]
+    if len(closed) < 15:
+        return None
+    return calc_atr([c["high"] for c in closed], [c["low"] for c in closed],
+                    [c["close"] for c in closed], 14)[-1]
+
+
+def _macro_within(hours: float) -> Optional[dict]:
+    """The next high-impact USD release if it is within ``hours``."""
+    from tradingview_mcp.core.services import calendar_service
+
+    try:
+        cal = calendar_service.upcoming(hours, "High", ["USD"])
+    except Exception:  # noqa: BLE001 - the check is skipped
+        return None
+    nxt = (cal or {}).get("next") if isinstance(cal, dict) and not cal.get("error") else None
+    return nxt if nxt and 0 <= nxt.get("in_hours", hours + 1) <= hours else None
+
+
 # ── Position sizing ───────────────────────────────────────────────────────────
 
 def position_size(symbol: str, entry: Optional[float], stop: float,
@@ -609,7 +635,8 @@ def position_size(symbol: str, entry: Optional[float], stop: float,
     risk given, 1%, or half the arena's maximum when that is lower: five
     positions at the maximum on coins that move together are one big bet.
     Reports the wallet's open risk to stops and BTC-beta exposure before and
-    after this trade, and warns past the limit.
+    after this trade, and warns past the limit, on a stop inside one 4h ATR,
+    or with a high-impact USD release within 6 hours.
     """
     from tradingview_mcp.core.arena import rules
     from tradingview_mcp.core.services import paper_store
@@ -689,6 +716,18 @@ def position_size(symbol: str, entry: Optional[float], stop: float,
     }
     if risk_basis:
         out["risk_pct_basis"] = risk_basis
+    warnings: List[str] = []
+    atr4 = _atr_4h(sym)
+    if atr4:
+        out["stop_atr_4h"] = round(abs(entry - stop) / atr4, 2)
+        if out["stop_atr_4h"] < 1:
+            warnings.append(f"The stop is {out['stop_atr_4h']} of one 4h ATR away; "
+                            "stops inside one ATR tend to be hit by noise.")
+    soon = _macro_within(_MACRO_WARN_H)
+    if soon:
+        warnings.append(f"{soon.get('title', 'A high-impact USD release')} in "
+                        f"{soon.get('in_hours')} h: a release this close can run a "
+                        "tight stop either way.")
     limit = float((arena_rules or {}).get("max_daily_loss_pct") or _OPEN_RISK_LIMIT_PCT)
     try:
         book = open_risk(equity, limit)
@@ -706,10 +745,12 @@ def position_size(symbol: str, entry: Optional[float], stop: float,
         out["portfolio"] = book
         if after > limit:
             line = "the arena's daily-loss line" if arena_rules else "the limit"
-            out["warning"] = (
+            warnings.append(
                 f"If every stop filled together you would lose {after}% of "
                 f"equity, past {line} of {limit:g}%. Size down or close "
                 "something first.")
+    if warnings:
+        out["warning"] = " ".join(warnings)
     if take_profit:
         reward = abs(take_profit - entry) / entry
         if (side == "long") != (take_profit > entry):

@@ -25,6 +25,12 @@ def _isolated(tmp_path, monkeypatch):
         monkeypatch.setattr(mod, "bars_since",
                             lambda s, since, m, now_ms=None: ([], "1m"))
         monkeypatch.setattr(mod, "funding_cost", lambda *a, **k: (0.0, 0))
+
+    def offline(*a, **k):
+        raise bn.BinanceUnavailable("offline in tests")
+    # Sizing reads the 4h ATR and betas from Binance; tests that need
+    # candles fake them on top of this.
+    monkeypatch.setattr(bn, "fetch_candles", offline)
     yield
     for mod in (paper_store, arena_store):
         mod._initialised.clear()
