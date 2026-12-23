@@ -324,6 +324,32 @@ def test_each_pass_writes_the_heartbeat_and_prunes_old_steps(monkeypatch):
     assert len(store.run_steps(run)) == 1, "kept 90 days"
 
 
+def test_the_heartbeat_keeps_beating_during_a_long_run(monkeypatch):
+    """One xhigh run of three 11-minute calls outlasts the 30-minute stale
+    limit; the loop's heartbeat is written after each call and tool round."""
+    clock = _clock(monkeypatch, _tomorrow(0, 2))
+    monkeypatch.setenv("TRADINGVIEW_MCP_AGENT_EFFORT", "xhigh")
+    agent, arena = _arena(every=60)
+    monkeypatch.setattr(runner, "call_tool", lambda name, args: ("{}", False))
+    ages = []
+
+    def eleven_minutes(_n):
+        clock["now"] += 11 * MIN
+        ages.append((clock["now"] - int(store.get_setting("heartbeat-runner"))) // MIN)
+
+    replies = lambda: (_resp("tool_use", _use(1, "fear_greed")),  # noqa: E731
+                       _resp("tool_use", _use(2, "fear_greed")),
+                       _resp("end_turn", _text("done")))
+    runner.tick(on=True, client=FakeClaude(*replies(), on_call=eleven_minutes))
+    assert store.last_run(agent["id"])["error"] is None
+    assert ages == [11, 11, 11], "never older than one call"
+
+    # An owner's "run now" is not the loop: it leaves the heartbeat alone.
+    store.set_setting("heartbeat-runner", "1")
+    runner.run_agent(agent, arena, client=FakeClaude(*replies()))
+    assert store.get_setting("heartbeat-runner") == "1"
+
+
 def test_runs_cut_off_by_a_restart_are_closed_and_keep_their_cost(monkeypatch):
     clock = _clock(monkeypatch, _tomorrow(3))
     agent, arena = _arena()

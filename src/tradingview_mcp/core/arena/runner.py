@@ -500,6 +500,14 @@ def _step(run_id: int, kind: str, **fields: Any) -> None:
         _note(f"step not recorded: {type(exc).__name__}: {exc}")
 
 
+def _beat() -> None:
+    """The runner loop's heartbeat (epoch ms), so standings know it is alive."""
+    try:
+        store.set_setting("heartbeat-runner", str(store.now_ms()))
+    except Exception as exc:  # noqa: BLE001 - a heartbeat must never break a run
+        _note(f"heartbeat not recorded: {type(exc).__name__}: {exc}")
+
+
 def _add_note(messages: List[Dict[str, Any]], model: str, note: str) -> None:
     """Put an operator note after the last user turn (not sent yet)."""
     last = messages[-1]
@@ -557,9 +565,14 @@ def _error_text(exc: BaseException) -> str:
 # ── One run ───────────────────────────────────────────────────────────────────
 
 def run_agent(agent: Dict[str, Any], arena: Dict[str, Any],
-              client=None) -> Dict[str, Any]:
-    """One run, in the agent's space. Records it and returns the record."""
+              client=None, heartbeat: bool = False) -> Dict[str, Any]:
+    """One run, in the agent's space. Records it and returns the record.
+    ``heartbeat``: the runner loop's run, so it also writes the loop's
+    heartbeat after each model call and tool round (one run can outlast
+    the stale limit). An owner's "run now" leaves it alone."""
     from tradingview_mcp.core.arena import rulebots
+
+    beat = _beat if heartbeat else (lambda: None)
 
     model = agent.get("model") or DEFAULT_MODEL
     rule = rulebots.is_rule(model)
@@ -671,6 +684,7 @@ def run_agent(agent: Dict[str, Any], arena: Dict[str, Any],
                              cost_usd=round(spend["cost"], 6),
                              tool_calls=totals["tool_calls"],
                              answered_by=",".join(spend["answered"]))
+            beat()
             if stop not in ("refusal", "schema_enforcement_failed") and brief_ids:
                 mark_seen(agent["id"], "brief", brief_ids)  # the model has read them
                 brief_ids = []
@@ -724,6 +738,7 @@ def run_agent(agent: Dict[str, Any], arena: Dict[str, Any],
                 results.append(result)
             messages.append({"role": "user", "content": results})
             store.update_run(run_id, tool_calls=totals["tool_calls"])
+            beat()
             if last_turn is not None:
                 error = last_turn[1]
                 summary = text or None
@@ -1137,7 +1152,7 @@ def tick(on: Optional[bool] = None, client=None,
                 store.skip_run(agent["id"], agent.get("model"), _SKIP_PACING, why)
                 skipped += 1
                 continue
-        run_agent(agent, arena, client=client)
+        run_agent(agent, arena, client=client, heartbeat=True)
         ran += 1
         store.set_setting("heartbeat-runner", str(store.now_ms()))
     return {"ran": ran, "skipped": skipped}
