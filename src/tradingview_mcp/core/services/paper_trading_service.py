@@ -12,8 +12,9 @@ decision be recorded, priced, and scored honestly afterwards.
 
 Honest by construction, because a flattering simulator is worse than none:
 
-  * Stops and targets settle against bar highs and lows since the position
-    opened, so a stop-out that price later recovered from still counts.
+  * Stops and targets settle against bar highs and lows since they were
+    set, so a stop-out that price later recovered from still counts, and a
+    stop moved today is never tested against yesterday's prices.
   * When one bar holds both the stop and the target, the stop fills.
   * Taker fees are charged on entry and exit; futures positions pay real
     funding, read from Binance's history.
@@ -153,6 +154,14 @@ def reset_wallet(balance: float, currency: str = "USDT",
     error = _use_wallet(wallet) or arena_rules.check_reset()
     if error:
         return error
+    with wallet_lock():
+        return _reset_wallet(balance, currency, fee_pct, max_leverage, note,
+                             confirm_wipe)
+
+
+def _reset_wallet(balance: float, currency: str, fee_pct: float,
+                  max_leverage: float, note: Optional[str],
+                  confirm_wipe: bool) -> dict:
     # A wallet is a file. Without a ceiling, a loop over wallet names is
     # a way to fill the disk of whoever is hosting this.
     if (not store.db_path().exists()
@@ -191,14 +200,17 @@ def reset_wallet(balance: float, currency: str = "USDT",
 
     previous = store.get_wallet()
     existing = store.list_positions() if previous else []
-    if existing and not confirm_wipe:
+    orders = store.list_orders() if previous else []
+    resting = [o for o in orders if o["status"] == store.PENDING]
+    if (existing or resting) and not confirm_wipe:
         closed = [p for p in existing if p["status"] == store.CLOSED]
         realised = sum(p["realised_pnl"] or 0.0 for p in closed)
         return make_error(
             ErrorCode.INVALID_PARAMETER,
             f"This wallet already holds {len(existing)} position(s) "
             f"({len(existing) - len(closed)} open, {len(closed)} closed, "
-            f"{realised:+.2f} realised). Resetting deletes all of it "
+            f"{realised:+.2f} realised) and {len(resting)} resting order(s). "
+            "Resetting deletes all of it "
             "permanently. Ask the person first, then pass confirm_wipe=true. "
             "If they wanted a NEW wallet rather than a fresh start, leave "
             "this one alone and pass wallet='<a name>' instead: a named "
@@ -206,6 +218,7 @@ def reset_wallet(balance: float, currency: str = "USDT",
             "To keep the history, read it with paper_trade_history instead.",
             open_positions=len(existing) - len(closed),
             closed_positions=len(closed),
+            resting_orders=len(resting),
             realised_pnl=round(realised, 2),
             needs="confirm_wipe=true",
             or_instead="wallet='<name>' to create a separate wallet",
@@ -226,6 +239,7 @@ def reset_wallet(balance: float, currency: str = "USDT",
             "note": wallet["note"],
         },
         "positions_discarded": discarded,
+        "orders_discarded": len(orders),
         "display_hint": display_hints.WALLET_CREATED,
         "simulation": _SIMULATION_NOTICE,
         "database": str(store.db_path()),
@@ -234,19 +248,42 @@ def reset_wallet(balance: float, currency: str = "USDT",
 
 # ── Settlement ────────────────────────────────────────────────────────────────
 
+def _levels_of(position: Dict[str, Any]) -> List[dict]:
+    """The position's dated stops and targets, oldest first.
+
+    A row written by an older build may have a level with no dated row;
+    it is treated as set when the position opened, as it always was.
+    """
+    rows = store.list_levels(position["id"])
+    kinds = {r["kind"] for r in rows}
+    for kind in (store.STOP, store.TARGET):
+        if kind not in kinds and position.get(kind) is not None:
+            rows.append({"kind": kind, "price": position[kind],
+                         "effective_ms": position["opened_ms"], "id": 0})
+    return sorted(rows, key=lambda r: (r["effective_ms"], r.get("id") or 0))
+
+
 def _settle_one(position: Dict[str, Any], wallet: Dict[str, Any]) -> Optional[dict]:
-    """Close the position if a level was reached since it opened."""
+    """Close the position if a level was reached since it was last checked.
+
+    Only bars after the position's cursor are read, and each is checked
+    against the stop and target in force when it opened. Without that, a
+    stop trailed up today was tested against every low since entry and
+    booked an exit at a price that was never there.
+    """
     liq = (
         px.liquidation_price(position["side"], position["entry_price"],
                              position["leverage"])
         if position["market"] == store.FUTURES else None
     )
-    if position["stop_loss"] is None and position["take_profit"] is None and liq is None:
+    levels = _levels_of(position)
+    if liq is None and all(r.get("price") is None for r in levels):
         return None
 
+    cursor = position.get("settled_through_ms")
     try:
         bars, interval = px.bars_since(
-            position["symbol"], position["opened_ms"], position["market"]
+            position["symbol"], cursor or position["opened_ms"], position["market"]
         )
     except Exception as exc:  # noqa: BLE001
         # Raised, not returned: a failure has nothing in common with a fill,
@@ -254,16 +291,20 @@ def _settle_one(position: Dict[str, Any], wallet: Dict[str, Any]) -> Optional[di
         # shapes — a consumer iterating it hit KeyError on the first failure.
         raise SettleFailed(position["id"], str(exc)[:100]) from exc
 
-    hit = px.scan_bars_for_exit(
-        bars, position["side"], position["stop_loss"], position["take_profit"], liq
+    hit, through = px.scan_dated(
+        bars, position["side"], levels, liq, position["opened_ms"],
+        px.interval_ms(interval), cursor, store.now_ms(),
     )
     if not hit:
+        if through is not None:
+            store.set_position_cursor(position["id"], through)
         return None
 
     exit_price = float(hit["price"])
     closed_ms = int(hit["bar"].get("open_ms") or store.now_ms())
     gross = px.position_pnl(position["side"], position["entry_price"],
                             exit_price, position["quantity"])
+    entry_fee = position.get("entry_fee") or 0.0
     exit_fee = abs(exit_price * position["quantity"]) * wallet["fee_pct"] / 100.0
     funding, payments = (0.0, 0)
     if position["market"] == store.FUTURES:
@@ -271,17 +312,19 @@ def _settle_one(position: Dict[str, Any], wallet: Dict[str, Any]) -> Optional[di
             position["symbol"], position["side"], position["notional"],
             position["opened_ms"], closed_ms,
         )
-    realised = gross - exit_fee - funding
+    # Every cost of the trade, the entry fee included: it was paid from cash
+    # at the open, so it is handed back to cash below with the margin.
+    realised = gross - entry_fee - exit_fee - funding
     if hit["reason"] == "liquidated":
-        # A liquidation takes the margin; it cannot take more than that here.
-        realised = max(realised, -position["margin"])
+        # A liquidation takes the margin (and the fee already paid); it
+        # cannot take more than that here.
+        realised = max(realised, -(position["margin"] + entry_fee))
 
     if not store.close_position(
         position["id"], exit_price, realised, hit["reason"], exit_fee,
-        funding, closed_ms,
+        funding, closed_ms, cash_delta=position["margin"] + realised + entry_fee,
     ):
         return None  # settled by someone else a moment ago
-    store.adjust_cash(position["margin"] + realised)
     return {
         "position_id": position["id"],
         "symbol": position["symbol"],
@@ -289,6 +332,7 @@ def _settle_one(position: Dict[str, Any], wallet: Dict[str, Any]) -> Optional[di
         "reason": hit["reason"],
         "exit_price": exit_price,
         "gross_pnl": round(gross, 4),
+        "entry_fee": round(entry_fee, 4),
         "exit_fee": round(exit_fee, 4),
         "funding_paid": round(funding, 4),
         "funding_payments": payments,
@@ -303,14 +347,14 @@ def _settle_one(position: Dict[str, Any], wallet: Dict[str, Any]) -> Optional[di
     }
 
 
-def _pending_rows() -> list:
+def _pending_rows(orders: Optional[List[dict]] = None) -> list:
     """Resting orders, shown with the wallet because margin they hold is
     cash that is gone from `cash` and not yet in any position."""
     from tradingview_mcp.core.services import paper_orders
 
-    return [
-        paper_orders._order_row(o) for o in store.list_orders(store.PENDING)
-    ]
+    if orders is None:
+        orders = store.list_orders(store.PENDING)
+    return [paper_orders._order_row(o) for o in orders]
 
 
 def settle_everything(
@@ -335,7 +379,7 @@ def settle_everything(
     # One settlement per wallet at a time: the background watcher and a
     # person's tool call can arrive together, and the store's guards only
     # make the loser a no-op — the lock makes it wait and see the result.
-    with _settle_lock(str(store.db_path())):
+    with wallet_lock():
         orders_resolved, orders_unchecked = paper_orders.settle_orders(wallet)
         if orders_resolved:
             wallet = store.get_wallet()  # a fill moves cash
@@ -348,13 +392,22 @@ def settle_everything(
     return orders_resolved, orders_unchecked, fills, failures
 
 
-_settle_locks: Dict[str, threading.Lock] = {}
-_settle_locks_guard = threading.Lock()
+_wallet_locks: Dict[str, threading.RLock] = {}
+_wallet_locks_guard = threading.Lock()
 
 
-def _settle_lock(key: str) -> threading.Lock:
-    with _settle_locks_guard:
-        return _settle_locks.setdefault(key, threading.Lock())
+def wallet_lock() -> threading.RLock:
+    """The lock for the wallet this call has selected.
+
+    Held around every call that changes a wallet, settlement included, so a
+    check (enough cash? a free slot? still open?) and the write it allows
+    happen with nothing in between: two opens sent in parallel both passed
+    the cash check and took the wallet below zero. Re-entrant, because those
+    calls settle first and settlement takes it too.
+    """
+    key = str(store.db_path())
+    with _wallet_locks_guard:
+        return _wallet_locks.setdefault(key, threading.RLock())
 
 
 def settle(wallet: Optional[Dict[str, Any]] = None) -> Tuple[List[dict], List[dict]]:
@@ -413,6 +466,14 @@ def open_trade(symbol: str, side: str, notional: float,
     error = _use_wallet(wallet)
     if error:
         return error
+    with wallet_lock():
+        return _open_trade(symbol, side, notional, market, leverage,
+                           stop_loss, take_profit, note)
+
+
+def _open_trade(symbol: str, side: str, notional: float, market: str,
+                leverage: float, stop_loss: Optional[float],
+                take_profit: Optional[float], note: Optional[str]) -> dict:
     wallet, error = _wallet_or_error("opening a trade")
     if error:
         return error
@@ -533,16 +594,28 @@ def open_trade(symbol: str, side: str, notional: float,
 
     opened_ms = store.now_ms()
     from datetime import datetime, timezone
-    position = store.add_position(
-        symbol=px.normalise_symbol(symbol), market=market, side=side,
-        quantity=quantity, entry_price=price, notional=notional,
-        leverage=leverage, margin=margin, stop_loss=stop_loss,
-        take_profit=take_profit, status=store.OPEN,
-        opened_at=datetime.fromtimestamp(opened_ms / 1000.0, tz=timezone.utc)
-        .isoformat(timespec="seconds"),
-        opened_ms=opened_ms, entry_fee=entry_fee, note=note,
-    )
-    store.adjust_cash(-required)
+    try:
+        # The stop and target are dated from this moment: the bar forming
+        # now traded partly before the position existed, so they start
+        # with the next one.
+        position = store.add_position(
+            debit=required,
+            symbol=px.normalise_symbol(symbol), market=market, side=side,
+            quantity=quantity, entry_price=price, notional=notional,
+            leverage=leverage, margin=margin, stop_loss=stop_loss,
+            take_profit=take_profit, status=store.OPEN,
+            opened_at=datetime.fromtimestamp(opened_ms / 1000.0, tz=timezone.utc)
+            .isoformat(timespec="seconds"),
+            opened_ms=opened_ms, entry_fee=entry_fee, note=note,
+        )
+    except store.NotEnoughCash:
+        return make_error(
+            ErrorCode.INVALID_PARAMETER,
+            f"Not enough cash: this needs {required:.2f} and the wallet no "
+            "longer has it.",
+            required=round(required, 2),
+            available=round(store.get_wallet()["cash"], 2),
+        )
 
     liq = (
         px.liquidation_price(side, price, leverage)
@@ -603,10 +676,19 @@ def open_trade(symbol: str, side: str, notional: float,
 
 def close_trade(position_id: int, note: Optional[str] = None,
                 wallet: Optional[str] = None) -> dict:
-    """Close an open position at the current market price."""
+    """Close an open position at the current market price.
+
+    ``note`` is saved on the position as ``close_note``, so the reason for
+    an exit can be read back later, not only in this reply.
+    """
     error = _use_wallet(wallet)
     if error:
         return error
+    with wallet_lock():
+        return _close_trade(position_id, note)
+
+
+def _close_trade(position_id: int, note: Optional[str]) -> dict:
     wallet, error = _wallet_or_error("closing a trade")
     if error:
         return error
@@ -654,6 +736,7 @@ def close_trade(position_id: int, note: Optional[str] = None,
     closed_ms = store.now_ms()
     gross = px.position_pnl(position["side"], position["entry_price"], price,
                             position["quantity"])
+    entry_fee = position.get("entry_fee") or 0.0
     exit_fee = abs(price * position["quantity"]) * wallet["fee_pct"] / 100.0
     funding, payments = (0.0, 0)
     if position["market"] == store.FUTURES:
@@ -661,9 +744,12 @@ def close_trade(position_id: int, note: Optional[str] = None,
             position["symbol"], position["side"], position["notional"],
             position["opened_ms"], closed_ms,
         )
-    realised = gross - exit_fee - funding
+    # Net of every cost, the entry fee included; that fee left cash at the
+    # open, so cash gets it back here along with the margin and the result.
+    realised = gross - entry_fee - exit_fee - funding
     if not store.close_position(position["id"], price, realised, "manual",
-                                exit_fee, funding, closed_ms):
+                                exit_fee, funding, closed_ms, close_note=note,
+                                cash_delta=position["margin"] + realised + entry_fee):
         latest = store.get_position(position["id"]) or {}
         return make_error(
             ErrorCode.INVALID_PARAMETER,
@@ -671,7 +757,6 @@ def close_trade(position_id: int, note: Optional[str] = None,
             f"({latest.get('close_reason')}) at {latest.get('exit_price')}.",
             position_id=position_id,
         )
-    store.adjust_cash(position["margin"] + realised)
 
     held_h = (closed_ms - position["opened_ms"]) / 3_600_000.0
     return {
@@ -707,11 +792,25 @@ def close_trade(position_id: int, note: Optional[str] = None,
 
 def modify_trade(position_id: int, stop_loss: Optional[float] = None,
                  take_profit: Optional[float] = None,
-                 wallet: Optional[str] = None) -> dict:
-    """Set or move the stop and target on an open position."""
+                 wallet: Optional[str] = None,
+                 note: Optional[str] = None) -> dict:
+    """Set or move the stop and target on an open position.
+
+    The wallet is settled first: a stop already reached must close the
+    trade, not be moved out of the way after the fact. A new level then
+    applies from now on only; the bars before the change are never checked
+    against it. Each change is kept, with ``note``, in the position's level
+    history.
+    """
     error = _use_wallet(wallet)
     if error:
         return error
+    with wallet_lock():
+        return _modify_trade(position_id, stop_loss, take_profit, note)
+
+
+def _modify_trade(position_id: int, stop_loss: Optional[float],
+                  take_profit: Optional[float], note: Optional[str]) -> dict:
     wallet, error = _wallet_or_error("modifying a trade")
     if error:
         return error
@@ -730,6 +829,35 @@ def modify_trade(position_id: int, stop_loss: Optional[float] = None,
             ErrorCode.INVALID_PARAMETER, f"Position {position_id} is closed"
         )
 
+    # Settle first. Moving a stop that price had already reached would
+    # quietly erase a stop-out that happened while nobody was looking.
+    settled, settle_failures = settle(wallet)
+    position = store.get_position(int(position_id))
+    if position["status"] != store.OPEN:
+        return make_error(
+            ErrorCode.INVALID_PARAMETER,
+            f"Position {position_id} had already closed before this change: "
+            f"{position['close_reason']} at {position['exit_price']}. Its "
+            "levels can no longer be moved.",
+            position_id=position["id"],
+            closed_by_settlement=next(
+                (e for e in settled if e.get("position_id") == position["id"]),
+                None,
+            ),
+            retryable=False,
+        )
+    if any(f.get("position_id") == position["id"] for f in settle_failures):
+        # The bars since the last check could not be read, so whether the
+        # current stop or target was already crossed is unknown. A new level
+        # set now could hide that, so nothing is changed.
+        return make_error(
+            ErrorCode.UPSTREAM_ERROR,
+            f"Could not check whether position {position_id} already reached "
+            "its stop or target (price bars unavailable), so its levels were "
+            "not changed. Try again shortly.",
+            position_id=position["id"], retryable=True,
+        )
+
     try:
         price, _ = px.mark_price(position["symbol"], position["market"])
     except Exception as exc:  # noqa: BLE001
@@ -739,7 +867,7 @@ def modify_trade(position_id: int, stop_loss: Optional[float] = None,
         )
 
     side = position["side"]
-    updates: Dict[str, Any] = {}
+    changes: Dict[str, Any] = {}
     if stop_loss is not None:
         stop_loss = float(stop_loss)
         wrong = (side == px.LONG and stop_loss >= price) or (
@@ -756,7 +884,8 @@ def modify_trade(position_id: int, stop_loss: Optional[float] = None,
         refused = arena_rules.check_modify(position, stop_loss, float(price))
         if refused:
             return refused
-        updates["stop_loss"] = stop_loss
+        if stop_loss != position["stop_loss"]:
+            changes[store.STOP] = stop_loss
     if take_profit is not None:
         take_profit = float(take_profit)
         wrong = (side == px.LONG and take_profit <= price) or (
@@ -769,9 +898,12 @@ def modify_trade(position_id: int, stop_loss: Optional[float] = None,
                 f"{'above' if side == px.LONG else 'below'} the current price "
                 f"({price}); {take_profit} would fill immediately.",
             )
-        updates["take_profit"] = take_profit
+        if take_profit != position["take_profit"]:
+            changes[store.TARGET] = take_profit
 
-    store.update_position(int(position_id), **updates)
+    effective_ms = store.now_ms()
+    if changes:
+        store.set_levels(int(position_id), changes, effective_ms, note)
     updated = store.get_position(int(position_id))
     return {
         "modified": {
@@ -781,7 +913,18 @@ def modify_trade(position_id: int, stop_loss: Optional[float] = None,
             "current_price": price,
             "stop_loss": updated["stop_loss"],
             "take_profit": updated["take_profit"],
+            "initial_stop": updated.get("initial_stop"),
+            "effective_from": store.iso_ms(effective_ms) if changes else None,
+            "note": note,
         },
+        "levels_note": (
+            "A new level applies to price action from now on: bars from "
+            "before this change are never checked against it."
+            if changes else "Nothing changed: the levels were already these."
+        ),
+        "settled_before_change": [
+            e for e in settled if e.get("position_id") != updated["id"]
+        ] or None,
         "display_hint": display_hints.TRADE_MODIFIED,
         "simulation": _SIMULATION_NOTICE,
     }
@@ -802,12 +945,18 @@ def wallet_status(include_closed: int = 0,
     orders_done, orders_stuck, settled, settle_failures = (
         settle_everything(wallet)
     )
-    wallet = store.get_wallet()
+    # One consistent snapshot: a trade landing between two of these reads
+    # would make the ledger check below report a gap that is not there.
+    with wallet_lock():
+        wallet = store.get_wallet()
+        open_positions = store.list_positions(store.OPEN)
+        closed = store.list_positions(store.CLOSED)
+        pending = store.list_orders(store.PENDING)
 
     open_rows: List[dict] = []
     unrealised_total = 0.0
     price_errors: List[dict] = []
-    for position in store.list_positions(store.OPEN):
+    for position in open_positions:
         try:
             price, source = px.mark_price(position["symbol"], position["market"])
         except Exception as exc:  # noqa: BLE001
@@ -849,21 +998,20 @@ def wallet_status(include_closed: int = 0,
             ),
             "stop_loss": position["stop_loss"],
             "take_profit": position["take_profit"],
+            "initial_stop": position.get("initial_stop"),
             "liquidation_price": None if liq is None else round(liq, 6),
             "opened_at": position["opened_at"],
             "note": position["note"],
         })
 
-    closed = store.list_positions(store.CLOSED)
     realised_total = sum(p["realised_pnl"] or 0.0 for p in closed)
-    margin_posted = sum(p["margin"] for p in store.list_positions(store.OPEN))
+    margin_posted = sum(p["margin"] for p in open_positions)
     # Margin held for a resting order has left `cash` but not the wallet.
     # Leaving it out made a wallet with a 300 order waiting read as 300
     # down, and disagree with paper_wallet_list, which always counted it.
-    held_for_orders = sum(
-        o["margin_held"] for o in store.list_orders(store.PENDING)
-    )
+    held_for_orders = sum(o["margin_held"] for o in pending)
     equity = wallet["cash"] + margin_posted + held_for_orders + unrealised_total
+    mismatch = _ledger_mismatch(wallet, open_positions, closed, pending)
 
     result: Dict[str, Any] = {
         "wallet": {
@@ -879,6 +1027,9 @@ def wallet_status(include_closed: int = 0,
                 * 100, 2
             ),
             "realised_pnl": round(realised_total, 4),
+            # False when a position could not be priced: equity then counts
+            # it at its margin, which is a placeholder, not a measurement.
+            "equity_complete": not price_errors,
             "fee_pct_per_side": wallet["fee_pct"],
             "max_leverage": wallet["max_leverage"],
             "created_at": wallet["created_at"],
@@ -891,7 +1042,7 @@ def wallet_status(include_closed: int = 0,
         "unsettled_positions": settle_failures or None,
         "orders_resolved_this_check": orders_done or None,
         "orders_unchecked": orders_stuck or None,
-        "pending_orders": _pending_rows() or None,
+        "pending_orders": _pending_rows(pending) or None,
         # When these marks were read. A panel drawn from this is a
         # photograph of a moving thing, and without a time on it there
         # is no way to tell a fresh one from one left open for an hour.
@@ -899,6 +1050,9 @@ def wallet_status(include_closed: int = 0,
         "equity_note": (
             "equity = cash + margin posted + margin held for resting "
             "orders + unrealised pnl"
+            + ("" if not price_errors else
+               f". {len(price_errors)} position(s) could not be priced and "
+               "are counted at their margin, so equity is incomplete")
         ),
         "display_hint": (
             _DISPLAY_HINT_LIVE if open_rows else _DISPLAY_HINT
@@ -908,11 +1062,50 @@ def wallet_status(include_closed: int = 0,
     }
     if price_errors:
         result["price_errors"] = price_errors
+    if mismatch:
+        result["ledger_mismatch"] = mismatch
     if include_closed:
         result["recent_closed"] = _closed_rows(
             store.list_positions(store.CLOSED, limit=int(include_closed))
         )
     return result
+
+
+# Above this, the gap is real money unaccounted for, not float rounding.
+_LEDGER_TOLERANCE = 0.01
+
+
+def _ledger_mismatch(wallet: Dict[str, Any], open_positions: List[dict],
+                     closed: List[dict], pending: List[dict]) -> Optional[dict]:
+    """Whether the wallet's cash is explained by its own trades.
+
+    Every cash movement is a trade's: margin out and back, fees, results.
+    So cash + margin in open positions + margin on resting orders must
+    equal the starting balance + the realised P&L of closed trades, less
+    the entry fees already paid on positions still open (those are inside
+    no realised P&L yet). A wallet reporting +33% while its trades net
+    under 1% fails this, and saying so beats showing the +33%.
+    Stored cash is never changed here.
+    """
+    actual = (wallet["cash"] + sum(p["margin"] for p in open_positions)
+              + sum(o["margin_held"] for o in pending))
+    expected = (wallet["starting_balance"]
+                + sum(p["realised_pnl"] or 0.0 for p in closed)
+                - sum(p.get("entry_fee") or 0.0 for p in open_positions))
+    difference = actual - expected
+    if abs(difference) <= _LEDGER_TOLERANCE:
+        return None
+    return {
+        "expected": round(expected, 2),
+        "actual": round(actual, 2),
+        "difference": round(difference, 2),
+        "note": (
+            f"Cash plus margin is {difference:+.2f} away from what this "
+            "wallet's trades explain (starting balance + realised P&L of "
+            "closed trades - entry fees paid on open ones). Equity and "
+            "return above include that gap; the trades do not account for it."
+        ),
+    }
 
 
 def _closed_rows(rows: List[Dict[str, Any]]) -> List[dict]:
@@ -940,8 +1133,11 @@ def _closed_rows(rows: List[Dict[str, Any]]) -> List[dict]:
                 round((p["realised_pnl"] or 0.0) / p["margin"] * 100, 2)
                 if p["margin"] else None
             ),
+            "initial_stop": p.get("initial_stop"),
+            "final_stop": p.get("stop_loss"),
             "closed_at": p["closed_at"],
             "note": p["note"],
+            "close_note": p.get("close_note"),
         })
     return out
 
@@ -957,7 +1153,9 @@ def _equity_curve(closed: List[Dict[str, Any]], starting_balance: float) -> List
     ``gross_equity`` runs the same trades with fees and funding added back,
     so the gap between the two lines is literally what trading cost. A
     strategy that is profitable gross and flat net is a common and expensive
-    thing to discover late.
+    thing to discover late. ``realised_pnl`` has both fees and funding taken
+    off, so adding all three back gives the gross result exactly, and the
+    net line ends where the wallet's cash does.
     """
     ordered = sorted(
         (p for p in closed if p.get("closed_ms")), key=lambda p: p["closed_ms"]
@@ -1076,9 +1274,9 @@ def trade_history(limit: int = 50, include_equity_curve: bool = False,
             if include_equity_curve else None
         ),
         "cost_note": (
-            "Fees and funding are already inside realised_pnl; "
-            "total_fees_paid and total_funding_paid show how much of the "
-            "result they consumed."
+            "realised_pnl is after every cost: the entry fee, the exit fee "
+            "and funding. total_fees_paid and total_funding_paid show how "
+            "much of the result they consumed."
         ),
         "display_hint": display_hints.TRADE_HISTORY,
         "simulation": _SIMULATION_NOTICE,

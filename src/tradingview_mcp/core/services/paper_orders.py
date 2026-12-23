@@ -46,6 +46,12 @@ _FILL_NOTICE = (
 )
 
 _MAX_GOOD_FOR_HOURS = 24 * 90
+# An order expires on the bars' clock, once bars reach its expiry. If they
+# never do (a delisted coin, a stuck feed, bars that fail to load at all),
+# the wall clock decides this long after the expiry. The same wait lets an
+# order whose bars have not been read for this long be cancelled without
+# the check. Either way a dead feed cannot hold an order's margin forever.
+_EXPIRY_GRACE_MS = 24 * 3_600_000
 
 
 def _iso(ms: int) -> str:
@@ -95,12 +101,26 @@ def place_order(symbol: str, side: str, notional: float, limit_price: float,
                 wallet: Optional[str] = None) -> dict:
     """Leave an order resting at a level until a later check reaches it."""
     from tradingview_mcp.core.services.paper_trading_service import (
-        _SIMULATION_NOTICE, _use_wallet, _wallet_or_error, settle,
+        _use_wallet, wallet_lock,
     )
 
     error = _use_wallet(wallet)
     if error:
         return error
+    with wallet_lock():
+        return _place_order(symbol, side, notional, limit_price, market,
+                            leverage, stop_loss, take_profit, good_for_hours,
+                            note)
+
+
+def _place_order(symbol: str, side: str, notional: float, limit_price: float,
+                 market: str, leverage: float, stop_loss: Optional[float],
+                 take_profit: Optional[float], good_for_hours: Optional[float],
+                 note: Optional[str]) -> dict:
+    from tradingview_mcp.core.services.paper_trading_service import (
+        _SIMULATION_NOTICE, _wallet_or_error, settle,
+    )
+
     wallet, error = _wallet_or_error("placing an order")
     if error:
         return error
@@ -262,14 +282,23 @@ def place_order(symbol: str, side: str, notional: float, limit_price: float,
         None if good_for_hours is None
         else placed_ms + int(good_for_hours * 3600 * 1000)
     )
-    order = store.add_order(
-        symbol=px.normalise_symbol(symbol), market=market, side=side,
-        notional=notional, leverage=leverage, margin_held=margin,
-        limit_price=limit_price, stop_loss=stop_loss, take_profit=take_profit,
-        status=store.PENDING, placed_at=_iso(placed_ms), placed_ms=placed_ms,
-        expires_ms=expires_ms, note=note,
-    )
-    store.adjust_cash(-margin)
+    try:
+        order = store.add_order(
+            debit=margin,
+            symbol=px.normalise_symbol(symbol), market=market, side=side,
+            notional=notional, leverage=leverage, margin_held=margin,
+            limit_price=limit_price, stop_loss=stop_loss, take_profit=take_profit,
+            status=store.PENDING, placed_at=_iso(placed_ms), placed_ms=placed_ms,
+            expires_ms=expires_ms, note=note,
+        )
+    except store.NotEnoughCash:
+        return make_error(
+            ErrorCode.INVALID_PARAMETER,
+            f"Not enough cash: this holds {margin:.2f} margin and the wallet "
+            "no longer has it free.",
+            required=round(margin + entry_fee, 2),
+            available=round(store.get_wallet()["cash"], 2),
+        )
 
     away_pct = abs((mark - limit_price) / mark * 100.0)
     risk = None
@@ -296,9 +325,11 @@ def place_order(symbol: str, side: str, notional: float, limit_price: float,
         "price_source": source,
         "how_it_fills": (
             "Nothing watches the market. The next time the wallet is checked, "
-            "the bars since now are scanned; if one reached the limit the "
-            "order fills at that bar's time, and the stop and target are then "
-            "settled from that bar forward."
+            "the bars that opened since now are scanned; if one reached the "
+            "limit before the order expired, it fills at that bar's time. The "
+            "stop counts from that bar (the bar does not say whether price "
+            "went on to the stop before or after the fill), the target from "
+            "the next one."
         ),
         "fill_realism": _FILL_NOTICE,
         "display_hint": display_hints.ORDER_PLACED,
@@ -310,15 +341,29 @@ def place_order(symbol: str, side: str, notional: float, limit_price: float,
 
 def cancel_order(order_id: int, note: Optional[str] = None,
                  wallet: Optional[str] = None) -> dict:
-    """Take a resting order off the book and give its margin back."""
+    """Take a resting order off the book and give its margin back.
+
+    The wallet is settled first: an order that the bars show was already
+    reached has filled, and cancelling it afterwards would erase a trade
+    (and its loss, if the stop followed) that happened.
+    """
     from tradingview_mcp.core.services.paper_trading_service import (
-        _SIMULATION_NOTICE, _use_wallet, _wallet_or_error,
+        _use_wallet, wallet_lock,
     )
 
     error = _use_wallet(wallet)
     if error:
         return error
-    _, error = _wallet_or_error("cancelling an order")
+    with wallet_lock():
+        return _cancel_order(order_id, note)
+
+
+def _cancel_order(order_id: int, note: Optional[str]) -> dict:
+    from tradingview_mcp.core.services.paper_trading_service import (
+        _SIMULATION_NOTICE, _wallet_or_error, settle_everything,
+    )
+
+    wallet, error = _wallet_or_error("cancelling an order")
     if error:
         return error
 
@@ -336,8 +381,54 @@ def cancel_order(order_id: int, note: Optional[str] = None,
             order_id=order_id, status=order["status"],
         )
 
-    if not store.resolve_order(order["id"], store.CANCELLED,
-                               note or "cancelled before it filled"):
+    resolved, unchecked, _fills, _failures = settle_everything(wallet)
+    order = store.get_order(int(order_id)) or order
+    if order["status"] != store.PENDING:
+        position_id = order.get("position_id")
+        return make_error(
+            ErrorCode.INVALID_PARAMETER,
+            f"Order {order_id} was already {order['status']} before this "
+            f"cancel ({order['resolution']}), so there is nothing to cancel."
+            + (f" It opened position {position_id}; close that to get out."
+               if order["status"] == store.FILLED and position_id else ""),
+            order_id=order_id, status=order["status"],
+            position_id=position_id,
+            resolved_by_settlement=next(
+                (r for r in resolved if r.get("order_id") == order["id"]), None
+            ),
+            retryable=False,
+        )
+    price_check = None
+    resolution = note or "cancelled before it filled"
+    if any(u.get("order_id") == order["id"] for u in unchecked):
+        # A failure soon after the last good read is most likely a hiccup,
+        # and cancelling then could erase a fill that happened. After a day
+        # with nothing read (a delisted pair, say), refusing would lock the
+        # margin for good, so the cancel goes through and says it was blind.
+        last_read = order.get("settled_through_ms") or order["placed_ms"]
+        if store.now_ms() - last_read <= _EXPIRY_GRACE_MS:
+            after = _iso(last_read + _EXPIRY_GRACE_MS)
+            return make_error(
+                ErrorCode.UPSTREAM_ERROR,
+                f"Could not check whether order {order_id} was already "
+                "reached (price bars unavailable), so it was not cancelled. "
+                "Try again shortly. If its bars stay unreadable, it can be "
+                f"cancelled without that check after {after}.",
+                order_id=order_id, retryable=True,
+                cancellable_unchecked_after=after,
+            )
+        resolution = (
+            f"{note or 'cancelled'}, while its price bars could not be read: "
+            "whether the price reached it first is unknown"
+        )
+        price_check = (
+            f"Not checked: its price bars have not been read since "
+            f"{_iso(last_read)} and cannot be read now, so it was cancelled "
+            "without checking whether the price reached it first."
+        )
+
+    if not store.resolve_order(order["id"], store.CANCELLED, resolution,
+                               cash_delta=order["margin_held"]):
         latest = store.get_order(order["id"]) or {}
         return make_error(
             ErrorCode.INVALID_PARAMETER,
@@ -345,16 +436,53 @@ def cancel_order(order_id: int, note: Optional[str] = None,
             f"({latest.get('resolution')})",
             order_id=order_id, status=latest.get("status"),
         )
-    store.adjust_cash(order["margin_held"])
-    return {
+    out = {
         "cancelled": _order_row(store.get_order(order["id"])),
         "margin_released": round(order["margin_held"], 2),
         "cash_free": round(store.get_wallet()["cash"], 2),
         "simulation": _SIMULATION_NOTICE,
     }
+    if price_check:
+        out["price_check"] = price_check
+    return out
 
 
 # ── Settlement ────────────────────────────────────────────────────────────────
+
+def _scan_order(order: Dict[str, Any], bars: List[dict], step_ms: int,
+                now_ms: int) -> Tuple[Optional[dict], Optional[int], bool]:
+    """``(fill, settled_through, past_expiry)`` for one resting order.
+
+    Only bars that opened after the order was placed can fill it: the bar
+    forming at placement traded partly before the order existed, and its
+    low may be a wick from before. Bars that opened at or after the expiry
+    are dropped too, so an order can never fill after it has expired.
+    ``past_expiry`` says the bars reached the expiry time, which is what
+    lets the order expire on the bars' clock rather than on a stale read.
+    """
+    cursor = order.get("settled_through_ms")
+    expires = order.get("expires_ms")
+    through: Optional[int] = None
+    forming = False
+    for bar in sorted((b for b in bars if b.get("open_ms") is not None),
+                      key=lambda b: b["open_ms"]):
+        opened = int(bar["open_ms"])
+        closes = opened + step_ms
+        if cursor is not None and closes <= cursor:
+            continue
+        if expires is not None and opened >= expires:
+            return None, through, True
+        if opened >= order["placed_ms"]:
+            hit = px.scan_bars_for_fill([bar], order["side"], order["limit_price"])
+            if hit:
+                return hit, through, False
+        if bar.get("complete", True) is False or closes > now_ms:
+            forming = True
+        if not forming:
+            through = closes
+    past = expires is not None and through is not None and through >= expires
+    return None, through, past
+
 
 def settle_orders(wallet: Dict[str, Any]) -> Tuple[List[dict], List[dict]]:
     """Fill or expire whatever the bars since placement decided.
@@ -362,25 +490,54 @@ def settle_orders(wallet: Dict[str, Any]) -> Tuple[List[dict], List[dict]]:
     Runs before positions settle, so an order that filled and then hit its
     stop inside the same window resolves both in one check: the fill makes a
     position stamped with the fill bar's own time, and the position scan that
-    follows starts from that bar.
+    follows starts from that bar. Each order keeps a cursor, so a check reads
+    only the bars since the last one.
 
     Returns ``(resolved, unchecked)``. They mean opposite things: resolved is
     a decided outcome, unchecked means the bars never came back and the order
-    is still resting with its fate unknown.
+    is still resting with its fate unknown. One resolved outcome,
+    ``expired_unchecked``, is both: a day past its expiry with no bars, the
+    order was expired without knowing whether the price reached it.
     """
     resolved: List[dict] = []
     unchecked: List[dict] = []
 
     for order in store.list_orders(store.PENDING):
         try:
-            bars, _interval = px.bars_since(
-                order["symbol"], order["placed_ms"], order["market"]
+            bars, interval = px.bars_since(
+                order["symbol"], order.get("settled_through_ms") or order["placed_ms"],
+                order["market"],
             )
         except Exception as exc:  # noqa: BLE001
+            reason = f"{type(exc).__name__}: {str(exc)[:80]}"
+            # Bars that fail to load at all get the same grace as bars that
+            # stop short of the expiry: a day after it, the order expires
+            # unchecked rather than holding its margin for good.
+            if (order["expires_ms"] is not None
+                    and store.now_ms() > order["expires_ms"] + _EXPIRY_GRACE_MS):
+                if store.resolve_order(
+                    order["id"], store.EXPIRED,
+                    "the time limit passed while its price bars could not be "
+                    "read, so whether the price reached it is unknown",
+                    resolved_ms=order["expires_ms"],
+                    cash_delta=order["margin_held"],
+                ):
+                    resolved.append({
+                        "order_id": order["id"],
+                        "symbol": order["symbol"],
+                        "outcome": "expired_unchecked",
+                        "limit_price": order["limit_price"],
+                        "margin_released": round(order["margin_held"], 2),
+                        "note": (
+                            "expired without a price check: its bars could "
+                            f"not be read a day after its time limit ({reason})"
+                        ),
+                    })
+                continue
             unchecked.append({
                 "order_id": order["id"],
                 "symbol": order["symbol"],
-                "unchecked": f"{type(exc).__name__}: {str(exc)[:80]}",
+                "unchecked": reason,
                 "consequence": (
                     "the bars could not be read, so this order is still "
                     "resting and may already have been reached"
@@ -388,23 +545,30 @@ def settle_orders(wallet: Dict[str, Any]) -> Tuple[List[dict], List[dict]]:
             })
             continue
 
-        hit = px.scan_bars_for_fill(bars, order["side"], order["limit_price"])
+        now = store.now_ms()
+        step = px.interval_ms(interval)
+        hit, through, past_expiry = _scan_order(order, bars, step, now)
         if hit:
-            filled = _fill(order, hit, wallet)
+            filled = _fill(order, hit, wallet, step)
             if filled:
                 resolved.append(filled)
             continue
 
-        # Expiry is checked only after the fill scan: an order that was
-        # reached on Tuesday and expired on Wednesday was filled on Tuesday.
-        if order["expires_ms"] is not None and store.now_ms() > order["expires_ms"]:
+        # Expiry only after the fill scan, and on the bars' clock: an order
+        # reached on Tuesday and expired on Wednesday was filled on Tuesday,
+        # and one whose bars do not yet reach its expiry may still fill.
+        expired = order["expires_ms"] is not None and now > order["expires_ms"] and (
+            past_expiry or not bars
+            or now > order["expires_ms"] + _EXPIRY_GRACE_MS
+        )
+        if expired:
             if not store.resolve_order(
                 order["id"], store.EXPIRED,
                 "the time limit passed without the price reaching it",
                 resolved_ms=order["expires_ms"],
+                cash_delta=order["margin_held"],
             ):
                 continue  # resolved by someone else a moment ago
-            store.adjust_cash(order["margin_held"])
             resolved.append({
                 "order_id": order["id"],
                 "symbol": order["symbol"],
@@ -412,12 +576,15 @@ def settle_orders(wallet: Dict[str, Any]) -> Tuple[List[dict], List[dict]]:
                 "limit_price": order["limit_price"],
                 "margin_released": round(order["margin_held"], 2),
             })
+            continue
+        if through is not None:
+            store.set_order_cursor(order["id"], through)
 
     return resolved, unchecked
 
 
 def _fill(order: Dict[str, Any], hit: Dict[str, Any],
-          wallet: Dict[str, Any]) -> Optional[dict]:
+          wallet: Dict[str, Any], step_ms: int = 60_000) -> Optional[dict]:
     """Turn a reached order into a position stamped with the bar's own time."""
     price = float(hit["price"])
     filled_ms = int(hit["bar"].get("open_ms") or store.now_ms())
@@ -431,10 +598,9 @@ def _fill(order: Dict[str, Any], hit: Dict[str, Any],
             order["id"], store.CANCELLED,
             f"reached {price} but the wallet could not pay the "
             f"{entry_fee:.2f} entry fee",
-            resolved_ms=filled_ms,
+            resolved_ms=filled_ms, cash_delta=order["margin_held"],
         ):
             return None
-        store.adjust_cash(order["margin_held"])
         return {
             "order_id": order["id"],
             "symbol": order["symbol"],
@@ -449,7 +615,13 @@ def _fill(order: Dict[str, Any], hit: Dict[str, Any],
                                f"reached {price}", resolved_ms=filled_ms):
         return None
     quantity = order["notional"] / price
+    # The fill bar does not record whether its high came before or after
+    # the fill. The stop counts from that bar (if price went on down to it,
+    # it was stopped: the pessimistic reading), the target only from the
+    # next bar, so a high from before the fill cannot take profit.
     position = store.add_position(
+        debit=entry_fee, debit_must_fit=False,  # checked above, under the lock
+        stop_from_ms=filled_ms, target_from_ms=filled_ms + step_ms,
         symbol=order["symbol"], market=order["market"], side=order["side"],
         quantity=quantity, entry_price=price, notional=order["notional"],
         leverage=order["leverage"], margin=order["margin_held"],
@@ -458,7 +630,6 @@ def _fill(order: Dict[str, Any], hit: Dict[str, Any],
         entry_fee=entry_fee,
         note=order["note"] or f"filled from resting order {order['id']}",
     )
-    store.adjust_cash(-entry_fee)
     store.link_order_position(order["id"], position["id"])
     store.set_order_resolution(
         order["id"], f"reached {price} and opened position {position['id']}")

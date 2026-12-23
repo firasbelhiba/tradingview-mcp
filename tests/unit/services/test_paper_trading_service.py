@@ -20,7 +20,11 @@ def _isolated_db(tmp_path, monkeypatch):
     store._initialised.clear()
 
 
-def _bar(high, low, open_ms=0):
+def _bar(high, low, open_ms=None):
+    # A bar after the position opened, by default: a level only applies to
+    # bars that opened after it was set, so a bar from 1970 is never checked.
+    if open_ms is None:
+        open_ms = store.now_ms() + 60_000
     return {"high": high, "low": low, "open": (high + low) / 2,
             "close": (high + low) / 2, "open_ms": open_ms}
 
@@ -126,9 +130,18 @@ def test_stop_wins_when_one_bar_holds_both_levels():
     assert hit["ambiguous"] is True
 
 
-def test_liquidation_outranks_the_stop():
+def test_a_nearer_stop_fills_before_the_liquidation_price():
+    """Both sit below a long; falling price reaches the higher one first."""
     bars = [_bar(120, 70)]
     hit = px.scan_bars_for_exit(bars, "long", stop_loss=90.0,
+                                take_profit=110.0, liquidation=80.0)
+    assert hit["reason"] == "stop_loss"
+    assert hit["ambiguous"] is True
+
+
+def test_liquidation_outranks_a_stop_beyond_it():
+    bars = [_bar(120, 70)]
+    hit = px.scan_bars_for_exit(bars, "long", stop_loss=75.0,
                                 take_profit=110.0, liquidation=80.0)
     assert hit["reason"] == "liquidated"
     assert hit["ambiguous"] is True
