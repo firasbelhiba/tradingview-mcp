@@ -606,3 +606,27 @@ def test_a_missing_mempool_feed_is_named(net):
     assert "mempool" not in out and out["congestion"] == "quiet"
     assert out["unavailable_sources"] == ["mempool.space mempool: OSError: reset"]
 
+
+# ── The MCP surface ───────────────────────────────────────────────────────────
+
+_TOOLS = ("options_snapshot", "stablecoin_flows", "btc_dominance_trend", "chain_activity")
+
+
+def test_tools_are_registered_read_only_and_kept_in_the_crypto_set():
+    from tradingview_mcp import sdk, server
+
+    tools = {t.name: t for t in server.mcp._tool_manager.list_tools()}
+    for name in _TOOLS:
+        ann = tools[name].annotations
+        assert sdk.field(ann, "readOnlyHint") is True
+        assert sdk.field(ann, "openWorldHint") is True
+        assert sdk.field(ann, "destructiveHint") is False
+    assert not set(_TOOLS) & server.hidden_tools("crypto", False, list(tools))
+
+
+def test_a_tool_call_end_to_end(net):
+    from tradingview_mcp import sdk, server
+
+    _mempool(net)
+    out = json.loads(sdk.result_text(asyncio.run(server.mcp.call_tool("chain_activity", {}))))
+    assert out["chain"] == "bitcoin" and out["read"].startswith("Quiet")
