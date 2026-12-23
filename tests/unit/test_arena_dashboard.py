@@ -537,8 +537,9 @@ def test_long_reasoning_is_cut_for_the_page():
 
 def test_the_page_shows_counts_more_and_exit_notes():
     page = dashboard.page()
-    assert "Showing ${fmt(shown, 0)} of ${fmt(total, 0)} trades" in page
+    assert "${fmt(shown, 0)} of ${fmt(total, 0)} trades" in page
     assert "data-more" in page and "esc(t.close_note)" in page
+    assert f"TRADES_MAX = {dashboard.TRADES_MAX};" in page, "the page knows the server's cap"
     assert '.replace(/\\.?0+$/' not in page, "prices are not trimmed with a regex"
 
 
@@ -1058,6 +1059,27 @@ def test_a_request_that_hangs_is_given_up_after_20_s(tmp_path, monkeypatch):
     assert out["timeouts"] == [20000] and out["cancelled"] is True
     assert "did not answer within 20 s" in out["banner"]
     assert out["retried"] == 3, "the next minute asks again"
+
+
+def _with_trades(body, shown, total):
+    return {**body, "trades": [body["trades"][0]] * shown, "trades_total": total,
+            "trades_limit": shown}
+
+
+@needs_node
+def test_show_more_stops_at_the_most_the_server_sends(tmp_path, monkeypatch):
+    one = _two_arenas(monkeypatch)["one"]
+    bodies = {"capped": _with_trades(one, dashboard.TRADES_MAX, 6000),
+              "near": _with_trades(one, dashboard.TRADES_MAX - 100, 6000)}
+    out = _run_scenario(tmp_path, bodies, """
+  answer(0, "capped"); await tick();
+  out.capped = els.main.innerHTML.match(/Showing[^<]*(<button[^>]*>[^<]*<\\/button>)?/)[0];
+  load(); answer(1, "near"); await tick();
+  out.near = els.main.innerHTML.match(/Showing[^<]*(<button[^>]*>[^<]*<\\/button>)?/)[0];
+""")
+    assert "data-more" not in out["capped"], "no button that would ask for the same trades"
+    assert out["capped"].startswith("Showing the newest ") and "the most this page shows" in out["capped"]
+    assert 'data-more="100"' in out["near"], "only up to the cap"
 
 
 @needs_node

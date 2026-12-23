@@ -829,8 +829,11 @@ function openPositions(d) {
 function trades(d) {
   if (!d.trades.length) return '<div class="empty">No trades yet.</div>';
   const total = d.trades_total ?? d.trades.length, shown = d.trades.length;
-  const more = Math.min(200, total - shown);
-  const head = `<div class="note" style="margin:0 0 6px">Showing ${fmt(shown, 0)} of ${fmt(total, 0)} trades, newest first.${more > 0 ? ` <button type="button" class="more" data-more="${more}">Show ${fmt(more, 0)} more</button>` : ""}</div>`;
+  // No more than the server sends: at its cap the button would ask again
+  // for the same trades and stay on "Loading…".
+  const more = Math.min(200, total - shown, TRADES_MAX - shown);
+  const capped = shown >= TRADES_MAX && total > shown;
+  const head = `<div class="note" style="margin:0 0 6px">Showing ${capped ? "the newest " : ""}${fmt(shown, 0)} of ${fmt(total, 0)} trades, newest first${capped ? " (the most this page shows)" : ""}.${more > 0 ? ` <button type="button" class="more" data-more="${more}">Show ${fmt(more, 0)} more</button>` : ""}</div>`;
   return head + '<div class="feed" data-scroll="trades">' + d.trades.map(t => {
     const res = t.status === "closed"
       ? `<span class="${cls(t.realised_pnl)}">${signed(t.realised_pnl)}</span> <span class="tag">${esc(t.close_reason)}</span> at ${price(t.exit_price)}`
