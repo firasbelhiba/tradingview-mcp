@@ -521,3 +521,30 @@ def test_requests_carry_a_generic_user_agent_and_accept_gzip(monkeypatch):
     assert pm._open("https://gamma-api.polymarket.com/markets?slug=x") == {"ok": 1}
     assert seen["ua"].startswith("tradingview-mcp/1.0") and "@" not in seen["ua"]
     assert seen["enc"] == "gzip" and seen["timeout"] <= 15
+
+
+# ── The MCP surface ───────────────────────────────────────────────────────────
+
+def test_tools_are_registered_read_only_and_kept_in_the_crypto_set():
+    from tradingview_mcp import sdk, server
+
+    tools = {t.name: t for t in server.mcp._tool_manager.list_tools()}
+    names = ("polymarket_search", "polymarket_crypto_odds", "polymarket_market")
+    for name in names:
+        ann = tools[name].annotations
+        assert sdk.field(ann, "readOnlyHint") is True
+        assert sdk.field(ann, "openWorldHint") is True
+    hidden = server.hidden_tools("crypto", False, list(tools))
+    assert not set(names) & hidden
+
+
+def test_tool_wrappers_reach_the_service(monkeypatch):
+    from tradingview_mcp import server
+
+    monkeypatch.setattr(pm, "search", lambda q, a, n: {"q": q, "a": a, "n": n})
+    monkeypatch.setattr(pm, "crypto_odds", lambda: {"odds": 1})
+    monkeypatch.setattr(pm, "market", lambda s, d: {"s": s, "d": d})
+    assert asyncio.run(server.polymarket_search("fed", False, 3)) == {
+        "q": "fed", "a": False, "n": 3}
+    assert asyncio.run(server.polymarket_crypto_odds()) == {"odds": 1}
+    assert asyncio.run(server.polymarket_market("abc", 5)) == {"s": "abc", "d": 5}

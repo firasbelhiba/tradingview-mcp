@@ -229,6 +229,7 @@ def get_started() -> dict:
         "where is the crowd most exposed right now?",
         "give me a trade plan for BTC on the 4h",
         "how is my paper wallet?",
+        "what do Polymarket's odds say about BTC this week and the next Fed meeting?",
     ]
     if arena is not None:
         state["arena"] = arena

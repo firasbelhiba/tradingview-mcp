@@ -3137,6 +3137,68 @@ async def economic_calendar(
         return exception_to_envelope(e, context="economic_calendar")
 
 
+# ── Polymarket: prediction-market odds (public, no key) ───────────────────────
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Polymarket Search", readOnlyHint=True, destructiveHint=False, openWorldHint=True))
+async def polymarket_search(
+    query: Annotated[str, Field(description="Words to look for, e.g. \"fed decision\", \"recession\", \"bitcoin\"")],
+    active_only: Annotated[bool, Field(description="Only markets still trading (default true)")] = True,
+    limit: Annotated[int, Field(description="Markets to return, 1-25")] = 10,
+) -> dict:
+    """Polymarket prediction markets matching a query, with the crowd's odds.
+
+    Per market: each outcome's implied probability in % (mid of the book, or
+    last trade when the spread is wide), 24h and 7d change in points, volume
+    (24h and total) and liquidity in USD, end date and slug. Odds are crowd
+    prices, not forecasts; markets graded thin hold too little money to mean
+    anything and are listed last. Public data, no key.
+    """
+    try:
+        from tradingview_mcp.core.services import polymarket_service as pm
+        return await asyncio.to_thread(pm.search, query, active_only, limit)
+    except Exception as e:
+        return exception_to_envelope(e, context="polymarket_search")
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Polymarket Crypto Odds", readOnlyHint=True, destructiveHint=False, openWorldHint=True))
+async def polymarket_crypto_odds() -> dict:
+    """What Polymarket's crowd prices for BTC, ETH and SOL, and for the macro events behind them.
+
+    Per coin, for the nearest daily expiry and one about a week out: P(price
+    above each listed strike), cleaned to be monotonic, with an estimated
+    median and 80% range (linear between strikes) beside the Binance mark;
+    plus this week's odds of touching nearby levels. Macro: the next FOMC
+    decision's outcomes, US recession, crypto ETF approvals and major
+    regulation, each kept only if open, liquid and not yet expired. Crowd
+    prices, not forecasts; thin markets are flagged.
+    """
+    try:
+        from tradingview_mcp.core.services import polymarket_service as pm
+        return await asyncio.to_thread(pm.crypto_odds)
+    except Exception as e:
+        return exception_to_envelope(e, context="polymarket_crypto_odds")
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Polymarket Market", readOnlyHint=True, destructiveHint=False, openWorldHint=True))
+async def polymarket_market(
+    slug_or_id: Annotated[str, Field(description="Market slug, numeric id, condition id (0x...) or polymarket.com link; an event slug lists its markets")],
+    history_days: Annotated[int, Field(description="Days of daily probability history, 1-30")] = 7,
+) -> dict:
+    """One Polymarket market: outcome odds, daily probability history, biggest moves.
+
+    The odds in %, spread, volume, liquidity, a quality grade (thin markets
+    mislead), the start of the resolution rules, and the probability at each
+    day's close with the net change and the three largest daily moves. An
+    event slug returns its markets instead. Crowd prices, not forecasts.
+    """
+    try:
+        from tradingview_mcp.core.services import polymarket_service as pm
+        return await asyncio.to_thread(pm.market, slug_or_id, history_days)
+    except Exception as e:
+        return exception_to_envelope(e, context="polymarket_market")
+
+
 @mcp.tool(annotations=ToolAnnotations(title="Rule Bot Backtest", readOnlyHint=True, destructiveHint=False, openWorldHint=True))
 async def rule_bot_backtest(
     symbol: Annotated[str, Field(description="Coin or pair (BTC), a comma list (BTC,ETH,SOL) or 'basket' (BTC ETH SOL BNB XRP)")] = "BTC",
