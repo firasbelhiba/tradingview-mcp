@@ -22,6 +22,14 @@ Two parts, kept apart on purpose:
     then sends what the outbox holds. A message that fails stays in the
     outbox and is retried on the next pass.
 
+Sending is careful with Telegram and with the person's phone: at most one
+message a second, at most 20 a pass (the rest are folded into one), a stop
+when Telegram answers 429 until the time it asks for, and nothing at all
+while muted or in quiet hours. A message still unsent after 6 hours (or
+after quiet hours, if longer) is dropped as stale, with one short note
+saying how many, instead of arriving as a flood. The arena's final report
+is never dropped. The last delivery error is kept and shown by ``status``.
+
 Off unless ``TRADINGVIEW_MCP_TELEGRAM_TOKEN`` is set. Settings:
 
   TRADINGVIEW_MCP_TELEGRAM_TOKEN    the bot's token, from @BotFather
@@ -29,13 +37,25 @@ Off unless ``TRADINGVIEW_MCP_TELEGRAM_TOKEN`` is set. Settings:
   TRADINGVIEW_MCP_WATCH_MINUTES     minutes between passes, default 5; 0 stops
                                     the watcher (messages from tool calls are
                                     then sent by nothing — leave it on)
+  TRADINGVIEW_MCP_QUIET_HOURS       e.g. "23:00-07:00", in the morning
+                                    summary's time zone; nothing is sent
+                                    then. ``notify quiet`` overrides it.
 
-A friend's space gets messages once a chat is linked to it:
+Command line (NAME is a friend's space; without it, the owner's):
 
+  python -m tradingview_mcp.core.notify check            is the token valid (getMe)
+  python -m tradingview_mcp.core.notify setup            find your chat and test it
   python -m tradingview_mcp.core.notify chats            who has written to the bot
   python -m tradingview_mcp.core.notify link NAME CHAT   send NAME's messages there
   python -m tradingview_mcp.core.notify unlink NAME
   python -m tradingview_mcp.core.notify test [NAME]      send a test message
+  python -m tradingview_mcp.core.notify status [NAME]    delivery, mute, quiet hours
+  python -m tradingview_mcp.core.notify mute [8h] [NAME] pause (for 30m, 8h, 2d...)
+  python -m tradingview_mcp.core.notify unmute [NAME]
+  python -m tradingview_mcp.core.notify quiet 23:00-07:00|off [NAME]
+
+The token is never printed: errors show Telegram's status code and its own
+description, and ``check`` and ``setup`` show only the bot's @username.
 
 Linking is done by the owner, never by the friend: a chat that could attach
 itself to a space by name could read someone else's trades.
@@ -44,13 +64,14 @@ from __future__ import annotations
 
 import contextvars
 import os
+import re
 import sqlite3
 import sys
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, time as dtime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from tradingview_mcp.core import spaces
 
@@ -58,6 +79,13 @@ _API = "https://api.telegram.org"
 _MAX_ATTEMPTS = 12          # about an hour of retries at the default cadence
 _KEEP_DAYS = 30             # sent messages older than this are deleted
 _TEXT_LIMIT = 3500          # Telegram allows 4096; a note can be long
+_TELEGRAM_LIMIT = 4096
+_CUT_MARK = "\n… (cut: ask Claude for the rest)"
+_STALE_AFTER_S = 6 * 3600   # unsent this long: dropped, not delivered late
+_MAX_PER_PASS = 20          # beyond this, the rest are folded into one message
+_SEND_GAP_S = 1.0           # Telegram asks for at most one message a second
+_NEVER_STALE = ("arena-final-",)   # once per arena: late beats never
+_DROPPED_PREFIX = "dropped:"
 
 _init_lock = threading.Lock()
 _initialised: set = set()
@@ -65,7 +93,31 @@ _initialised: set = set()
 
 def _note(line: str) -> None:
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    print(f"{stamp} [notify] {line}", file=sys.stderr, flush=True)
+    print(f"{stamp} [notify] {_scrub(line)}", file=sys.stderr, flush=True)
+
+
+def _scrub(text: Any, bot_token: Optional[str] = None) -> str:
+    """Text safe to print or store: no bot token in it, whatever it was."""
+    text = str(text)
+    for secret in {bot_token, token()}:
+        if secret:
+            text = text.replace(secret, "<token>")
+    return re.sub(r"bot\d+:[A-Za-z0-9_-]+", "bot<token>", text)
+
+
+def _fit(text: str, limit: int = _TEXT_LIMIT) -> str:
+    """``text`` cut to ``limit`` at a blank line or line end, with a visible
+    marker, so a cut message says it was cut instead of stopping mid-word."""
+    if len(text) <= limit:
+        return text
+    room = limit - len(_CUT_MARK)
+    head = text[:room]
+    for sep in ("\n\n", "\n"):
+        at = head.rfind(sep)
+        if at >= room // 2:
+            head = head[:at]
+            break
+    return head.rstrip() + _CUT_MARK
 
 
 # ── Settings ──────────────────────────────────────────────────────────────────
@@ -107,13 +159,24 @@ def chat_here() -> Optional[str]:
 
 
 def status() -> dict:
-    """What a tool can tell a person about push notifications here."""
+    """What a tool can tell a person about push notifications here.
+
+    ``telegram`` says whether it is set up. When something stands in the
+    way of delivery, it says so too: the last error Telegram gave and since
+    when, how many messages wait, a mute, quiet hours.
+    """
     on = chat_here() is not None
     minutes = watch_minutes()
-    return {
+    out: Dict[str, Any] = {
         "telegram": "on" if on else "off",
         "checked_every_minutes": minutes if on and minutes else None,
     }
+    if on:
+        try:
+            out.update(_delivery_state())
+        except Exception:  # noqa: BLE001 - status must answer whatever happens
+            pass
+    return out
 
 
 # ── The outbox ────────────────────────────────────────────────────────────────
@@ -147,6 +210,12 @@ def _connect() -> sqlite3.Connection:
                 )
                 """
             )
+            # Mute, quiet hours and the last delivery error: per space, so
+            # they live with that space's messages.
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS settings ("
+                " key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+            )
             conn.commit()
             _initialised.add(key)
     return conn
@@ -154,6 +223,32 @@ def _connect() -> sqlite3.Connection:
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _iso(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat(timespec="seconds")
+
+
+def _get(name: str) -> Optional[str]:
+    """A setting of this space's outbox; None if unset or no outbox yet."""
+    if not outbox_path().exists():
+        return None
+    with _connect() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?",
+                           (name,)).fetchone()
+    return None if row is None else row["value"]
+
+
+def _put(name: str, value: Optional[str]) -> None:
+    with _connect() as conn:
+        if value is None:
+            conn.execute("DELETE FROM settings WHERE key = ?", (name,))
+        else:
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?)"
+                " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (name, value),
+            )
 
 
 def record(key: str, text: str) -> bool:
@@ -170,11 +265,30 @@ def record(key: str, text: str) -> bool:
             cur = conn.execute(
                 "INSERT OR IGNORE INTO messages (key, created_at, text) "
                 "VALUES (?, ?, ?)",
-                (key, _now(), text[:_TEXT_LIMIT]),
+                (key, _now(), _fit(text)),
             )
         return cur.rowcount > 0
     except Exception as exc:  # noqa: BLE001
         _note(f"could not queue {key}: {type(exc).__name__}: {exc}")
+        return False
+
+
+def mark_sent(key: str, text: str) -> bool:
+    """Record ``key`` as delivered, for a message sent some other way (the
+    morning summary sent by hand). A queued copy is not sent again."""
+    try:
+        now = _now()
+        with _connect() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO messages (key, created_at, text, sent_at,"
+                " attempts) VALUES (?, ?, ?, ?, 1)",
+                (key, now, _fit(text), now),
+            )
+            conn.execute("UPDATE messages SET sent_at = ? WHERE key = ? AND"
+                         " sent_at IS NULL", (now, key))
+        return True
+    except Exception as exc:  # noqa: BLE001
+        _note(f"could not mark {key} sent: {type(exc).__name__}")
         return False
 
 
@@ -188,76 +302,364 @@ def pending() -> List[Dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
+# ── Mute and quiet hours ──────────────────────────────────────────────────────
+
+def mute(until: Optional[datetime] = None) -> Dict[str, Any]:
+    """Send nothing from this space until ``until`` (UTC), or until unmuted.
+
+    Messages keep being queued meanwhile; those still under 6 hours old go
+    out when the mute ends, older ones are dropped with one note."""
+    value = "forever" if until is None else until.astimezone(timezone.utc).isoformat(
+        timespec="seconds")
+    _put("muted_until", value)
+    return {"muted_until": None if until is None else value,
+            "muted": "until unmuted" if until is None else f"until {value}"}
+
+
+def unmute() -> Dict[str, Any]:
+    _put("muted_until", None)
+    return {"muted": False}
+
+
+def muted_until(now: Optional[float] = None) -> Optional[str]:
+    """``"forever"``, the ISO time the mute ends, or None when not muted."""
+    value = _get("muted_until")
+    if not value or value == "forever":
+        return value or None
+    try:
+        ends = datetime.fromisoformat(value).timestamp()
+    except ValueError:
+        return None
+    return value if ends > (now if now is not None else time.time()) else None
+
+
+def _parse_hours(spec: str) -> Optional[Tuple[dtime, dtime]]:
+    raw = (spec or "").strip().lower()
+    if raw in ("", "off", "no", "none", "0", "false"):
+        return None
+    try:
+        first, second = raw.replace(" ", "").split("-")
+        h1, m1 = first.split(":")
+        h2, m2 = second.split(":")
+        start, end = dtime(int(h1), int(m1)), dtime(int(h2), int(m2))
+    except ValueError:
+        raise ValueError(f"{spec!r} is not HH:MM-HH:MM") from None
+    return None if start == end else (start, end)
+
+
+def set_quiet_hours(spec: Optional[str]) -> Dict[str, Any]:
+    """Set this space's quiet hours ("23:00-07:00"), or "off". Overrides
+    TRADINGVIEW_MCP_QUIET_HOURS. Raises ValueError on a bad spec."""
+    window = _parse_hours(spec or "off")
+    _put("quiet_hours", "off" if window is None else
+         f"{window[0]:%H:%M}-{window[1]:%H:%M}")
+    return {"quiet_hours": _quiet_label()}
+
+
+def quiet_hours() -> Optional[Tuple[dtime, dtime]]:
+    """This space's quiet window, or None. Never raises."""
+    stored = None
+    try:
+        stored = _get("quiet_hours")
+    except Exception:  # noqa: BLE001
+        pass
+    spec = stored if stored is not None else os.environ.get(
+        "TRADINGVIEW_MCP_QUIET_HOURS", "")
+    try:
+        return _parse_hours(spec)
+    except ValueError:
+        _note(f"quiet hours {spec!r} are not HH:MM-HH:MM; ignored")
+        return None
+
+
+def _zone():
+    from tradingview_mcp.core import daily_summary
+
+    return daily_summary.zone()
+
+
+def in_quiet_hours(now: Optional[datetime] = None) -> bool:
+    window = quiet_hours()
+    if window is None:
+        return False
+    start, end = window
+    local = (now or datetime.now(timezone.utc)).astimezone(_zone()).time()
+    if start < end:
+        return start <= local < end
+    return local >= start or local < end   # the window spans midnight
+
+
+def _quiet_length_s() -> float:
+    window = quiet_hours()
+    if window is None:
+        return 0.0
+    start, end = (t.hour * 60 + t.minute for t in window)
+    return ((end - start) % 1440) * 60.0
+
+
+def _quiet_label() -> Optional[str]:
+    window = quiet_hours()
+    if window is None:
+        return None
+    name = getattr(_zone(), "key", None) or "UTC"
+    return f"{window[0]:%H:%M}-{window[1]:%H:%M} ({name})"
+
+
+def _held(now: float) -> Optional[str]:
+    """Why nothing may be sent right now, or None."""
+    if muted_until(now):
+        return "muted"
+    if in_quiet_hours(datetime.fromtimestamp(now, tz=timezone.utc)):
+        return "quiet hours"
+    try:
+        if float(_get("retry_at") or 0) > now:
+            return "Telegram asked to wait"
+    except ValueError:
+        pass
+    return None
+
+
+def _delivery_state() -> Dict[str, Any]:
+    """Status fields, only those with something to say."""
+    out: Dict[str, Any] = {}
+    if not outbox_path().exists():
+        label = _quiet_label()
+        return {"quiet_hours": label} if label else {}
+    error = _get("last_error")
+    held = _held(time.time())
+    if error:
+        out["delivery"] = f"failing: {error}"
+        out["failing_since"] = _get("failing_since")
+        out["last_sent_at"] = _get("last_sent_at")
+    muted = muted_until()
+    if muted:
+        out["muted_until"] = "until unmuted" if muted == "forever" else muted
+    label = _quiet_label()
+    if label:
+        out["quiet_hours"] = label
+    if error or held:
+        with _connect() as conn:
+            waiting = conn.execute(
+                "SELECT COUNT(*) FROM messages WHERE sent_at IS NULL AND"
+                " attempts < ?", (_MAX_ATTEMPTS,)).fetchone()[0]
+        if waiting:
+            out["unsent"] = waiting
+        if held:
+            out["held"] = held
+    return out
+
+
+# ── Sending ───────────────────────────────────────────────────────────────────
+
 class SendFailed(Exception):
-    def __init__(self, reason: str, permanent: bool = False):
+    def __init__(self, reason: str, permanent: bool = False,
+                 retry_after: Optional[float] = None):
         super().__init__(reason)
         self.reason = reason
         self.permanent = permanent
+        self.retry_after = retry_after
+
+
+def _call(method: str, bot_token: str, payload: Optional[dict] = None) -> Any:
+    """One Telegram Bot API call. Returns its ``result``; raises SendFailed
+    with Telegram's status and description, never the URL (it holds the
+    token) and never another exception (its text could hold the URL)."""
+    import requests
+
+    url = f"{_API}/bot{bot_token}/{method}"
+    try:
+        if payload is None:
+            response = requests.get(url, timeout=15)
+        else:
+            response = requests.post(url, json=payload, timeout=15)
+    except requests.RequestException as exc:
+        # "from None": a traceback of the original would print the URL.
+        raise SendFailed(f"could not reach Telegram ({type(exc).__name__})") from None
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        body = {"description": _scrub(response.text[:120], bot_token)}
+    if response.status_code == 200 and body.get("ok", True):
+        return body.get("result")
+    description = body.get("description") or getattr(response, "reason", "") or ""
+    retry_after = None
+    if response.status_code == 429:
+        try:
+            retry_after = float((body.get("parameters") or {}).get("retry_after"))
+        except (TypeError, ValueError):
+            retry_after = 30.0
+    # 400 (bad chat), 401 (bad token), 403 (bot blocked) and 404 (no such
+    # bot) do not get better by retrying; 429 and 5xx do.
+    permanent = response.status_code in (400, 401, 403, 404)
+    raise SendFailed(_scrub(f"HTTP {response.status_code}: {description}",
+                            bot_token)[:200],
+                     permanent=permanent, retry_after=retry_after)
 
 
 def send_message(chat: str, text: str, bot_token: Optional[str] = None) -> None:
     """One Telegram message. Raises SendFailed, never anything else."""
-    import requests
-
     bot_token = bot_token or token()
     if not bot_token:
         raise SendFailed("no bot token is set", permanent=True)
-    try:
-        response = requests.post(
-            f"{_API}/bot{bot_token}/sendMessage",
-            json={"chat_id": chat, "text": text,
-                  "disable_web_page_preview": True},
-            timeout=15,
-        )
-    except requests.RequestException as exc:
-        raise SendFailed(f"{type(exc).__name__}") from exc
-    if response.status_code == 200:
-        return
-    try:
-        description = response.json().get("description", "")
-    except ValueError:
-        description = response.text[:120]
-    # 400 (bad chat), 401 (bad token) and 403 (bot blocked) do not get
-    # better by retrying; 429 and 5xx do.
-    permanent = response.status_code in (400, 401, 403, 404)
-    raise SendFailed(f"HTTP {response.status_code}: {description}"[:200],
-                     permanent=permanent)
+    _call("sendMessage", bot_token,
+          {"chat_id": chat, "text": _fit(text, _TELEGRAM_LIMIT),
+           "disable_web_page_preview": True})
 
 
-def flush() -> Dict[str, int]:
-    """Send what this space's outbox holds. ``{"sent": n, "failed": m}``."""
+def bot_username(bot_token: Optional[str] = None) -> str:
+    """The bot's @username, from getMe: proof the token works."""
+    bot_token = bot_token or token()
+    if not bot_token:
+        raise SendFailed("no bot token is set", permanent=True)
+    me = _call("getMe", bot_token) or {}
+    return str(me.get("username") or me.get("first_name") or "?")
+
+
+def _wait(seconds: float) -> None:
+    time.sleep(seconds)
+
+
+def _delivered(row_ids: List[int]) -> None:
+    now = _now()
+    with _connect() as conn:
+        conn.executemany(
+            "UPDATE messages SET sent_at = ?, attempts = attempts + 1, "
+            "last_error = NULL WHERE id = ?", [(now, i) for i in row_ids])
+    if _get("last_error"):
+        _note("delivery works again")
+    for name in ("last_error", "failing_since"):
+        _put(name, None)
+    _put("last_sent_at", now)
+
+
+def _failed(exc: SendFailed, rows: List[Dict[str, Any]]) -> None:
+    with _connect() as conn:
+        for row in rows:
+            if exc.retry_after is not None:
+                # Telegram's rate limit is not the message's fault: no
+                # attempt is spent, the whole outbox waits instead.
+                attempts = row["attempts"]
+            elif exc.permanent:
+                attempts = _MAX_ATTEMPTS
+            else:
+                attempts = row["attempts"] + 1
+            conn.execute(
+                "UPDATE messages SET attempts = ?, last_error = ? WHERE id = ?",
+                (attempts, exc.reason, row["id"]))
+    if exc.retry_after is not None:
+        _put("retry_at", str(time.time() + max(1.0, exc.retry_after)))
+    if _get("last_error") != exc.reason:
+        # Logged once per kind of error, not once a pass.
+        _note(f"Telegram refused a message: {exc.reason}")
+    if not _get("last_error"):
+        _put("failing_since", _now())
+    _put("last_error", exc.reason)
+
+
+def _drop_stale(now: float) -> int:
+    """Give up messages too old to be news. Returns how many real messages
+    went (notes about earlier drops are replaced, not counted)."""
+    max_age = max(_STALE_AFTER_S, _quiet_length_s() + 3600.0)
+    cutoff = _iso(now - max_age)
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT id, key FROM messages WHERE sent_at IS NULL AND attempts < ?"
+            " AND created_at < ?", (_MAX_ATTEMPTS, cutoff)).fetchall()
+        doomed = [r for r in rows if not r["key"].startswith(_NEVER_STALE)]
+        conn.executemany(
+            "UPDATE messages SET attempts = ?, last_error = ? WHERE id = ?",
+            [(_MAX_ATTEMPTS, "stale: not sent", r["id"]) for r in doomed])
+    dropped = sum(1 for r in doomed if not r["key"].startswith(_DROPPED_PREFIX))
+    unreported = int(_get("dropped_unreported") or 0) + dropped
+    if dropped:
+        _note(f"dropped {dropped} message(s) older than {max_age / 3600:g} h")
+        _put("dropped_unreported", str(unreported))
+    if not unreported:
+        return dropped
+    with _connect() as conn:
+        live = conn.execute(
+            "SELECT 1 FROM messages WHERE key LIKE ? AND sent_at IS NULL"
+            " AND attempts < ?", (_DROPPED_PREFIX + "%", _MAX_ATTEMPTS)).fetchone()
+        if dropped or not live:
+            # One note at a time, carrying the running count: an older unsent
+            # note is replaced, so a long outage cannot pile notes up.
+            conn.execute("DELETE FROM messages WHERE key LIKE ? AND sent_at IS NULL",
+                         (_DROPPED_PREFIX + "%",))
+            conn.execute(
+                "INSERT OR IGNORE INTO messages (key, created_at, text) VALUES (?, ?, ?)",
+                (f"{_DROPPED_PREFIX}{int(now)}", _now(),
+                 f"⏸ {unreported} older message(s) were not sent: they were more "
+                 f"than {max_age / 3600:g} hours old (muted, quiet hours or "
+                 "Telegram unreachable). Ask Claude for your wallet, alerts and "
+                 "arena to catch up."))
+    return dropped
+
+
+def _digest(rows: List[Dict[str, Any]]) -> Tuple[str, List[Dict[str, Any]]]:
+    """As many whole messages as fit in one, and the rows they cover."""
+    head = "📦 {n} more update(s):"
+    taken: List[Dict[str, Any]] = []
+    body = ""
+    for row in rows:
+        candidate = body + "\n\n" + row["text"]
+        if taken and len(head) + len(candidate) + 60 > _TEXT_LIMIT:
+            break
+        body = candidate
+        taken.append(row)
+    text = head.format(n=len(taken)) + body
+    left = len(rows) - len(taken)
+    if left:
+        text += f"\n\n(+{left} more in the next message)"
+    return _fit(text), taken
+
+
+def flush(now: Optional[float] = None) -> Dict[str, int]:
+    """Send what this space's outbox holds. ``{"sent": n, "failed": m}``.
+
+    In order, one a second, at most ``_MAX_PER_PASS`` messages a pass (the
+    rest folded into one); nothing while muted, in quiet hours or told by
+    Telegram to wait. A failure stops the pass, so later news never
+    overtakes earlier news."""
     chat = chat_here()
     if chat is None or not outbox_path().exists():
         return {"sent": 0, "failed": 0}
+    now = time.time() if now is None else now
+    if _held(now):
+        _forget_old()
+        return {"sent": 0, "failed": 0}
+    _drop_stale(now)
+    # The note about dropped messages first: it explains the gap before it.
+    rows = sorted(pending(), key=lambda r: (not r["key"].startswith(_DROPPED_PREFIX),
+                                            r["id"]))
+    singles = rows if len(rows) <= _MAX_PER_PASS else rows[:_MAX_PER_PASS - 1]
+    batches: List[Tuple[str, List[Dict[str, Any]]]] = [(r["text"], [r]) for r in singles]
+    if len(rows) > len(singles):
+        batches.append(_digest(rows[len(singles):]))
     sent = failed = 0
-    for message in pending():
+    for i, (text, covered) in enumerate(batches):
+        if i:
+            _wait(_SEND_GAP_S)
         try:
-            send_message(chat, message["text"])
+            send_message(chat, text)
         except SendFailed as exc:
             failed += 1
-            with _connect() as conn:
-                conn.execute(
-                    "UPDATE messages SET attempts = ?, last_error = ? WHERE id = ?",
-                    (_MAX_ATTEMPTS if exc.permanent else message["attempts"] + 1,
-                     exc.reason, message["id"]),
-                )
-            if exc.permanent:
-                # Every other message would fail the same way.
-                break
-            continue
+            _failed(exc, covered)
+            break
         sent += 1
-        with _connect() as conn:
-            conn.execute(
-                "UPDATE messages SET sent_at = ?, attempts = attempts + 1, "
-                "last_error = NULL WHERE id = ?",
-                (_now(), message["id"]),
-            )
-    with _connect() as conn:
-        cutoff = datetime.fromtimestamp(
-            time.time() - _KEEP_DAYS * 86400, tz=timezone.utc
-        ).isoformat(timespec="seconds")
-        conn.execute("DELETE FROM messages WHERE created_at < ?", (cutoff,))
+        _delivered([r["id"] for r in covered])
+        if any(r["key"].startswith(_DROPPED_PREFIX) for r in covered):
+            _put("dropped_unreported", None)
+    _forget_old()
     return {"sent": sent, "failed": failed}
+
+
+def _forget_old() -> None:
+    """Delete messages older than ``_KEEP_DAYS``, sent or not."""
+    with _connect() as conn:
+        cutoff = _iso(time.time() - _KEEP_DAYS * 86400)
+        conn.execute("DELETE FROM messages WHERE created_at < ?", (cutoff,))
 
 
 # ── What the messages say ─────────────────────────────────────────────────────
@@ -452,17 +854,15 @@ def start_watcher(first_delay: float = 30.0) -> Optional[threading.Thread]:
 # ── Command line ──────────────────────────────────────────────────────────────
 
 def _recent_chats(bot_token: str) -> List[Dict[str, Any]]:
-    import requests
-
-    response = requests.get(f"{_API}/bot{bot_token}/getUpdates", timeout=15)
-    response.raise_for_status()
+    """Who has written to the bot lately. Raises SendFailed on a refusal."""
     seen: Dict[str, Dict[str, Any]] = {}
-    for update in response.json().get("result", []):
+    for update in _call("getUpdates", bot_token) or []:
         message = update.get("message") or update.get("edited_message") or {}
         chat = message.get("chat") or {}
         if "id" in chat:
             seen[str(chat["id"])] = {
                 "chat": str(chat["id"]),
+                "type": chat.get("type") or "",
                 "name": " ".join(
                     p for p in (chat.get("first_name"), chat.get("last_name"))
                     if p
@@ -490,24 +890,57 @@ def _set_chat(name: str, chat: Optional[str]) -> bool:
 
 
 _USAGE = """usage: python -m tradingview_mcp.core.notify COMMAND
+  check            check the token with Telegram (shows only the bot's @username)
+  setup            check the token, find your chat, send it a test message
   chats            who has written to the bot (their chat numbers)
   link NAME CHAT   send space NAME's messages to that chat
   unlink NAME      stop sending NAME's messages
   test [NAME]      send a test message (to the owner without NAME)
+  status [NAME]    whether messages get through: last error, mute, quiet hours
+  mute [FOR] [NAME]
+                   send nothing for FOR (30m, 8h, 2d), or until unmute
+  unmute [NAME]    send again
+  quiet HH:MM-HH:MM|off [NAME]
+                   no messages in that window each day (summary time zone)
   summary [NAME] [--dry]
                    send the morning summary now (--dry: only print it)"""
+
+_COMMANDS = ("check", "setup", "chats", "link", "unlink", "test", "status",
+             "mute", "unmute", "quiet", "summary")
+_DURATION = re.compile(r"^(\d+(?:\.\d+)?)([mhd])$")
 
 
 def main(argv: Optional[Iterable[str]] = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    bot_token = token()
-    if not args or args[0] not in ("chats", "link", "unlink", "test", "summary"):
+    if not args or args[0] not in _COMMANDS:
         print(_USAGE)
         return 2
+    try:
+        return _main(args)
+    except SendFailed as exc:
+        # Every Telegram call raises this with a safe reason; never a
+        # traceback, which could show the token in a URL.
+        print(f"Telegram refused: {exc.reason}")
+        return 1
+
+
+def _main(args: List[str]) -> int:
+    bot_token = token()
     command = args[0]
-    if not bot_token and command in ("chats", "test"):
+    if not bot_token and command in ("check", "setup", "chats", "test"):
         print("TRADINGVIEW_MCP_TELEGRAM_TOKEN is not set.")
         return 1
+    if command == "check":
+        try:
+            name = bot_username(bot_token)
+        except SendFailed as exc:
+            print(f"Telegram refused the token: {exc.reason}. "
+                  "Get a new one from @BotFather.")
+            return 1
+        print(f"The token works: bot @{name}.")
+        return 0
+    if command == "setup":
+        return _setup(bot_token)
     if command == "chats":
         chats = _recent_chats(bot_token)
         if not chats:
@@ -538,6 +971,8 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         rest = [a for a in args[1:] if a != "--dry"]
         space = rest[0] if rest else None
         return contextvars.Context().run(_summary_now, space, dry, bot_token)
+    if command in ("status", "mute", "unmute", "quiet"):
+        return _space_command(command, args[1:])
     # test
     space = args[1] if len(args) > 1 else None
     chat = chat_for(space)
@@ -558,6 +993,106 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     return 0
 
 
+def _setup(bot_token: str) -> int:
+    """Check the token, find the one private chat that wrote to the bot,
+    say which line to put in the env file, and send that chat a test."""
+    try:
+        name = bot_username(bot_token)
+    except SendFailed as exc:
+        print(f"Telegram refused the token: {exc.reason}. "
+              "Get a new one from @BotFather.")
+        return 1
+    print(f"The token works: bot @{name}.")
+    chats = [c for c in _recent_chats(bot_token) if c.get("type") in ("private", "")]
+    if not chats:
+        print(f"Next: open Telegram, send /start to @{name}, then run this again.")
+        return 1
+    if len(chats) > 1:
+        print("Several people have written to the bot. Put the line for your "
+              "own chat in the server's env file, then restart the server:")
+        for c in chats:
+            handle = f" @{c['username']}" if c["username"] else ""
+            print(f"  TRADINGVIEW_MCP_TELEGRAM_CHAT_ID={c['chat']}   # {c['name']}{handle}")
+        return 1
+    chat = chats[0]["chat"]
+    if chat_for(None) == chat:
+        print(f"Chat {chat} is already the owner's chat.")
+    else:
+        print("Put this line in the server's env file, then restart the server:")
+        print(f"  TRADINGVIEW_MCP_TELEGRAM_CHAT_ID={chat}")
+    try:
+        send_message(chat, "✅ Trading bot: this chat is set up. Alerts, paper "
+                           "trade stops and targets, and the morning summary "
+                           "will arrive here.", bot_token)
+    except SendFailed as exc:
+        print(f"The test message was refused: {exc.reason}")
+        return 1
+    print("Sent a test message to that chat. Check Telegram.")
+    return 0
+
+
+def _space_command(command: str, rest: List[str]) -> int:
+    """status, mute, unmute and quiet: they act on one space's outbox."""
+    duration = None
+    window = None
+    if command == "mute" and rest and (_DURATION.match(rest[0]) or rest[0] == "forever"):
+        duration = rest.pop(0)
+    if command == "quiet":
+        if not rest:
+            print("usage: quiet HH:MM-HH:MM|off [NAME]")
+            return 2
+        window = rest.pop(0)
+    if len(rest) > 1:
+        print(_USAGE)
+        return 2
+    space = rest[0] if rest else None
+    if space is not None and (not spaces.valid_name(space) or not any(
+            e.get("name") == space
+            for e in spaces.read_registry()["spaces"].values())):
+        print(f"No space called {space!r}.")
+        return 1
+
+    def run() -> int:
+        spaces.CURRENT.set(space)
+        who = f"space {space}" if space else "the owner"
+        if command == "mute":
+            until = None
+            match = _DURATION.match(duration or "")
+            if match:
+                unit = {"m": 60, "h": 3600, "d": 86400}[match.group(2)]
+                until = datetime.now(timezone.utc) + timedelta(
+                    seconds=float(match.group(1)) * unit)
+            mute(until)
+            print(f"Muted for {who} "
+                  + ("until you unmute." if until is None else
+                     f"until {until.astimezone(_zone()):%Y-%m-%d %H:%M} "
+                     f"({getattr(_zone(), 'key', None) or 'UTC'}).")
+                  + " Messages wait; those over 6 hours old are dropped.")
+            return 0
+        if command == "unmute":
+            unmute()
+            print(f"Unmuted for {who}.")
+            return 0
+        if command == "quiet":
+            try:
+                out = set_quiet_hours(window)
+            except ValueError as exc:
+                print(str(exc))
+                return 2
+            print(f"Quiet hours for {who}: {out['quiet_hours'] or 'off'}.")
+            return 0
+        state = status()
+        if state["telegram"] == "off":
+            print(f"Telegram is off for {who} (no token, or no chat).")
+            return 0
+        for key, value in state.items():
+            if value is not None:
+                print(f"{key}: {value}")
+        return 0
+
+    return contextvars.Context().run(run)
+
+
 def _summary_now(space: Optional[str], dry: bool,
                  bot_token: Optional[str]) -> int:
     from tradingview_mcp.core import daily_summary
@@ -566,7 +1101,8 @@ def _summary_now(space: Optional[str], dry: bool,
         print(f"{space!r} is not a space name.")
         return 2
     spaces.CURRENT.set(space)
-    text = daily_summary.build(remember=not dry)
+    # Only the scheduled summary moves tomorrow's "since yesterday" baseline.
+    text = daily_summary.build(remember=False)
     print(text)
     if dry:
         return 0
@@ -580,6 +1116,9 @@ def _summary_now(space: Optional[str], dry: bool,
     except SendFailed as exc:
         print(f"\nTelegram refused: {exc.reason}")
         return 1
+    # Sent by hand once today's time has come: the scheduled one is not
+    # sent again on top of it.
+    daily_summary.note_sent_by_hand(text)
     print("\nSent.")
     return 0
 

@@ -19,7 +19,12 @@ The summary goes out on the first watcher pass at or after that time, and up
 to three hours later if the server was down at the time; after that the day
 is skipped rather than delivered in the evening as a "morning" summary. One
 per day per person: it goes through the outbox under the key
-``summary:<date>``, which is written once.
+``summary:<date>``, which is written once. A summary sent by hand
+(``notify summary``) once that time has come counts as the day's one.
+
+It fits in one Telegram message. The arena comes right after the market
+line, long lists end in "+N more", and if it is still too long whole
+sections are left out from the end, with a line saying so.
 
 Everything here reads; nothing places, closes or changes a trade.
 """
@@ -33,6 +38,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from tradingview_mcp.core import notify
 
 _LATE_LIMIT = timedelta(hours=3)
+_MAX_ROWS = 10      # trades, orders, alerts or agents listed before "+N more"
+_FOOTER = "Simulated trades, not advice."
 
 
 # ── When ──────────────────────────────────────────────────────────────────────
@@ -161,7 +168,8 @@ def _wallet_block(name: str) -> Tuple[List[str], Optional[float]]:
         f"({w['total_return_pct']:+.1f}% total{since})"
     ]
 
-    for p in status["open_positions"]:
+    positions = status["open_positions"]
+    for p in positions[:_MAX_ROWS]:
         if p.get("current_price") is None:
             lines.append(f"• {p['symbol']} {p['side']}: price unavailable, "
                          "not checked")
@@ -179,16 +187,21 @@ def _wallet_block(name: str) -> Tuple[List[str], Optional[float]]:
             levels.append(f"target {notify._px(p['take_profit'])} "
                           f"({_away(p['take_profit'], p['current_price'])})")
         lines.append("   " + (" · ".join(levels) if levels else "no stop or target set"))
+    if len(positions) > _MAX_ROWS:
+        lines.append(f"• +{len(positions) - _MAX_ROWS} more open trades")
 
     marks = {p["symbol"]: p.get("current_price")
              for p in status["open_positions"] if p.get("current_price")}
-    for o in status.get("pending_orders") or []:
+    orders = status.get("pending_orders") or []
+    for o in orders[:_MAX_ROWS]:
         mark = marks.get(o["symbol"]) or _mark(o["symbol"], o.get("market"))
         distance = _away(o["limit_price"], mark)
         lines.append(
             f"⏳ {o['symbol']} {o['side']} limit {notify._px(o['limit_price'])}"
             + (f" ({distance})" if distance else "")
         )
+    if len(orders) > _MAX_ROWS:
+        lines.append(f"⏳ +{len(orders) - _MAX_ROWS} more limit orders")
 
     if not status["open_positions"] and not status.get("pending_orders"):
         lines.append("No open trades or orders.")
@@ -216,7 +229,7 @@ def _alerts_block() -> List[str]:
     if not armed:
         return []
     lines = [f"🔔 Alerts ({len(armed)} waiting)"]
-    for a in armed:
+    for a in armed[:_MAX_ROWS]:
         value = a.get("last_value")
         condition = notify.nice_condition(a["condition"], a["threshold"])
         if value is None:
@@ -224,6 +237,8 @@ def _alerts_block() -> List[str]:
             continue
         lines.append(f"• {condition}: now {notify._px(value)}, "
                      f"{_away(a['threshold'], value) or 'at the level'}")
+    if len(armed) > _MAX_ROWS:
+        lines.append(f"• +{len(armed) - _MAX_ROWS} more alerts")
     return lines
 
 
@@ -242,6 +257,26 @@ def _calendar_block() -> List[str]:
                      + (f" (forecast {e['forecast']}, previous {e['previous']})"
                         if e.get("forecast") else ""))
     return lines
+
+
+def _agent_line(r: Dict[str, Any]) -> str:
+    """One standings row on one line. Fields other than rank, agent, return
+    and trades are read only when the standings carry them."""
+    ret = r.get("return_pct")
+    line = f"{r.get('rank', '?')}. {r.get('agent', '?')}"
+    if ret is not None:
+        line += f" {ret:+.2f}%"
+    after = r.get("return_after_ai_cost_pct")
+    if after is not None and ret is not None and abs(after - ret) >= 0.005:
+        line += f" ({after:+.2f}% after AI cost)"
+    vs = r.get("vs_buy_and_hold_pct")
+    if vs is not None:
+        line += f" ({vs:+.2f}% vs BTC)"
+    line += f" · {r.get('trades', 0)} trades"
+    state = str(r.get("status") or "")
+    if state.startswith(("failing", "paused", "idle")):
+        line += f" · {state}"
+    return line
 
 
 def _arena_blocks() -> List[List[str]]:
@@ -267,12 +302,10 @@ def _arena_blocks() -> List[List[str]]:
             left = (end - now) / 3_600_000
             head += f" · {left / 24:.1f} days left" if left > 48 else f" · {left:.0f} h left"
         lines = [head]
-        for r in rows[:6]:
-            vs = r.get("vs_buy_and_hold_pct")
-            lines.append(
-                f"{r['rank']}. {r['agent']} {r['return_pct']:+.2f}%"
-                + (f" ({vs:+.2f}% vs BTC)" if vs is not None else "")
-                + f" · {r['trades']} trades")
+        for r in rows[:_MAX_ROWS]:
+            lines.append(_agent_line(r))
+        if len(rows) > _MAX_ROWS:
+            lines.append(f"+{len(rows) - _MAX_ROWS} more agents")
         hold = ((board.get("benchmarks") or {}).get("buy_and_hold") or {}).get("return_pct")
         if hold is not None:
             lines.append(f"BTC buy & hold {hold:+.2f}%")
@@ -304,6 +337,12 @@ def build(today: Optional[str] = None, remember: bool = True) -> str:
     if market:
         sections.append([f"📈 {market}"])
 
+    # The arena right after the market: it is what a cut must not lose.
+    try:
+        sections.extend(_arena_blocks())
+    except Exception as exc:  # noqa: BLE001 - the rest of the summary still goes
+        sections.append([f"⚔️ Arena standings unavailable: {type(exc).__name__}"])
+
     equities: Dict[str, float] = {}
     names = paper_store.list_wallet_names()
     for name in names:
@@ -327,15 +366,53 @@ def build(today: Optional[str] = None, remember: bool = True) -> str:
     except Exception:  # noqa: BLE001 - the calendar is a nice-to-have
         pass
 
-    try:
-        sections.extend(_arena_blocks())
-    except Exception as exc:  # noqa: BLE001 - the rest of the summary still goes
-        sections.append([f"⚔️ Arena standings unavailable: {type(exc).__name__}"])
-
     if remember:
         _remember_equity(equities)
-    body = "\n\n".join("\n".join(s) for s in sections)
-    return f"☀️ Morning summary · {title}\n\n{body}\n\nSimulated trades, not advice."
+    return _assemble(f"☀️ Morning summary · {title}", sections)
+
+
+def _assemble(title: str, sections: List[List[str]],
+              limit: int = notify._TEXT_LIMIT) -> str:
+    """Title, sections and footer in one message of at most ``limit``.
+
+    When it is too long, whole sections are left out from the end (the
+    first kept is cut at a line if even it does not fit), a line says how
+    many, and the footer always stays."""
+    blocks = ["\n".join(s) for s in sections]
+    text = "\n\n".join([title, *blocks, _FOOTER])
+    if len(text) <= limit:
+        return text
+    kept: List[str] = []
+    for i, block in enumerate(blocks):
+        left = len(blocks) - i - 1
+        mark = f"… {left} more section(s) cut: ask Claude for the full summary."
+        trial = "\n\n".join([title, *kept, block, mark, _FOOTER])
+        if len(trial) > limit:
+            break
+        kept.append(block)
+    dropped = len(blocks) - len(kept)
+    mark = f"… {dropped} more section(s) cut: ask Claude for the full summary."
+    if not kept and blocks:
+        room = limit - len("\n\n".join([title, "", mark, _FOOTER]))
+        kept.append(notify._fit(blocks[0], max(room, 80)))
+        dropped -= 1
+        mark = f"… {dropped} more section(s) cut: ask Claude for the full summary."
+    parts = [title, *kept] + ([mark] if dropped else []) + [_FOOTER]
+    return notify._fit("\n\n".join(parts), limit)
+
+
+def note_sent_by_hand(text: str, now: Optional[datetime] = None) -> bool:
+    """A summary was just sent by hand. Once today's send time has come, it
+    counts as today's summary, so the scheduled one does not follow it.
+    Before that time the scheduled one still goes out. Never raises."""
+    at = send_at()
+    if at is None:
+        return False
+    local = (now or datetime.now(timezone.utc)).astimezone(zone())
+    start = local.replace(hour=at.hour, minute=at.minute, second=0, microsecond=0)
+    if local < start:
+        return False
+    return notify.mark_sent(f"summary:{local.date().isoformat()}", text)
 
 
 def maybe_queue(now: Optional[datetime] = None) -> bool:
