@@ -468,3 +468,18 @@ def test_the_owner_gets_one_closing_report(monkeypatch):
     t = texts[0]
     assert t.startswith("🏁 December war is over")
     assert "1. bot" in t and "after $12.50 of AI" in t and "BTC buy & hold" in t
+
+
+def test_a_few_lucky_trades_are_not_called_skill():
+    import random
+
+    rng = random.Random(1)
+    vals = [10_000.0]
+    for _ in range(199):
+        vals.append(vals[-1] * (1 + rng.gauss(0, 0.004)))
+    bench = _series(lambda h: vals[h])
+    winner = _series(lambda h: vals[h] * 1.0015 ** h)
+    few = stats.edge(winner, bench, competitors=3, trades=3)
+    assert few["read"].startswith("ahead of holding BTC so far, but on 3 closed trade(s)")
+    assert few["p_beats_buy_and_hold"] > 0.99, "the number is still reported"
+    assert stats.edge(winner, bench, competitors=3, trades=12)["read"].startswith("strong")

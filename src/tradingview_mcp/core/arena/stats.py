@@ -165,8 +165,11 @@ def bootstrap_beats(excess: List[float], block: int = 24, draws: int = 2000,
     return above / draws
 
 
+MIN_EDGE_TRADES = 10
+
+
 def edge(agent_series: List[Dict[str, Any]], bench_series: List[Dict[str, Any]],
-         competitors: int = 1) -> Dict[str, Any]:
+         competitors: int = 1, trades: Optional[int] = None) -> Dict[str, Any]:
     """Evidence that an agent beats holding the benchmark, on matching hours."""
     bench = {r["hour_ms"]: float(r["equity"]) for r in bench_series}
     pairs = [(float(r["equity"]), bench[r["hour_ms"]])
@@ -193,6 +196,12 @@ def edge(agent_series: List[Dict[str, Any]], bench_series: List[Dict[str, Any]],
         read = "strong evidence it does worse than holding BTC"
     else:
         read = "no evidence either way yet: could be luck"
+    # A smooth curve from two or three trades resamples as a sure thing; it is
+    # not. Hourly returns say little until there are enough decisions behind them.
+    if trades is not None and trades < MIN_EDGE_TRADES and read.startswith(("strong", "some")):
+        ahead = "ahead of" if "beats" in read else "behind"
+        read = (f"{ahead} holding BTC so far, but on {trades} closed trade(s): "
+                f"too few to call it skill (needs {MIN_EDGE_TRADES})")
     return {
         "hours": hours,
         "p_beats_buy_and_hold": round(beats, 3) if beats is not None else None,

@@ -409,17 +409,18 @@ _EDGE_CACHE: Dict[tuple, Dict[str, Any]] = {}
 
 
 def _edge_cached(arena_id: int, agent_id: int, series: list, bench: list,
-                 competitors: int) -> Dict[str, Any]:
+                 competitors: int, trades: Optional[int] = None) -> Dict[str, Any]:
     """The bootstrap is the slow part of the standings; its inputs change only
     when a new hour is recorded (or the current one is rewritten)."""
-    key = (arena_id, agent_id, competitors, len(series), len(bench),
+    key = (arena_id, agent_id, competitors, trades, len(series), len(bench),
            series[-1]["equity"] if series else None,
            bench[-1]["equity"] if bench else None)
     hit = _EDGE_CACHE.get(key)
     if hit is None:
         if len(_EDGE_CACHE) > 500:
             _EDGE_CACHE.clear()
-        hit = _EDGE_CACHE[key] = stats.edge(series, bench, competitors=competitors)
+        hit = _EDGE_CACHE[key] = stats.edge(series, bench, competitors=competitors,
+                                            trades=trades)
     return hit
 
 
@@ -459,7 +460,8 @@ def standings(arena: str) -> dict:
             "pnl_after_ai_cost": round(pnl - spend["cost_usd"], 2),
             "return_after_ai_cost_pct": round((pnl - spend["cost_usd"]) / start * 100, 2),
             "retired": bool(agent.get("retired_ms")),
-            "edge": _edge_cached(record["id"], agent["id"], series, bench, len(agents)),
+            "edge": _edge_cached(record["id"], agent["id"], series, bench, len(agents),
+                                 trades["trades"]),
         })
     rows.sort(key=lambda r: (-r["return_pct"], r["max_drawdown_pct"]))
     for rank, row in enumerate(rows, 1):
