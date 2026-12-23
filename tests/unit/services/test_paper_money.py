@@ -283,6 +283,85 @@ def test_cancel_is_refused_when_the_bars_cannot_be_read(market, monkeypatch):
     assert store.get_order(oid)["status"] == store.PENDING
     assert store.get_wallet()["cash"] == pytest.approx(9_000.0)
 
+def _dead_feed(monkeypatch, *symbols):
+    """From now on these symbols' bars cannot be read (a delisted pair)."""
+    working = px.bars_since
+
+    def bars(symbol, since, mk, now_ms=None):
+        if px.normalise_symbol(symbol) in symbols:
+            raise RuntimeError("Invalid symbol")
+        return working(symbol, since, mk, now_ms=now_ms)
+
+    monkeypatch.setattr(px, "bars_since", bars)
+
+
+def test_a_dead_feed_cannot_hold_an_orders_margin_forever(market, monkeypatch):
+    """Two resting orders on pairs whose bars then fail for good, one with a
+    time limit and one without. Neither could be cancelled nor expire, so
+    1,500 of margin stayed locked for as long as anyone looked."""
+    _wallet(fee=0.05)
+    market.flat(T0, T0 + MIN, 100.0)
+    market.now = T0 + 30_000
+    timed = orders.place_order("XRPUSDT", "long", 1000.0, 95.0,
+                               good_for_hours=2)["placed"]["order_id"]
+    open_ended = orders.place_order("ADAUSDT", "long", 500.0,
+                                    95.0)["placed"]["order_id"]
+    assert store.get_wallet()["cash"] == pytest.approx(8_500.0)
+    _dead_feed(monkeypatch, "XRPUSDT", "ADAUSDT")
+
+    # Within a day of the last read, a failure may be a hiccup: refused.
+    market.now = T0 + 23 * HOUR
+    out = orders.cancel_order(open_ended)
+    assert out["error"]["code"] == "UPSTREAM_ERROR"
+    assert out["error"]["retryable"] is True
+    assert out["error"]["cancellable_unchecked_after"]
+    status = svc.wallet_status()
+    assert len(status["pending_orders"]) == 2
+    assert len(status["orders_unchecked"]) == 2
+
+    # A day past its time limit, the timed order expires without the check.
+    market.now = T0 + 30_000 + 2 * HOUR + 24 * HOUR + MIN
+    status = svc.wallet_status()
+    done = status["orders_resolved_this_check"]
+    assert [(d["order_id"], d["outcome"]) for d in done] == [
+        (timed, "expired_unchecked")]
+    expired = store.get_order(timed)
+    assert expired["status"] == store.EXPIRED
+    assert expired["resolved_ms"] == T0 + 30_000 + 2 * HOUR
+    assert "could not be read" in expired["resolution"]
+    assert store.get_wallet()["cash"] == pytest.approx(9_500.0)
+
+    # The order with no time limit can now be cancelled, its margin back.
+    out = orders.cancel_order(open_ended)
+    assert out["cancelled"]["status"] == store.CANCELLED
+    assert "could not be read" in out["cancelled"]["resolution"]
+    assert "without checking" in out["price_check"]
+    assert store.get_wallet()["cash"] == pytest.approx(10_000.0)
+
+
+def test_a_cancel_counts_the_day_from_the_last_bars_read(market, monkeypatch):
+    """An order placed days ago whose bars were read minutes ago: a failure
+    now is a hiccup, not a dead feed, so the cancel still waits."""
+    _wallet()
+    market.flat(T0, T0 + 4 * 24 * HOUR, 100.0)
+    market.now = T0 + 30_000
+    oid = orders.place_order("BTCUSDT", "long", 1000.0, 95.0)["placed"]["order_id"]
+    market.now = T0 + 2 * 24 * HOUR
+    svc.wallet_status()
+    read_through = store.get_order(oid)["settled_through_ms"]
+    assert read_through >= T0 + 2 * 24 * HOUR - MIN
+    _dead_feed(monkeypatch, "BTCUSDT")
+
+    market.now = T0 + 2 * 24 * HOUR + 10 * MIN
+    out = orders.cancel_order(oid)
+    assert out["error"]["code"] == "UPSTREAM_ERROR", "read ten minutes ago"
+    assert store.get_order(oid)["status"] == store.PENDING
+
+    market.now = read_through + 24 * HOUR + MIN
+    out = orders.cancel_order(oid)
+    assert out["cancelled"]["status"] == store.CANCELLED
+    assert store.get_wallet()["cash"] == pytest.approx(10_000.0)
+
 
 # ── Fills ─────────────────────────────────────────────────────────────────────
 

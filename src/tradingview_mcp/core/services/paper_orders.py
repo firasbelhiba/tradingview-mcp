@@ -47,8 +47,10 @@ _FILL_NOTICE = (
 
 _MAX_GOOD_FOR_HOURS = 24 * 90
 # An order expires on the bars' clock, once bars reach its expiry. If they
-# never do (a delisted coin, a stuck feed), the wall clock decides after
-# this long, so the order cannot hold margin forever.
+# never do (a delisted coin, a stuck feed, bars that fail to load at all),
+# the wall clock decides this long after the expiry. The same wait lets an
+# order whose bars have not been read for this long be cancelled without
+# the check. Either way a dead feed cannot hold an order's margin forever.
 _EXPIRY_GRACE_MS = 24 * 3_600_000
 
 
@@ -396,17 +398,36 @@ def _cancel_order(order_id: int, note: Optional[str]) -> dict:
             ),
             retryable=False,
         )
+    price_check = None
+    resolution = note or "cancelled before it filled"
     if any(u.get("order_id") == order["id"] for u in unchecked):
-        return make_error(
-            ErrorCode.UPSTREAM_ERROR,
-            f"Could not check whether order {order_id} was already reached "
-            "(price bars unavailable), so it was not cancelled. Try again "
-            "shortly.",
-            order_id=order_id, retryable=True,
+        # A failure soon after the last good read is most likely a hiccup,
+        # and cancelling then could erase a fill that happened. After a day
+        # with nothing read (a delisted pair, say), refusing would lock the
+        # margin for good, so the cancel goes through and says it was blind.
+        last_read = order.get("settled_through_ms") or order["placed_ms"]
+        if store.now_ms() - last_read <= _EXPIRY_GRACE_MS:
+            after = _iso(last_read + _EXPIRY_GRACE_MS)
+            return make_error(
+                ErrorCode.UPSTREAM_ERROR,
+                f"Could not check whether order {order_id} was already "
+                "reached (price bars unavailable), so it was not cancelled. "
+                "Try again shortly. If its bars stay unreadable, it can be "
+                f"cancelled without that check after {after}.",
+                order_id=order_id, retryable=True,
+                cancellable_unchecked_after=after,
+            )
+        resolution = (
+            f"{note or 'cancelled'}, while its price bars could not be read: "
+            "whether the price reached it first is unknown"
+        )
+        price_check = (
+            f"Not checked: its price bars have not been read since "
+            f"{_iso(last_read)} and cannot be read now, so it was cancelled "
+            "without checking whether the price reached it first."
         )
 
-    if not store.resolve_order(order["id"], store.CANCELLED,
-                               note or "cancelled before it filled",
+    if not store.resolve_order(order["id"], store.CANCELLED, resolution,
                                cash_delta=order["margin_held"]):
         latest = store.get_order(order["id"]) or {}
         return make_error(
@@ -415,12 +436,15 @@ def _cancel_order(order_id: int, note: Optional[str]) -> dict:
             f"({latest.get('resolution')})",
             order_id=order_id, status=latest.get("status"),
         )
-    return {
+    out = {
         "cancelled": _order_row(store.get_order(order["id"])),
         "margin_released": round(order["margin_held"], 2),
         "cash_free": round(store.get_wallet()["cash"], 2),
         "simulation": _SIMULATION_NOTICE,
     }
+    if price_check:
+        out["price_check"] = price_check
+    return out
 
 
 # ── Settlement ────────────────────────────────────────────────────────────────
@@ -471,7 +495,9 @@ def settle_orders(wallet: Dict[str, Any]) -> Tuple[List[dict], List[dict]]:
 
     Returns ``(resolved, unchecked)``. They mean opposite things: resolved is
     a decided outcome, unchecked means the bars never came back and the order
-    is still resting with its fate unknown.
+    is still resting with its fate unknown. One resolved outcome,
+    ``expired_unchecked``, is both: a day past its expiry with no bars, the
+    order was expired without knowing whether the price reached it.
     """
     resolved: List[dict] = []
     unchecked: List[dict] = []
@@ -483,10 +509,35 @@ def settle_orders(wallet: Dict[str, Any]) -> Tuple[List[dict], List[dict]]:
                 order["market"],
             )
         except Exception as exc:  # noqa: BLE001
+            reason = f"{type(exc).__name__}: {str(exc)[:80]}"
+            # Bars that fail to load at all get the same grace as bars that
+            # stop short of the expiry: a day after it, the order expires
+            # unchecked rather than holding its margin for good.
+            if (order["expires_ms"] is not None
+                    and store.now_ms() > order["expires_ms"] + _EXPIRY_GRACE_MS):
+                if store.resolve_order(
+                    order["id"], store.EXPIRED,
+                    "the time limit passed while its price bars could not be "
+                    "read, so whether the price reached it is unknown",
+                    resolved_ms=order["expires_ms"],
+                    cash_delta=order["margin_held"],
+                ):
+                    resolved.append({
+                        "order_id": order["id"],
+                        "symbol": order["symbol"],
+                        "outcome": "expired_unchecked",
+                        "limit_price": order["limit_price"],
+                        "margin_released": round(order["margin_held"], 2),
+                        "note": (
+                            "expired without a price check: its bars could "
+                            f"not be read a day after its time limit ({reason})"
+                        ),
+                    })
+                continue
             unchecked.append({
                 "order_id": order["id"],
                 "symbol": order["symbol"],
-                "unchecked": f"{type(exc).__name__}: {str(exc)[:80]}",
+                "unchecked": reason,
                 "consequence": (
                     "the bars could not be read, so this order is still "
                     "resting and may already have been reached"
