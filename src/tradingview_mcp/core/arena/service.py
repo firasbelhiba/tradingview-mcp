@@ -8,6 +8,7 @@ could change its rules or its rivals' balances.
 from __future__ import annotations
 
 import contextvars
+import json
 import os
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -1583,3 +1584,146 @@ def agent_detail(arena: str, agent: str) -> dict:
             "and theses, and the open positions. Show price_errors if any."
         ),
     }
+
+
+# ── One run, step by step ─────────────────────────────────────────────────────
+
+_PREVIEW_CHARS = 160
+_SUMMARY_CHARS = 600
+
+
+def _clip(text: Any, limit: int) -> Optional[str]:
+    """One line, at most ``limit`` characters; None stays None."""
+    if text is None:
+        return None
+    line = " ".join(str(text).split())
+    return line if len(line) <= limit else line[:limit - 3] + "..."
+
+
+def _step_view(n: int, step: Dict[str, Any], full: bool) -> Dict[str, Any]:
+    """One recorded step: a model call or a tool call. Compact clips the
+    texts to a line; full gives everything kept (texts up to 500
+    characters, the tool input as sent)."""
+    out: Dict[str, Any] = {"step": n, "kind": step.get("kind"), "at": store.iso(step.get("at_ms"))}
+    if step.get("kind") == "model":
+        out.update({
+            "stop_reason": step.get("stop_reason"),
+            "model": step.get("model"),  # the model that answered
+            "input_tokens": step.get("input_tokens"),
+            "output_tokens": step.get("output_tokens"),
+            "cost_usd": step.get("cost_usd"),
+            "text": step.get("text") if full else _clip(step.get("text"), _PREVIEW_CHARS),
+        })
+        if full:
+            out.update({k: step.get(k) for k in ("cache_read_tokens", "cache_write_tokens",
+                                                 "request_id")})
+        return out
+    raw = step.get("tool_input")
+    if full:
+        try:
+            shown: Any = json.loads(raw) if raw else None
+        except (TypeError, ValueError):
+            shown = raw
+    else:
+        shown = _clip(raw, _PREVIEW_CHARS)
+    out.update({
+        "name": step.get("name"),
+        "input": shown,
+        "is_error": bool(step.get("is_error")),
+        "seconds": step.get("seconds"),
+        "result": step.get("result") if full else _clip(step.get("result"), _PREVIEW_CHARS),
+    })
+    return out
+
+
+def run_detail(arena: str, agent: str, run: Any = "latest", full: bool = False) -> dict:
+    """One run of one agent, step by step, for the owner: each model call
+    (stop reason, the model that answered, tokens, cost) and each tool call
+    (name, input, error or not, seconds, the start of its result), with the
+    run's totals, summary and error."""
+    refused = _owner_only("read an arena agent's runs")
+    if refused:
+        return refused
+    record = store.get_arena((arena or "").strip().lower()) if store.db_path().exists() else None
+    if not record:
+        return make_error(ErrorCode.RECORD_NOT_FOUND, f"No arena {arena!r}.",
+                          retryable=False)
+    found = store.agent_by_name(record["id"], (agent or "").strip().lower())
+    if not found:
+        names = ", ".join(a["name"] for a in store.list_agents(record["id"])) or "none yet"
+        return make_error(ErrorCode.RECORD_NOT_FOUND,
+                          f"No agent {agent!r} in arena {record['name']!r}. "
+                          f"Agents: {names}.", retryable=False)
+    recent = [{"run_id": r["id"], "started_at": store.iso(r["started_ms"]),
+               **({"skipped": r["skipped"]} if r.get("skipped") else {}),
+               "failed": bool(r.get("error"))}
+              for r in store.list_runs(found["id"], 10)]
+    wanted = "latest" if run is None else str(run).strip().lower().lstrip("#")
+    if wanted in ("", "latest", "last"):
+        chosen = store.last_run(found["id"])
+        if chosen is None:
+            return make_error(ErrorCode.NO_DATA,
+                              f"{found['name']} has not run yet, so there is no run to "
+                              "show.", retryable=False, recent_runs=recent)
+    else:
+        try:
+            run_id = int(wanted)
+        except ValueError:
+            return make_error(ErrorCode.INVALID_PARAMETER,
+                              "run is 'latest' or a run id (see recent_runs).",
+                              retryable=False, recent_runs=recent)
+        chosen = store.get_run(run_id)
+        if not chosen or chosen["agent_id"] != found["id"]:
+            return make_error(ErrorCode.RECORD_NOT_FOUND,
+                              f"No run {run_id} for {found['name']}.",
+                              retryable=False, recent_runs=recent)
+    steps = store.run_steps(chosen["id"])
+    started, finished = chosen.get("started_ms"), chosen.get("finished_ms")
+    summary = chosen.get("summary")
+    detail: Dict[str, Any] = {
+        "run_id": chosen["id"],
+        "started_at": store.iso(started),
+        "finished_at": store.iso(finished),
+        "seconds": round((finished - started) / 1000) if finished and started else None,
+        "model": chosen.get("model"),
+        "answered_by": [m for m in (chosen.get("answered_by") or "").split(",") if m] or None,
+        "model_calls": sum(1 for s in steps if s.get("kind") == "model"),
+        "tool_calls": chosen.get("tool_calls"),
+        "tool_errors": sum(1 for s in steps if s.get("kind") == "tool" and s.get("is_error")),
+        "input_tokens": chosen.get("input_tokens"),
+        "output_tokens": chosen.get("output_tokens"),
+        "cache_read_tokens": chosen.get("cache_read_tokens"),
+        "cache_write_tokens": chosen.get("cache_write_tokens"),
+        "cost_usd": chosen.get("cost_usd"),
+        "summary": summary if full else _clip(summary, _SUMMARY_CHARS),
+        "error": chosen.get("error"),
+    }
+    if chosen.get("skipped"):
+        detail["skipped"] = chosen["skipped"]
+        detail["skip_count"] = chosen.get("skip_count")
+    out: Dict[str, Any] = {
+        "arena": record["name"],
+        "agent": found["name"],
+        "run": detail,
+        "steps": [_step_view(n, s, full) for n, s in enumerate(steps, 1)],
+        "detail": "full" if full else "compact",
+        "recent_runs": recent,
+        "cost_note": "cost_usd is estimated from token counts at list prices.",
+        "as_of": store.iso(store.now_ms()),
+        "display_hint": (
+            "If the person is looking at this, draw the run as a timeline: each "
+            "model call with its stop reason and cost, each tool call with its "
+            "name, seconds and a red mark if it failed, then the summary and any "
+            "error."
+        ),
+    }
+    if chosen.get("skipped"):
+        out["note"] = f"This turn was skipped ({chosen['skipped']}): no model was called."
+    elif not finished:
+        out["note"] = "This run has not finished: it is still going or was cut off."
+    elif not steps:
+        out["note"] = ("No steps recorded for this run: steps are kept 90 days, and "
+                       "runs from before step recording have none.")
+    if not full:
+        out["full_note"] = "Pass full=true for the whole texts kept and the tool inputs as sent."
+    return out

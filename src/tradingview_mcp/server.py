@@ -3426,6 +3426,28 @@ async def arena_quickstart(
         return exception_to_envelope(e, context="arena_quickstart")
 
 
+@mcp.tool(annotations=ToolAnnotations(title="Arena Run Detail", readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+async def arena_run_detail(
+    arena: Annotated[str, Field(description="The arena's name")],
+    agent: Annotated[str, Field(description="The agent's name")],
+    run: Annotated[Optional[int | str], Field(description="\"latest\" (default) or a run id from recent_runs")] = "latest",
+    full: Annotated[bool, Field(description="Whole texts kept (up to 500 characters each) and tool inputs as sent, instead of one-line previews")] = False,
+) -> dict:
+    """One agent run, step by step: what the model did and which tools it called.
+
+    OWNER ONLY. Each model call with its stop reason, the model that
+    answered, tokens and estimated cost; each tool call with its name,
+    input, whether it failed, seconds taken and the start of its result;
+    then the run's totals, summary and error, and the agent's recent run
+    ids. Compact by default. Steps are kept 90 days.
+    """
+    try:
+        from tradingview_mcp.core.arena import service as svc
+        return await asyncio.to_thread(svc.run_detail, arena, agent, run, full)
+    except Exception as e:
+        return exception_to_envelope(e, context="arena_run_detail")
+
+
 @mcp.tool(annotations=ToolAnnotations(title="Server Status", readOnlyHint=True, destructiveHint=False, openWorldHint=False))
 async def server_status() -> dict:
     """How this server is doing. OWNER ONLY.

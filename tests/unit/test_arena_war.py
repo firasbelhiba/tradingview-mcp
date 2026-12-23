@@ -363,3 +363,104 @@ def test_the_quickstart_tool_takes_a_list_of_agents():
     body = json.loads(sdk.result_text(out))
     assert body["claude_agents"][0]["name"] == "trend-sonnet"
     assert body["claude_agents"][0]["effort"] == "high"
+
+
+# ── One run, step by step ─────────────────────────────────────────────────────
+
+def _one_run(monkeypatch, tool_out=("x" * 2000, False)):
+    arena = _war()
+    service.add_agent("war", "bot", "Trend following on BTC 4h.")
+    monkeypatch.setattr(runner, "call_tool", lambda n, a: tool_out)
+    fake = FakeClaude(
+        _resp("tool_use", _text("Checking the regime first."),
+              _use(1, "market_regime", symbol="BTCUSDT"), model="claude-opus-5-6"),
+        _resp("end_turn", _text("Nothing fits. " * 80), model="claude-opus-5-6"))
+    return runner.run_agent(_agent("bot"), arena, client=fake)
+
+
+def test_run_detail_shows_each_model_and_tool_call_compactly(monkeypatch):
+    ran = _one_run(monkeypatch)
+    out = service.run_detail("war", "bot")
+    assert out["run"]["run_id"] == ran["run_id"] and out["detail"] == "compact"
+    assert [s["kind"] for s in out["steps"]] == ["model", "tool", "model"]
+    first, tool, last = out["steps"]
+    assert first["stop_reason"] == "tool_use" and first["model"] == "claude-opus-5-6"
+    assert first["input_tokens"] == 1000 and first["cost_usd"] > 0
+    assert first["text"] == "Checking the regime first." and "request_id" not in first
+    assert tool["name"] == "market_regime" and tool["input"] == '{"symbol": "BTCUSDT"}'
+    assert tool["is_error"] is False and tool["seconds"] >= 0
+    assert len(tool["result"]) == 160 and tool["result"].endswith("...")
+    assert last["stop_reason"] == "end_turn" and len(last["text"]) <= 160
+    run = out["run"]
+    assert run["model_calls"] == 2 and run["tool_calls"] == 1 and run["tool_errors"] == 0
+    assert run["answered_by"] == ["claude-opus-5-6"] and run["cost_usd"] > 0
+    assert len(run["summary"]) <= 600 and run["error"] is None
+    assert out["recent_runs"][0]["run_id"] == ran["run_id"] and "full_note" in out
+
+
+def test_run_detail_full_gives_the_kept_texts_and_inputs(monkeypatch):
+    _one_run(monkeypatch)
+    out = service.run_detail("war", "bot", full=True)
+    first, tool, last = out["steps"]
+    assert tool["input"] == {"symbol": "BTCUSDT"} and len(tool["result"]) == 500
+    assert "request_id" in first and "cache_read_tokens" in first
+    assert len(out["run"]["summary"]) > 600 and "full_note" not in out
+
+
+def test_run_detail_picks_a_run_by_id_and_refuses_strangers(monkeypatch):
+    first = _one_run(monkeypatch)
+    fake = FakeClaude(_resp("end_turn", _text("Second run, flat.")))
+    second = runner.run_agent(_agent("bot"), store.get_arena("war"), client=fake)
+    assert service.run_detail("war", "bot")["run"]["run_id"] == second["run_id"]
+    for ref in (first["run_id"], str(first["run_id"]), f"#{first['run_id']}"):
+        assert service.run_detail("war", "bot", ref)["run"]["run_id"] == first["run_id"]
+    service.add_agent("war", "other", "x")
+    assert service.run_detail("war", "other", first["run_id"])["error"]["code"] == \
+        "RECORD_NOT_FOUND", "another agent's run"
+    assert service.run_detail("war", "bot", 99_999)["error"]["code"] == "RECORD_NOT_FOUND"
+    bad = service.run_detail("war", "bot", "yesterday")
+    assert bad["error"]["code"] == "INVALID_PARAMETER" and bad["error"]["recent_runs"]
+    assert service.run_detail("war", "other")["error"]["code"] == "NO_DATA"
+    assert service.run_detail("war", "ghost")["error"]["code"] == "RECORD_NOT_FOUND"
+    assert service.run_detail("nope", "bot")["error"]["code"] == "RECORD_NOT_FOUND"
+
+
+def test_run_detail_shows_failed_tools_and_the_runs_error(monkeypatch):
+    _one_run(monkeypatch, tool_out=('{"error": {"code": "ARENA_RULE"}}', True))
+    out = service.run_detail("war", "bot")
+    assert out["steps"][1]["is_error"] is True and out["run"]["tool_errors"] == 1
+    store.finish_run(out["run"]["run_id"], error="stopped: max_tokens")
+    assert service.run_detail("war", "bot")["run"]["error"] == "stopped: max_tokens"
+
+
+def test_run_detail_explains_skipped_turns_and_runs_without_steps():
+    _war()
+    service.add_agent("war", "bot", "x")
+    agent = _agent("bot")
+    old = store.start_run(agent["id"], "claude-opus-5-6")
+    store.finish_run(old, summary="Before steps were recorded.")
+    out = service.run_detail("war", "bot")
+    assert out["steps"] == [] and "90 days" in out["note"]
+    skipped = store.skip_run(agent["id"], "claude-opus-5-6", "budget pacing", "Skipped.")
+    assert service.run_detail("war", "bot")["run"]["run_id"] == old, "latest is a real run"
+    shown = service.run_detail("war", "bot", skipped)
+    assert shown["run"]["skipped"] == "budget pacing" and "no model was called" in shown["note"]
+    live = store.start_run(agent["id"], "claude-opus-5-6")
+    assert "has not finished" in service.run_detail("war", "bot", live)["note"]
+
+
+def test_only_the_owner_reads_run_details(monkeypatch):
+    _one_run(monkeypatch)
+    out = _as(_agent("bot")["space"], service.run_detail, "war", "bot")
+    assert out["error"]["code"] == "INVALID_PARAMETER" and "owner" in out["error"]["message"]
+
+
+def test_the_run_detail_tool_takes_a_run_id_as_a_number(monkeypatch):
+    import asyncio
+
+    from tradingview_mcp import sdk, server
+
+    ran = _one_run(monkeypatch)
+    out = asyncio.run(server.mcp.call_tool("arena_run_detail", {
+        "arena": "war", "agent": "bot", "run": ran["run_id"]}))
+    assert json.loads(sdk.result_text(out))["run"]["run_id"] == ran["run_id"]
