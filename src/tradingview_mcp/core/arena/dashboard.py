@@ -42,6 +42,30 @@ def _runner_state() -> Dict[str, Any]:
             "exhausted": b["exhausted"]}
 
 
+def agent_journal(agent: Dict[str, Any]) -> Dict[str, Any]:
+    """What the agent wrote for itself: the latest thesis per coin, its
+    current plan and its last lessons. Read inside its own space."""
+    from tradingview_mcp.core.arena import journal
+
+    try:
+        notes = service.in_space(agent["space"], journal.read, 200).get("notes", [])
+    except Exception:  # noqa: BLE001  a journal must never break the page
+        return {"theses": [], "plan": None, "lessons": []}
+    theses: Dict[str, Dict[str, Any]] = {}
+    plan = None
+    lessons: List[Dict[str, Any]] = []
+    for n in notes:  # oldest first, so later notes win
+        brief = {"at": n["at"], "symbol": n.get("symbol"), "text": n["text"][:600]}
+        if n["kind"] == "thesis":
+            theses[n.get("symbol") or "general"] = brief
+        elif n["kind"] == "plan":
+            plan = brief
+        elif n["kind"] == "lesson":
+            lessons.append(brief)
+    return {"theses": sorted(theses.values(), key=lambda t: t["at"], reverse=True)[:5],
+            "plan": plan, "lessons": lessons[-3:][::-1]}
+
+
 def data(arena_name: Optional[str] = None) -> Dict[str, Any]:
     arenas = store.list_arenas() if store.db_path().exists() else []
     out: Dict[str, Any] = {
@@ -90,7 +114,8 @@ def data(arena_name: Optional[str] = None) -> Dict[str, Any]:
         "daily_pnl": daily,
         "hourly_pnl": hourly,
         "trades": service.trades(chosen["name"], limit=100).get("trades", []),
-        "agents": [{**service.describe_agent(a), "runs": runs[a["name"]]}
+        "agents": [{**service.describe_agent(a), "runs": runs[a["name"]],
+                    "journal": agent_journal(a)}
                    for a in agents],
     })
     return out
@@ -272,7 +297,17 @@ function agents(d) {
     <span class="tag">${esc(a.model || "")}</span><span class="note" style="margin:0">every ${a.runs_every_minutes} min</span></div>
     <div class="why">${esc(a.strategy)}</div>
     ${a.runs.length ? a.runs.map(r => `<div class="note">${when(r.started_at)} · ${r.seconds ?? "…"}s · ${r.tool_calls ?? 0} tools · ${fmt(r.tokens, 0)} tokens${r.cost_usd != null ? " · $" + fmt(r.cost_usd, 3) : ""}${r.error ? ` · <span class="down">${esc(r.error)}</span>` : ""}${r.summary ? `<div class="why">${esc(r.summary)}</div>` : ""}</div>`).join("")
-      : '<div class="note">Not run yet.</div>'}</div>`).join("") || '<div class="empty">No agents yet.</div>';
+      : '<div class="note">Not run yet.</div>'}
+    ${journalHtml(a.journal)}</div>`).join("") || '<div class="empty">No agents yet.</div>';
+}
+
+function journalHtml(j) {
+  if (!j || (!j.plan && !j.theses.length && !j.lessons.length)) return "";
+  const item = (label, n) => `<div class="note"><span class="tag">${esc(label)}</span> ${when(n.at)}<div class="why">${esc(n.text)}</div></div>`;
+  return `<details class="journal"><summary class="note">Journal</summary>
+    ${j.plan ? item("plan", j.plan) : ""}
+    ${j.theses.map(t => item("thesis " + (t.symbol || ""), t)).join("")}
+    ${j.lessons.map(l => item("lesson", l)).join("")}</details>`;
 }
 
 function render(d) {

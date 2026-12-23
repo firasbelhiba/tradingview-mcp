@@ -130,3 +130,22 @@ def test_the_dashboard_says_whether_agents_run_and_what_they_spent():
     assert out["runner"]["on"] is False and "TRADINGVIEW_MCP_AGENTS" in out["runner"]["reason"]
     assert out["runner"]["spent_today_usd"] == 0 and out["runner"]["daily_cap_usd"] == 10.0
     assert "AI spend today" in dashboard.page()
+
+
+def test_the_dashboard_shows_what_each_agent_wrote_in_its_journal():
+    _war()
+    alpha = store.agent_by_name(store.get_arena("war")["id"], "alpha")
+    for kind, sym, text in [("thesis", "BTC", "old view"),
+                            ("thesis", "BTC", "4h uptrend holds above 47k"),
+                            ("plan", None, "<script>alert(1)</script> wait for a retest"),
+                            ("lesson", None, "stop was too tight"),
+                            ("note", None, "not shown")]:
+        service.in_space(alpha["space"], journal.write, text, kind, sym)
+    agents = {a["name"]: a for a in dashboard.data("war")["agents"]}
+    j = agents["alpha"]["journal"]
+    assert [t["text"] for t in j["theses"]] == ["4h uptrend holds above 47k"]
+    assert j["plan"]["text"].endswith("wait for a retest")
+    assert [l["text"] for l in j["lessons"]] == ["stop was too tight"]
+    assert agents["beta"]["journal"] == {"theses": [], "plan": None, "lessons": []}
+    page = dashboard.page()
+    assert "journalHtml" in page and "esc(n.text)" in page, "agent text is escaped"
