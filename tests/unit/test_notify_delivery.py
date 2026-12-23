@@ -316,9 +316,64 @@ def test_a_blip_stops_the_pass_so_nothing_overtakes(monkeypatch, owner):
     notify.record("second", "second")
     assert notify.flush() == {"sent": 0, "failed": 1}
     assert _sends(calls) == ["first"]
-    assert _row("first")["attempts"] == 1 and _row("second")["attempts"] == 0
+    assert _row("first")["attempts"] == 0, "Telegram's 502 is not the message's fault"
+    assert _row("second")["attempts"] == 0
     notify.flush()
     assert _sends(calls) == ["first", "first", "second"]
+
+
+def test_an_outage_gives_up_nothing_and_keeps_the_order(monkeypatch, owner):
+    """Two hours of 502s (24 passes), then Telegram is back: everything
+    arrives in order, the arena's final report first."""
+    down = _Resp(502, {"ok": False, "description": "Bad Gateway"})
+    calls = _telegram(monkeypatch, {"sendMessage": [down] * 24 + [_ok({})]})
+    notify.record("arena-final-7", "🏁 final standings")
+    notify.record("position:main:1:closed", "stop hit")
+    notify.record("alert:3:1", "alert")
+    t0 = time.time()
+    for p in range(24):
+        assert notify.flush(now=t0 + p * 300) == {"sent": 0, "failed": 1}
+    assert _row("arena-final-7")["attempts"] == 0
+    assert notify.status()["unsent"] == 3, "all three still wait"
+    assert notify.flush(now=t0 + 24 * 300) == {"sent": 3, "failed": 0}
+    assert _sends(calls)[-3:] == ["🏁 final standings", "stop hit", "alert"]
+    assert notify.pending() == []
+
+
+def test_a_network_error_costs_no_attempt_either(monkeypatch, owner):
+    _telegram(monkeypatch, {"sendMessage": requests.ConnectionError("down")})
+    notify.record("k", "hello")
+    for _ in range(notify._MAX_ATTEMPTS + 3):
+        notify.flush()
+    assert _row("k")["attempts"] == 0
+    assert [r["key"] for r in notify.pending()] == ["k"]
+
+
+def test_a_message_refused_for_good_is_counted_in_the_note(monkeypatch, owner):
+    calls = _telegram(monkeypatch, {"sendMessage": [
+        _refused(400, "Bad Request: message text is empty"), _ok({})]})
+    notify.record("a", "one")
+    notify.record("b", "two")
+    assert notify.flush() == {"sent": 0, "failed": 1}
+    assert _row("a")["attempts"] == notify._MAX_ATTEMPTS, "a is given up"
+    assert notify.flush() == {"sent": 2, "failed": 0}
+    note, second = _sends(calls)[1:]
+    assert note.startswith("⏸ 1 older message(s) were not sent"), "nothing lost silently"
+    assert "refusing" in note
+    assert second == "two"
+
+
+def test_a_refused_note_does_not_count_itself(monkeypatch, owner):
+    _telegram(monkeypatch, {"sendMessage": _refused(403, "Forbidden: bot was blocked by the user")})
+    notify.record("old", "old")
+    _age("old", 7)
+    notify.flush()      # old is dropped; the note about it is refused
+    notify.flush()      # a new note, with the same count
+    with notify._connect() as conn:
+        notes = [r["text"] for r in conn.execute(
+            "SELECT text FROM messages WHERE key LIKE 'dropped:%'")]
+    assert len(notes) == 1
+    assert notes[0].startswith("⏸ 1 older message(s)")
 
 
 def test_a_backlog_is_capped_and_the_rest_folded(monkeypatch, owner):

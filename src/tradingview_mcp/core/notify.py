@@ -25,10 +25,13 @@ Two parts, kept apart on purpose:
 Sending is careful with Telegram and with the person's phone: at most one
 message a second, at most 20 a pass (the rest are folded into one), a stop
 when Telegram answers 429 until the time it asks for, and nothing at all
-while muted or in quiet hours. A message still unsent after 6 hours (or
-after quiet hours, if longer) is dropped as stale, with one short note
-saying how many, instead of arriving as a flood. The arena's final report
-is never dropped. The last delivery error is kept and shown by ``status``.
+while muted or in quiet hours. A failure that is Telegram's (a 5xx, the
+network, a 429) costs the message nothing: it waits for the next pass. A
+message still unsent after 6 hours (or after quiet hours, if longer) is
+dropped as stale, and one refused for good (a bad chat or token, a blocked
+bot) is given up; one short note says how many, instead of a flood or a
+silent gap. The arena's final report is never dropped as stale. The last
+delivery error is kept and shown by ``status``.
 
 Off unless ``TRADINGVIEW_MCP_TELEGRAM_TOKEN`` is set. Settings:
 
@@ -76,7 +79,9 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from tradingview_mcp.core import spaces
 
 _API = "https://api.telegram.org"
-_MAX_ATTEMPTS = 12          # about an hour of retries at the default cadence
+# A message whose attempts reach this is given up: stale, or refused for
+# good. Telegram's own trouble (5xx, network, 429) never counts toward it.
+_MAX_ATTEMPTS = 12
 _KEEP_DAYS = 30             # sent messages older than this are deleted
 _TEXT_LIMIT = 3500          # Telegram allows 4096; a note can be long
 _TELEGRAM_LIMIT = 4096
@@ -535,19 +540,24 @@ def _delivered(row_ids: List[int]) -> None:
 
 
 def _failed(exc: SendFailed, rows: List[Dict[str, Any]]) -> None:
+    # Only a refusal for good gives a message up, and the note counts it.
+    # A 429, a 5xx or the network is Telegram's trouble, not the message's:
+    # no attempt is spent, the outbox waits for the next pass, and age alone
+    # (_drop_stale) decides when news is too old to send. Spending attempts
+    # here used to give up the head of the queue, the arena's final report
+    # included, after about an hour of outage, and silently.
+    given_up = 0
     with _connect() as conn:
         for row in rows:
-            if exc.retry_after is not None:
-                # Telegram's rate limit is not the message's fault: no
-                # attempt is spent, the whole outbox waits instead.
-                attempts = row["attempts"]
-            elif exc.permanent:
-                attempts = _MAX_ATTEMPTS
-            else:
-                attempts = row["attempts"] + 1
+            attempts = _MAX_ATTEMPTS if exc.permanent else row["attempts"]
+            if exc.permanent and not row["key"].startswith(_DROPPED_PREFIX):
+                given_up += 1
             conn.execute(
                 "UPDATE messages SET attempts = ?, last_error = ? WHERE id = ?",
                 (attempts, exc.reason, row["id"]))
+    if given_up:
+        _put("dropped_unreported",
+             str(int(_get("dropped_unreported") or 0) + given_up))
     if exc.retry_after is not None:
         _put("retry_at", str(time.time() + max(1.0, exc.retry_after)))
     if _get("last_error") != exc.reason:
@@ -578,22 +588,23 @@ def _drop_stale(now: float) -> int:
         _put("dropped_unreported", str(unreported))
     if not unreported:
         return dropped
+    # Stale drops and refusals for good (counted in _failed) alike.
+    text = (f"⏸ {unreported} older message(s) were not sent (muted, quiet "
+            f"hours, or Telegram unreachable or refusing them; news over "
+            f"{max_age / 3600:g} hours old is not sent late). Ask Claude for "
+            "your wallet, alerts and arena to catch up.")
     with _connect() as conn:
         live = conn.execute(
-            "SELECT 1 FROM messages WHERE key LIKE ? AND sent_at IS NULL"
+            "SELECT text FROM messages WHERE key LIKE ? AND sent_at IS NULL"
             " AND attempts < ?", (_DROPPED_PREFIX + "%", _MAX_ATTEMPTS)).fetchone()
-        if dropped or not live:
+        if live is None or live["text"] != text:
             # One note at a time, carrying the running count: an older unsent
             # note is replaced, so a long outage cannot pile notes up.
             conn.execute("DELETE FROM messages WHERE key LIKE ? AND sent_at IS NULL",
                          (_DROPPED_PREFIX + "%",))
             conn.execute(
                 "INSERT OR IGNORE INTO messages (key, created_at, text) VALUES (?, ?, ?)",
-                (f"{_DROPPED_PREFIX}{int(now)}", _now(),
-                 f"⏸ {unreported} older message(s) were not sent: they were more "
-                 f"than {max_age / 3600:g} hours old (muted, quiet hours or "
-                 "Telegram unreachable). Ask Claude for your wallet, alerts and "
-                 "arena to catch up."))
+                (f"{_DROPPED_PREFIX}{int(now)}:{unreported}", _now(), text))
     return dropped
 
 
