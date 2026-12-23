@@ -929,8 +929,13 @@ def backtest_strategy(
 ) -> dict:
     """Backtest a trading strategy on historical data with institutional-grade metrics.
 
+    A coin is read from Binance closed candles (365 bars a year); anything
+    else from Yahoo. The result's instrument says which was tested.
+
     Args:
-        symbol: Yahoo Finance symbol (AAPL, BTC-USD, THYAO.IS, ^GSPC)
+        symbol: A coin (BTC, eth, SOLUSDT: the coin against USD) or a Yahoo
+                ticker for stocks (AAPL, THYAO.IS, ^GSPC; NYSE:T when a stock
+                shares a coin's name)
         strategy: rsi | bollinger | macd | ema_cross | supertrend | donchian
                   | rsi_pullback | keltner_breakout | triple_ema
                   (rsi_pullback and triple_ema need period >= '1y' for SMA200 warmup)
@@ -959,7 +964,9 @@ def compare_strategies(
     """Run all 9 strategies (RSI, Bollinger, MACD, EMA Cross, Supertrend, Donchian, RSI Pullback, Keltner Breakout, Triple EMA) and return a ranked leaderboard.
 
     Args:
-        symbol: Yahoo Finance symbol (AAPL, BTC-USD, SPY…)
+        symbol: A coin (BTC, eth, SOLUSDT, read from Binance) or a Yahoo
+                ticker for stocks (AAPL, SPY; NYSE:T when a stock shares a
+                coin's name)
         period: '1mo', '3mo', '6mo', '1y', '2y'
                 (period >= '1y' recommended so rsi_pullback and triple_ema can
                  complete SMA200 warmup; otherwise they contribute zero trades)
@@ -984,7 +991,9 @@ def walk_forward_backtest_strategy(
     """Walk-forward backtest to detect overfitting — validates strategy on unseen data.
 
     Args:
-        symbol: Yahoo Finance symbol (AAPL, BTC-USD, SPY…)
+        symbol: A coin (BTC, eth, SOLUSDT, read from Binance) or a Yahoo
+                ticker for stocks (AAPL, SPY; NYSE:T when a stock shares a
+                coin's name)
         strategy: rsi | bollinger | macd | ema_cross | supertrend | donchian
                   | keltner_breakout
                   (rsi_pullback and triple_ema not supported here — SMA200 warmup
