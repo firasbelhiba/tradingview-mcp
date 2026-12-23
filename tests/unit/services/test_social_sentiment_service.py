@@ -6,7 +6,10 @@ down from what StockTwits, Reddit and the RSS feeds really return.
 from __future__ import annotations
 
 import json
+import threading
+import time
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from email.message import Message
 from email.utils import format_datetime
@@ -188,6 +191,38 @@ def test_emphasis_in_capitals_counts_more_unless_all_text_is_capitals():
     assert svc.score_text("SOL CRASHING HARD") == svc.score_text("sol crashing hard")
 
 
+@pytest.mark.parametrize("text", [
+    "Bitcoin pares gains after Fed decision",
+    "Bitcoin pares early gains",
+    "Ether gives up gains as the dollar firms",
+    "Bitcoin erases weekly gains",
+    "Solana trims gains",
+    "Traders sell the rally",
+    "Desks sell the rallies in altcoins",
+    "Crypto winter is back for altcoins",
+])
+def test_giving_back_gains_and_selling_rallies_read_bearish(text):
+    # "gains" and "rally" alone are bullish; these phrases are not.
+    assert svc.score_text(text) <= -0.2, (text, svc.score_text(text))
+
+
+@pytest.mark.parametrize("text", [
+    "Bitcoin sentiment out of extreme fear",
+    "Market mood out of fear",
+])
+def test_leaving_fear_reads_mildly_bullish(text):
+    score = svc.score_text(text)
+    assert 0 < score < 0.5, (text, score)
+
+
+@pytest.mark.parametrize("text", [
+    "Bitcoin, the No. 1 cryptocurrency, rallies",
+    "The No 2 token surges",
+])
+def test_no_before_a_number_is_a_rank_not_a_negator(text):
+    assert svc.score_text(text) >= 0.2, (text, svc.score_text(text))
+
+
 # ── Symbols and mentions ──────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("typed,base", [
@@ -303,6 +338,72 @@ def test_the_cache_is_bounded(monkeypatch):
     assert len(svc._cache) == svc._CACHE_MAX
 
 
+class GatedHTTP:
+    """Holds every request until ``release`` is set, then answers ``answer``."""
+
+    def __init__(self, answer):
+        self.answer = answer
+        self.calls = []
+        self.release = threading.Event()
+
+    def __call__(self, url):
+        self.calls.append(url)
+        self.release.wait(5)
+        if isinstance(self.answer, BaseException):
+            raise self.answer
+        return self.answer
+
+
+def _race(fake, callers=4):
+    """Start ``callers`` fetches of URL at once, let the first one in, then
+    give the others time to arrive before the answer comes back."""
+    with ThreadPoolExecutor(max_workers=callers) as pool:
+        futures = [pool.submit(svc._fetch, URL, "rss", svc.parse_feed, NOW)
+                   for _ in range(callers)]
+        deadline = time.monotonic() + 5
+        while not fake.calls and time.monotonic() < deadline:
+            time.sleep(0.005)
+        time.sleep(0.2)
+        fake.release.set()
+        return [f.result() for f in futures]
+
+
+def test_concurrent_callers_of_one_url_share_a_single_request(monkeypatch):
+    fake = GatedHTTP(rss([("Bitcoin rallies", 1)]))
+    monkeypatch.setattr(svc, "_http_get", fake)
+    results = _race(fake)
+    assert len(fake.calls) == 1, "one request, the other callers reuse its answer"
+    assert all(r.status == "ok" and r.data for r in results)
+    assert svc._inflight == {}, "the per-URL locks go once nobody waits on them"
+
+
+def test_concurrent_callers_share_a_failure_instead_of_knocking_again(monkeypatch):
+    fake = GatedHTTP(http_error(429))
+    monkeypatch.setattr(svc, "_http_get", fake)
+    results = _race(fake)
+    assert len(fake.calls) == 1, "a 429 is not followed by more requests"
+    assert all(r.status == "unavailable" and "429" in r.reason for r in results)
+    assert sum("next try in" in r.reason for r in results) == len(results) - 1
+    assert svc._inflight == {}
+
+
+def test_two_sentiment_calls_at_once_ask_google_news_once(monkeypatch):
+    fake = _install(monkeypatch, _routes(["Bullish"] * 9 + ["Bearish"] * 3))
+    served = svc._http_get
+
+    def slow_google(url):
+        if "news.google.com" in url:
+            time.sleep(0.3)
+        return served(url)
+
+    monkeypatch.setattr(svc, "_http_get", slow_google)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outs = list(pool.map(lambda _i: svc.social_sentiment("BTC", now=NOW), range(2)))
+    assert fake.count("news.google.com") == 1
+    assert [o["sources"]["google_news"]["status"] for o in outs] == ["ok", "ok"]
+    assert outs[0]["sources"]["google_news"] == outs[1]["sources"]["google_news"]
+
+
 # ── crypto_headlines ──────────────────────────────────────────────────────────
 
 def test_headlines_are_deduplicated_scored_and_tallied(monkeypatch):
@@ -337,6 +438,18 @@ def test_a_coin_filter_keeps_its_headlines_and_adds_google_news(monkeypatch):
     assert record["source"] == "CoinDesk", "a curated feed keeps its name over Google News"
     assert "Yahoo" in record["also_in"]
     assert "bitcoin+when%3A2d" in next(u for u in fake.calls if "google" in u)
+
+
+def test_google_news_headlines_must_name_the_coin_too(monkeypatch):
+    routes = dict(CURATED)
+    routes["news.google.com"] = rss([("Bitcoin ETF flows turn positive", 50, "Reuters"),
+                                     ("Gold hits a record as the dollar slides", 20, "AP")])
+    _install(monkeypatch, routes)
+    out = svc.crypto_headlines("btc", hours=24, limit=30, now=NOW)
+    titles = [h["title"] for h in out["headlines"]]
+    assert "Bitcoin ETF flows turn positive" in titles
+    assert not any("Gold" in t for t in titles), "a search hit is not a mention"
+    assert out["tally"]["headlines"] == len(titles)
 
 
 def test_the_window_drops_older_headlines_and_flags_short_coverage(monkeypatch):
@@ -444,6 +557,36 @@ def test_top_items_lead_with_engaged_posts_and_never_show_bodies_or_names(monkey
                    "full body text never shown"):
         assert leaked not in dumped
     assert any(t.get("outlets") for t in top), "news fills the rest of the five"
+
+
+def test_google_news_stories_that_do_not_name_the_coin_are_set_aside(monkeypatch):
+    routes = _routes(["Bullish"] * 9 + ["Bearish"] * 3)
+    routes["news.google.com"] = rss(
+        [(f"Bitcoin price jumps on ETF approval {i}", 60 * i + 10, f"Pub{i}") for i in range(6)]
+        + [(f"Stocks plunge as tariffs bite {i}", 5 + i, "Wire") for i in range(5)]
+        + [("Bitcoin steady", 60 * 24 + 30 + 60 * i, "PubX") for i in range(4)]
+        + [("Oil slides on supply fears", 60 * 30, "Wire")])
+    _install(monkeypatch, routes)
+    out = svc.social_sentiment("BTC", now=NOW)
+    gn = out["sources"]["google_news"]
+    assert gn["items"] == 6 and gn["bearish_share"] == 0
+    assert gn["previous_24h"] == 4
+    assert gn["off_topic"] == 6
+    assert "Google News 6, positive" in out["summary"]
+    shown = " ".join(t["title"] for t in out["top_items"])
+    assert "Stocks plunge" not in shown and "Oil slides" not in shown
+
+
+def test_a_capped_google_news_count_is_shown_as_a_floor(monkeypatch):
+    routes = _routes(["Bullish"] * 9 + ["Bearish"] * 3)
+    routes["news.google.com"] = rss(
+        [(f"Bitcoin headline number {i}", 5 + 10 * i, "Pub") for i in range(100)])
+    _install(monkeypatch, routes)
+    out = svc.social_sentiment("BTC", now=NOW)
+    gn = out["sources"]["google_news"]
+    assert gn["capped"] is True and gn["items"] == 100
+    assert "Google News 100+ (capped)" in out["summary"]
+    assert gn["attention_ratio"] is None
 
 
 def test_reddit_refusing_is_reported_and_not_retried_in_the_same_call(monkeypatch):

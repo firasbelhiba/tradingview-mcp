@@ -23,9 +23,10 @@ Sources fail. Reddit refuses anonymous clients from some networks, Google
 News rate-limits after a couple of calls, a feed changes shape. Every source
 reports its own status, a failed one is listed in ``unavailable_sources``
 with the reason, and nothing failed is ever turned into a zero. Requests are
-few: each answer is cached per URL (5-30 min), a failure serves the last good
-copy for up to three hours (marked stale), and a host that errors or answers
-429 is left alone for a while before the next try.
+few: each answer is cached per URL (5-30 min), callers wanting the same URL at
+once share one request, a failure serves the last good copy for up to three
+hours (marked stale), and a host that errors or answers 429 is left alone for
+a while before the next try.
 """
 from __future__ import annotations
 
@@ -40,12 +41,13 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from statistics import median
 from threading import Lock
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from tradingview_mcp.core.errors import ErrorCode, make_error
 
@@ -115,10 +117,12 @@ _QUOTES = ("FDUSD", "USDT", "USDC", "BUSD", "TUSD", "PERP", "USD")
 #
 # Weights are 0.5 (faint) to 3 (unambiguous). Positive = bullish. Phrases are
 # matched before words, so "sell-off" is one bearish phrase and not "sell"
-# plus "off". A negator up to three words before a term flips it at 0.75
-# strength ("no rally" is mildly bearish), an intensifier right before scales
-# it, words after "but" count 1.5x and before it 0.5x, and a headline ending
-# in "?" counts 0.6x. The sum s becomes s / sqrt(s^2 + 15), in -1..+1.
+# plus "off", and "pares early gains" is bearish though "gains" is not. A
+# negator up to three words before a term flips it at 0.75 strength ("no
+# rally" is mildly bearish; "No. 1" is a rank, not a negator), an
+# intensifier right before scales it, words after "but" count 1.5x and
+# before it 0.5x, and a headline ending in "?" counts 0.6x. The sum s
+# becomes s / sqrt(s^2 + 15), in -1..+1.
 # It cannot read sarcasm, context or who is speaking.
 
 _BULL_WORDS = {
@@ -197,7 +201,23 @@ _PHRASES = {
     "rate hike": -1.5, "rate hikes": -1.5, "under pressure": -1.5,
     "falls below": -1.5, "drops below": -1.5, "breaks down": -2,
     "dead cat bounce": -2, "exit scam": -3, "pulls back": -0.8,
+    "sell the rally": -1.5, "sell the rallies": -1.5, "selling the rally": -1.5,
+    "sell rallies": -1.5, "crypto winter": -2,
+    # Leaving fear is a mild lift, though "fear" alone is bearish.
+    "out of fear": 0.8, "out of extreme fear": 1.2,
 }
+# Giving gains back is bearish though "gains" alone is bullish. A few filler
+# words may sit between ("pares early gains", "erased all of its gains").
+# Paring or trimming gives back part (-1.2); erasing or giving up, all (-1.8).
+_GIVEBACK_FILL = (r"(?:\s+(?:early|earlier|initial|some|all|most|much|of|its|their|the|"
+                  r"recent|weekly|daily|monthly|overnight|intraday|\d[\d.,]*%?))")
+_GIVEBACK_RE = re.compile(
+    r"\b(?:(pare[sd]?|paring|trim(?:s|med|ming)?)"
+    r"|(erase[sd]?|erasing|give[sn]?\s+up|gave\s+up|giving\s+up))"
+    + _GIVEBACK_FILL + r"{0,4}\s+gains\b",
+    re.IGNORECASE,
+)
+_GIVEBACK = {"gains_pared": -1.2, "gains_erased": -1.8}
 _EMOJI = {
     "\U0001F680": 2.0, "\U0001F319": 1.5, "\U0001F4C8": 1.5, "\U0001F48E": 1.0,
     "\U0001F7E2": 1.0, "\U0001F402": 1.5, "\U0001F525": 1.0, "\U0001F911": 1.0,
@@ -220,7 +240,8 @@ _BOOST = {
 }
 _ACRONYMS = frozenset({"ath", "lfg", "wagmi", "ngmi", "hodl", "fomo", "fud", "rekt"})
 
-_LEX: Dict[str, float] = {**_BULL_WORDS, **{k: -v for k, v in _BEAR_WORDS.items()}}
+_LEX: Dict[str, float] = {**_BULL_WORDS, **{k: -v for k, v in _BEAR_WORDS.items()},
+                          **_GIVEBACK}
 for _p, _w in _PHRASES.items():
     _LEX[_p.replace(" ", "_")] = _w
 _PHRASE_RE = re.compile(
@@ -233,6 +254,14 @@ _TOKEN_RE = re.compile(r"[A-Za-z0-9_$']+")
 _BULL_T = 0.2  # a text scoring at or above this counts as bullish (below -0.2 bearish)
 
 
+def _negates(tokens: Sequence[str], j: int) -> bool:
+    """Whether ``tokens[j]`` negates what follows. "no" before a number is a
+    rank ("the No. 1 cryptocurrency"), not a negation."""
+    if tokens[j] not in _NEGATORS:
+        return False
+    return not (tokens[j] == "no" and j + 1 < len(tokens) and tokens[j + 1][:1].isdigit())
+
+
 def score_text(text: str) -> float:
     """Lexicon tone of ``text`` in -1 (bearish) .. +1 (bullish). An ESTIMATE."""
     if not text:
@@ -240,6 +269,8 @@ def score_text(text: str) -> float:
     raw = text.replace("\u2019", "'")
     total = sum(w * raw.count(e) for e, w in _EMOJI.items())
     flat = re.sub(r"[-\u2013\u2014/]", " ", raw)
+    flat = _GIVEBACK_RE.sub(
+        lambda m: " gains_pared " if m.group(1) else " gains_erased ", flat)
     joined = _PHRASE_RE.sub(lambda m: "_".join(m.group(1).split()), flat)
     # Case is kept until here so an emphasised word ("CRASH") can count more.
     cased = _TOKEN_RE.findall(joined)
@@ -252,7 +283,7 @@ def score_text(text: str) -> float:
             continue
         if i and tokens[i - 1] in _BOOST:
             weight *= _BOOST[tokens[i - 1]]
-        if any(t in _NEGATORS for t in tokens[max(0, i - 3):i]):
+        if any(_negates(tokens, j) for j in range(max(0, i - 3), i)):
             weight *= -0.75
         if (not all_caps and tok not in _ACRONYMS and "_" not in tok
                 and len(cased[i]) >= 4 and cased[i].isupper()):
@@ -338,6 +369,14 @@ class _Got:
 _cache: "OrderedDict[str, Tuple[float, Any]]" = OrderedDict()
 _absent: "OrderedDict[str, Tuple[float, str]]" = OrderedDict()
 _cache_lock = Lock()
+# One request per URL at a time. Two calls for the same coin at once would
+# otherwise both ask Google News, which answers the second with 429, and the
+# backoff that follows costs every coin its Google News. A caller that finds
+# a fetch of its URL under way waits for it, then takes its answer, or its
+# failure and backoff, from the cache. url -> [lock, callers holding or
+# waiting]; guarded by _cache_lock. An entry goes when its last caller
+# leaves, so the map never holds more URLs than there are callers.
+_inflight: Dict[str, List[Any]] = {}
 _backoff: Dict[str, Dict[str, Any]] = {}
 _backoff_lock = Lock()
 # StockTwits messages-per-hour readings, per coin, so a later call has a
@@ -389,16 +428,51 @@ def _classify_failure(exc: BaseException, fails: int) -> _Refused:
     return _Refused(f"{type(exc).__name__}: {str(exc)[:60]}", growing)
 
 
-def _fetch(url: str, kind: str, parse: Callable[[bytes], Any],
-           now: Optional[float] = None) -> _Got:
-    """Cached GET + parse. Never raises: a failure comes back as a status."""
-    now = time.time() if now is None else now
+@contextmanager
+def _one_request_at_a_time(url: str) -> Iterator[None]:
+    with _cache_lock:
+        entry = _inflight.get(url)
+        if entry is None:
+            entry = _inflight[url] = [Lock(), 0]
+        entry[1] += 1
+    try:
+        with entry[0]:
+            yield
+    finally:
+        with _cache_lock:
+            entry[1] -= 1
+            if not entry[1]:
+                del _inflight[url]
+
+
+def _fresh(url: str, kind: str, now: float) -> Tuple[Optional[Tuple[float, Any]], Optional[_Got]]:
+    """The cached copy of ``url``, and an answer from it if it is fresh."""
     with _cache_lock:
         hit = _cache.get(url)
         if hit is not None:
             _cache.move_to_end(url)
     if hit is not None and now - hit[0] <= _TTL[kind]:
-        return _Got("ok", hit[1], now - hit[0])
+        return hit, _Got("ok", hit[1], now - hit[0])
+    return hit, None
+
+
+def _fetch(url: str, kind: str, parse: Callable[[bytes], Any],
+           now: Optional[float] = None) -> _Got:
+    """Cached GET + parse. Never raises: a failure comes back as a status."""
+    now = time.time() if now is None else now
+    _hit, got = _fresh(url, kind, now)
+    if got is not None:
+        return got
+    with _one_request_at_a_time(url):
+        # Look again: a caller ahead of us may have fetched this URL, or
+        # failed and set a backoff, while we waited.
+        return _fetch_unshared(url, kind, parse, now)
+
+
+def _fetch_unshared(url: str, kind: str, parse: Callable[[bytes], Any], now: float) -> _Got:
+    hit, got = _fresh(url, kind, now)
+    if got is not None:
+        return got
     with _cache_lock:
         absent = _absent.get(url)
     if absent is not None and now < absent[0]:
@@ -678,8 +752,10 @@ def crypto_headlines(symbol: Optional[str] = None, hours: float = 24, limit: int
                           unavailable_sources=unavailable, retryable=True)
     cutoff = now - float(hours) * 3600.0
     pattern = _mention_re(sym) if sym else None
+    # A Google News search hit must name the coin too: the search also
+    # returns stories that only match in the body or a related term.
     picked = [i for i in items if i["ts"] is not None and i["ts"] >= cutoff
-              and (pattern is None or i["google"] or _mentions(i, pattern))]
+              and (pattern is None or _mentions(i, pattern))]
     # Curated feeds first, so a story they carry keeps their name over a
     # Google News republication of it.
     picked.sort(key=lambda i: (i["google"], -(i["ts"] or 0)))
@@ -910,7 +986,10 @@ def social_sentiment(symbol: str = "BTC", now: Optional[float] = None) -> dict:
     # One story in two feeds is one headline, not two votes.
     cur_hits, _merged = _dedupe(
         [i for i in curated if i["ts"] and now - i["ts"] <= day and _mentions(i, pattern)])
-    google = [i for i in items if i["google"] and i["ts"]]
+    google_all = [i for i in items if i["google"] and i["ts"]]
+    # Google's search also returns stories that never name the coin; they
+    # are counted as off_topic, not scored or counted as attention.
+    google = [i for i in google_all if _mentions(i, pattern)]
     feeds_up = [n for n, s in feed_status.items() if n != "Google News" and s != "unavailable"]
     for u in feed_unavailable:
         unavailable.append({"source": u["source"], "reason": u["reason"]})
@@ -930,11 +1009,14 @@ def social_sentiment(symbol: str = "BTC", now: Optional[float] = None) -> dict:
         g24 = [i for i in google if now - i["ts"] <= day]
         g_prev = [i for i in google if day < now - i["ts"] <= 2 * day]
         tone = _tone_stats([score_text(i["title"]) for i in g24])
-        capped = len(google) >= 95
+        # The feed stops near 100 items: past that, counts are a floor.
+        capped = len(google_all) >= 95
         sources["google_news"] = {
             "status": "ok" if not str(feed_status["Google News"]).startswith("stale") else "stale",
             **tone,
             "previous_24h": len(g_prev),
+            "off_topic": sum(1 for i in google_all
+                             if now - i["ts"] <= 2 * day and not _mentions(i, pattern)),
             "attention_ratio": (round(len(g24) / len(g_prev), 2)
                                 if len(g_prev) >= 3 and not capped else None),
             **({"capped": True} if capped else {}),
@@ -978,9 +1060,10 @@ def social_sentiment(symbol: str = "BTC", now: Optional[float] = None) -> dict:
     if "items" in sources["news"]:
         parts.append(f"news {sources['news']['items']} headlines, "
                      f"{_tone_word(sources['news'].get('_tilt'))}")
-    if "items" in sources["google_news"]:
-        parts.append(f"Google News {sources['google_news']['items']}, "
-                     f"{_tone_word(sources['google_news'].get('_tilt'))}")
+    gn = sources["google_news"]
+    if "items" in gn:
+        count = f"{gn['items']}+ (capped)" if gn.get("capped") else f"{gn['items']}"
+        parts.append(f"Google News {count}, {_tone_word(gn.get('_tilt'))}")
     missing = [u["source"] for u in unavailable if u["source"] in ("stocktwits", "reddit")]
     summary = f"{read}: " + "; ".join(parts) + (
         f"; {', '.join(missing)} unavailable" if missing else "")
@@ -1071,7 +1154,7 @@ def _top_items(posts: List[Dict[str, Any]], items: List[Dict[str, Any]],
                     "age_h": _age_h(p["ts"], now), "score": score_text(p["title"]),
                     "upvotes": p["ups"], "comments": p["comments"]})
     news = [i for i in items if i["ts"] and now - i["ts"] <= 86400.0
-            and (i["google"] or _mentions(i, pattern))]
+            and _mentions(i, pattern)]
     news.sort(key=lambda i: (i["google"], -(i["ts"] or 0)))
     unique, _merged = _dedupe(news)
     unique.sort(key=lambda i: (-len(i["also"]), -(i["ts"] or 0)))
