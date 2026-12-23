@@ -3043,6 +3043,7 @@ async def order_book(
 async def market_regime(
     symbol: Annotated[str, Field(description="Coin or pair, e.g. BTC or ETHUSDT")],
     timeframes: Annotated[Optional[List[str]], Field(description="Up to 5, e.g. [\"1h\",\"4h\",\"1d\"] (the default)")] = None,
+    levels: Annotated[bool, Field(description="Also the higher-timeframe levels: prior day and week high/low, week and month opens, 1d/4h swing pivots")] = False,
 ) -> dict:
     """Trending, ranging or choppy, per timeframe, and how volatile.
 
@@ -3051,11 +3052,13 @@ async def market_regime(
     EMA 20/50/200 stack), its direction (+DI/-DI, EMA50 slope, price vs
     EMA200), ATR as % of price and its percentile over 200
     bars, Bollinger width percentile (a squeeze shows here), and where price
-    sits in its 50-bar range. Then whether the timeframes agree.
+    sits in its 50-bar range. Then whether the timeframes agree. With
+    levels, also the nearest support and resistance and up to 8 levels,
+    each with its distance from price in 4h ATRs.
     """
     try:
         from tradingview_mcp.core.services import decision_service as d
-        return await asyncio.to_thread(d.market_regime, symbol, timeframes)
+        return await asyncio.to_thread(d.market_regime, symbol, timeframes, levels)
     except Exception as e:
         return exception_to_envelope(e, context="market_regime")
 

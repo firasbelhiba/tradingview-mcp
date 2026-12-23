@@ -386,7 +386,15 @@ def market_regime(symbol: str, timeframes: Optional[List[str]] = None,
         ),
     }
     if kept is not None:
-        atr4 = next((r.get("atr") for r in rows if r["timeframe"] == "4h"), None)
+        # Levels come from 1d and 4h whatever timeframes were asked for.
+        for tf in ("1d", "4h"):
+            if tf not in kept:
+                try:
+                    kept[tf] = bn.fetch_candles(sym, tf, 300)[0]
+                except Exception:  # noqa: BLE001 - levels from what there is
+                    pass
+        atr4 = (next((r.get("atr") for r in rows if r["timeframe"] == "4h"), None)
+                or _atr_4h(sym))
         out["levels"] = htf_levels(kept.get("1d"), kept.get("4h"), atr4)
     return out
 

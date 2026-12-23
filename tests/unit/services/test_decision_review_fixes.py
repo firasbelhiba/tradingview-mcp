@@ -315,3 +315,47 @@ def test_slash_and_underscore_pairs_resolve_to_the_coin(symbol, pair):
 def test_a_slash_stock_class_reads_as_yahoos_dash_form():
     assert bt.resolve_instrument("BRK/B") == {
         "kind": "yahoo", "ticker": "BRK-B", "label": "BRK-B (Yahoo ticker)"}
+
+
+# ── market-regime-levels-not-exposed ──────────────────────────────────────────
+
+def test_the_market_regime_tool_passes_levels_through(monkeypatch):
+    from tradingview_mcp import server
+
+    seen = {}
+
+    def fake(symbol, timeframes=None, levels=False):
+        seen.update(symbol=symbol, timeframes=timeframes, levels=levels)
+        return {"symbol": symbol, "levels": {"nearest_support": None} if levels else None}
+
+    monkeypatch.setattr(d, "market_regime", fake)
+    tool = getattr(server.market_regime, "fn", server.market_regime)
+    assert "levels" in inspect.signature(tool).parameters
+    out = asyncio.run(tool("BTC", ["4h"], True))
+    assert seen == {"symbol": "BTC", "timeframes": ["4h"], "levels": True}
+    assert out["levels"] == {"nearest_support": None}
+    asyncio.run(tool("BTC"))
+    assert seen["levels"] is False
+
+
+def _bars(n, step, start=1_766_000_000_000):
+    out = []
+    for i in range(n):
+        c = 100.0 + 5.0 * ((i % 24) - 12) / 12
+        out.append({"open_ms": start + i * step, "open": c - 0.2, "high": c + 1.0,
+                    "low": c - 1.0, "close": c, "volume": 10.0})
+    return out
+
+
+def test_levels_come_from_1d_and_4h_whatever_timeframes_were_asked(monkeypatch):
+    asked = []
+
+    def fetch(symbol, tf, bars):
+        asked.append(tf)
+        step = {"1h": H, "4h": 4 * H, "1d": DAY}[tf]
+        return _bars(bars, step), "Binance"
+
+    monkeypatch.setattr(bn, "fetch_candles", fetch)
+    out = d.market_regime("BTC", ["1h"], levels=True)
+    assert out["levels"] is not None and out["levels"]["nearby"]
+    assert {"1d", "4h"} <= set(asked)
