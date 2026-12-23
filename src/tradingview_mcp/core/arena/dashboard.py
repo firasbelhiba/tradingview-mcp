@@ -32,6 +32,16 @@ def key_ok(key: str) -> bool:
     return hmac.compare_digest(key, store.dashboard_key())
 
 
+def _runner_state() -> Dict[str, Any]:
+    from tradingview_mcp.core.arena import runner
+
+    on, why = runner.enabled()
+    b = runner.budget()
+    return {"on": on, "reason": None if on else why,
+            "spent_today_usd": b["spent_today_usd"], "daily_cap_usd": b["daily_cap_usd"],
+            "exhausted": b["exhausted"]}
+
+
 def data(arena_name: Optional[str] = None) -> Dict[str, Any]:
     arenas = store.list_arenas() if store.db_path().exists() else []
     out: Dict[str, Any] = {
@@ -72,6 +82,7 @@ def data(arena_name: Optional[str] = None) -> Dict[str, Any]:
         "leaderboard": board.get("leaderboard", []),
         "benchmarks": board.get("benchmarks"),
         "reliability": board.get("reliability"),
+        "runner": _runner_state(),
         "hours_recorded": board.get("hours_recorded"),
         "starting_balance": start,
         "series": series,
@@ -283,6 +294,7 @@ function render(d) {
     <div class="panel card w3"><div class="label">Leader</div><div class="value">${lead ? esc(lead.agent) + ` <span class="${cls(lead.return_pct)}" style="font-size:16px">${pct(lead.return_pct)}</span>` : "–"}</div></div>
     <div class="panel card w3"><div class="label">BTC buy &amp; hold</div><div class="value ${cls(bh.return_pct)}">${pct(bh.return_pct)}</div></div>
     <div class="panel card w3"><div class="label">${d.arena.state === "upcoming" ? "Starts" : "Time left"}</div><div class="value">${d.arena.state === "upcoming" ? when(d.arena.starts_at) : left == null ? "no end" : left > 48 ? fmt(left / 24, 1) + " days" : fmt(left, 1) + " h"}</div></div>
+    <div class="panel w12 note" style="margin:0">${d.runner ? (d.runner.on ? `Agents running · AI spend today $${fmt(d.runner.spent_today_usd)}${d.runner.daily_cap_usd != null ? " of $" + fmt(d.runner.daily_cap_usd) : ""}${d.runner.exhausted ? ' · <span class="down">daily budget reached: runs paused until 00:00 UTC</span>' : ""}` : `Agents are not running by themselves (${esc(d.runner.reason)})`) : ""}</div>
     <div class="panel card w3"><div class="label">Rules</div><div class="note" style="margin-top:6px">stop required: ${R.require_stop ? "yes" : "no"} · risk ≤ ${R.max_risk_pct}% · size ≤ ${R.max_position_pct}% · ≤ ${R.max_open} open · day loss stop ${R.max_daily_loss_pct}% · lev ≤ ${d.arena.max_leverage}x · fee ${d.arena.fee_pct_per_side}%</div></div>
     <div class="panel w12"><h2>Equity by hour</h2>${chart(d)}</div>
     <div class="panel w12"><h2>Leaderboard</h2>${board(d)}</div>

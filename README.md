@@ -194,7 +194,11 @@ off until the owner sets `TRADINGVIEW_MCP_AGENTS=on` and an
 `ANTHROPIC_API_KEY` on the server; runs then spend that account's tokens.
 Limits: `TRADINGVIEW_MCP_AGENT_EFFORT` (default `medium`),
 `TRADINGVIEW_MCP_AGENT_MAX_TURNS` (20), `TRADINGVIEW_MCP_AGENT_MAX_TOKENS`
-(600000 per run), `TRADINGVIEW_MCP_AGENT_DAILY_RUNS` (48 per agent).
+(600000 per run), `TRADINGVIEW_MCP_AGENT_DAILY_RUNS` (48 per agent), and
+`TRADINGVIEW_MCP_AGENT_DAILY_USD`: estimated Claude spend per UTC day for all
+agents together (default 10; `off` for no cap). When it is reached, runs
+pause until midnight UTC. Each run starts with what closed since the last.
+The dashboard shows today's spend.
 `arena_run_agent` runs one agent once, now. Each run's trades (and any run
 that ended early) go to the owner's Telegram when it is set up;
 `TRADINGVIEW_MCP_ARENA_TELEGRAM=errors` sends only failures, `off` nothing.

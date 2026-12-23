@@ -281,7 +281,8 @@ def list_arenas() -> dict:
             out.update(dashboard_link())
         from tradingview_mcp.core.arena import runner
         on, why = runner.enabled()
-        out["agent_runner"] = {"on": on, "reason": None if on else why}
+        out["agent_runner"] = {"on": on, "reason": None if on else why,
+                               "budget": runner.budget()}
     return out
 
 
@@ -310,7 +311,14 @@ def run_agent_now(arena: str, agent: str) -> Dict[str, Any]:
     if store.arena_state(record) != "running":
         return make_error(ErrorCode.INVALID_PARAMETER,
                           f"{arena} is {store.arena_state(record)}, not running")
-    return {"run": runner.run_agent(found, record)}
+    spend = runner.budget()
+    if spend["exhausted"]:
+        return make_error(
+            ErrorCode.INVALID_PARAMETER,
+            f"Today's agent budget is spent (${spend['spent_today_usd']} of "
+            f"${spend['daily_cap_usd']}). It resets at 00:00 UTC; the owner can "
+            "raise TRADINGVIEW_MCP_AGENT_DAILY_USD on the server.", retryable=False)
+    return {"run": runner.run_agent(found, record), "budget": runner.budget()}
 
 
 def _closed_positions(space: str) -> List[Dict[str, Any]]:

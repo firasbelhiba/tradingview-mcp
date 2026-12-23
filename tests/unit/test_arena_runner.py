@@ -314,3 +314,46 @@ def test_errors_only_and_off(monkeypatch):
     monkeypatch.setenv("TRADINGVIEW_MCP_ARENA_TELEGRAM", "off")
     runner.run_agent(agent, arena, client=FakeClaude(_resp("max_tokens", _text("…"))))
     assert len(notify.pending()) == 1
+
+
+# ── Budget and brief ──────────────────────────────────────────────────────────
+
+def test_the_daily_budget_stops_the_schedule_and_run_now(monkeypatch):
+    agent, arena = _arena_and_agent()
+    monkeypatch.setenv("TRADINGVIEW_MCP_AGENT_DAILY_USD", "1")
+    assert runner.due_agents() != []
+    run = store.start_run(agent["id"], "m")
+    store.finish_run(run, cost_usd=1.5)
+    b = runner.budget()
+    assert b["exhausted"] and b["spent_today_usd"] == 1.5 and b["left_today_usd"] == 0
+    assert runner.due_agents(store.now_ms() + 61 * 60_000) == [] or \
+        (store.now_ms() + 61 * 60_000) // 86_400_000 != store.now_ms() // 86_400_000
+
+    monkeypatch.setenv("TRADINGVIEW_MCP_AGENTS", "on")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+    out = service.run_agent_now("war", "bot")
+    assert "budget is spent" in out["error"]["message"]
+
+    monkeypatch.setenv("TRADINGVIEW_MCP_AGENT_DAILY_USD", "off")
+    assert runner.budget()["exhausted"] is False and runner.daily_budget_usd() is None
+
+
+def test_the_next_run_starts_with_what_closed_while_away():
+    agent, arena = _arena_and_agent()
+    runner.run_agent(agent, arena, client=FakeClaude(
+        _resp("tool_use", _use(1, "paper_trade_open", symbol="BTCUSDT", side="long",
+                               notional=1000, stop_loss=95, note="breakout")),
+        _resp("end_turn", _text("opened"))))
+
+    def close():
+        spaces.CURRENT.set(agent["space"])
+        paper_store.select_wallet(None)
+        pid = paper_store.list_positions(paper_store.OPEN)[0]["id"]
+        return svc.close_trade(pid)
+    contextvars.Context().run(close)
+
+    fake = FakeClaude(_resp("end_turn", _text("noted")))
+    runner.run_agent(agent, arena, client=fake)
+    first = fake.requests[0]["messages"][0]["content"]
+    assert "Closed since your last run:" in first and "long BTCUSDT" in first
+    assert "Your reason then: breakout" in first and "no open positions" in first

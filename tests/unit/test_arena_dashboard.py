@@ -122,3 +122,11 @@ async def test_a_wrong_key_looks_like_nothing_is_there():
     _war()
     assert (await _get("/arena/wrong")).status_code == 404
     assert (await _get("/arena/wrong/data")).status_code == 404
+
+
+def test_the_dashboard_says_whether_agents_run_and_what_they_spent():
+    service.create_arena("war")
+    out = dashboard.data("war")
+    assert out["runner"]["on"] is False and "TRADINGVIEW_MCP_AGENTS" in out["runner"]["reason"]
+    assert out["runner"]["spent_today_usd"] == 0 and out["runner"]["daily_cap_usd"] == 10.0
+    assert "AI spend today" in dashboard.page()

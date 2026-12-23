@@ -352,6 +352,16 @@ def run_cost(agent_id: int, since_ms: int = 0) -> Dict[str, float]:
     return {"runs": row["runs"], "cost_usd": round(row["cost"], 4), "tokens": row["tokens"]}
 
 
+def total_cost_since(since_ms: int) -> float:
+    """Estimated USD spent on agent runs, every arena, since ``since_ms``."""
+    if not db_path().exists():
+        return 0.0
+    with _connect() as conn:
+        row = conn.execute("SELECT COALESCE(SUM(cost_usd), 0) FROM runs WHERE started_ms >= ?",
+                           (since_ms,)).fetchone()
+    return float(row[0])
+
+
 def last_run(agent_id: int) -> Optional[Dict[str, Any]]:
     runs = list_runs(agent_id, 1)
     return runs[0] if runs else None
