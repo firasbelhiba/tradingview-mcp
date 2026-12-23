@@ -3361,6 +3361,26 @@ async def arena_trades(
         return exception_to_envelope(e, context="arena_trades")
 
 
+@mcp.tool(annotations=ToolAnnotations(title="Arena Head to Head", readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+async def arena_head_to_head(
+    arena: Annotated[str, Field(description="The arena's name")],
+) -> dict:
+    """Does each Claude agent beat the free rule bots once it pays for the model?
+
+    Each Claude agent against the other Claude agents, each rule bot, BTC
+    buy-and-hold and doing nothing, after AI cost (estimated from tokens),
+    from when the later of the two joined, on the hours both were recorded:
+    the return gap, the share of hours and of days ahead, a bootstrap read of
+    whether the gap is more than luck ("too early" under 72 hours together or
+    10 closed trades), and each agent's beta and correlation to BTC.
+    """
+    try:
+        from tradingview_mcp.core.arena import stats
+        return await asyncio.to_thread(stats.head_to_head, arena)
+    except Exception as e:
+        return exception_to_envelope(e, context="arena_head_to_head")
+
+
 @mcp.tool(annotations=ToolAnnotations(title="Stop Arena", readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False))
 async def arena_stop(
     arena: Annotated[str, Field(description="The arena's name")],
@@ -3694,8 +3714,32 @@ async def _arena_data(request):
     if not await asyncio.to_thread(dashboard.key_ok, request.path_params.get("key", "")):
         return PlainTextResponse("Not Found", status_code=404)
     payload = await asyncio.to_thread(dashboard.data, request.query_params.get("a"),
-                                      request.query_params.get("trades"))
+                                      request.query_params.get("trades"),
+                                      request.query_params.get("agent"),
+                                      request.query_params.get("agent_trades"))
     return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+
+@mcp.custom_route("/arena/{key}/export/{name}", methods=["GET"])
+async def _arena_export(request):
+    """Every trade, or every recorded hour, of one arena as a CSV download,
+    behind the same key as the page."""
+    from starlette.responses import PlainTextResponse, Response
+
+    from tradingview_mcp.core.arena import dashboard
+
+    if not await asyncio.to_thread(dashboard.key_ok, request.path_params.get("key", "")):
+        return PlainTextResponse("Not Found", status_code=404)
+    out = await asyncio.to_thread(dashboard.export_csv, request.query_params.get("a"),
+                                  request.path_params.get("name", ""))
+    if out is None:
+        return PlainTextResponse("Not Found", status_code=404)
+    filename, text = out
+    return Response(text, media_type="text/csv; charset=utf-8", headers={
+        "Cache-Control": "no-store", "X-Robots-Tag": "noindex",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": f'attachment; filename="{filename}"',
+    })
 
 
 # ── Entry point ────────────────────────────────────────────────────────────────
