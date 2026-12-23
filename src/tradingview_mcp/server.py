@@ -2117,7 +2117,8 @@ async def get_started() -> dict:
     Call this when someone is new to this server, asks what it can do, or
     seems unsure where to begin. It checks real state — is there a practice
     wallet, are there alerts, is the Marketaux key set, is the data layer
-    answering — and returns an ordered list of next steps.
+    answering, and for the owner is an arena running and can Claude agents
+    run — and returns an ordered list of next steps.
 
     It is not a feature tour. A list of every tool is what the README is for,
     and whoever needs this is the person who did not read one.
@@ -3845,6 +3846,9 @@ _CRYPTO_SUMMARY = (
     "Crypto market tools backed by TradingView, Binance and OKX public data: "
     "market overview, single-coin analysis, trade plans, scans, positioning "
     "and funding, lead traders, alerts, and a simulated paper-trading wallet. "
+    "The owner can also run an arena, where Claude agents and free rule bots "
+    "each trade a paper wallet against BTC buy-and-hold (arena_templates, "
+    "then arena_create). "
     "A coin can be named plainly (BTC, sol): it is read as its USDT pair. "
     "If someone is new or unsure where to begin, call get_started."
 )

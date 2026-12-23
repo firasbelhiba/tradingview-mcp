@@ -12,9 +12,11 @@ from tradingview_mcp.core.services import onboarding_service as svc
 _WORKING = {"working": True, "btc_price": 73000.0}
 
 
-def _patch(monkeypatch, wallet=None, alerts=None, data=None, key=False):
+def _patch(monkeypatch, wallet=None, alerts=None, data=None, key=False, arena=None):
     monkeypatch.setattr(svc, "_wallet_state",
                         lambda: wallet if wallet is not None else {"exists": False})
+    # None: not the owner's link, so no arena section (see the arena tests).
+    monkeypatch.setattr(svc, "_arena_state", lambda: arena)
     monkeypatch.setattr(svc, "_alert_state",
                         lambda: alerts if alerts is not None
                         else {"total": 0, "armed": 0, "triggered": 0})
@@ -163,3 +165,77 @@ def test_the_recipe_does_not_claim_the_server_can_push(monkeypatch):
     assert "nothing fires them" in blob
     for overclaim in ("notify you", "we will alert", "push notification"):
         assert overclaim not in blob, overclaim
+
+
+# ── get_started: the arena, for the owner ─────────────────────────────────────
+
+def _no_arena(on=False):
+    return {"arenas": 0, "running": [], "agents_running": 0,
+            "claude_agents_running": 0,
+            "agent_runner": {"on": on, "reason": None if on else "TRADINGVIEW_MCP_AGENTS is not on"}}
+
+
+def test_the_owner_with_no_arena_is_told_how_to_start_one(monkeypatch):
+    _patch(monkeypatch, arena=_no_arena())
+    out = svc.get_started()
+    step = next(s for s in out["next_steps"] if "arena" in s["step"])
+    assert step["step"].startswith("Optional")
+    for word in ("arena_create", "arena_add_agent", "template", "rule:ema-trend",
+                 "TRADINGVIEW_MCP_AGENTS=on"):
+        assert word in step["do"], word
+    assert out["state"]["arena"]["arenas"] == 0
+    assert any("arena" in q for q in out["try_asking"])
+
+
+def test_a_running_arena_points_at_the_dashboard_and_the_off_switch(monkeypatch):
+    arena = {**_no_arena(), "arenas": 1, "running": ["war"], "agents_running": 3,
+             "claude_agents_running": 2, "dashboard_url": "https://mcp.example.com/arena/k"}
+    _patch(monkeypatch, arena=arena)
+    out = svc.get_started()
+    steps = {s["step"]: s for s in out["next_steps"]}
+    assert "https://mcp.example.com/arena/k" in steps["Watch the arena"]["do"]
+    off = steps["Claude agents are switched off"]
+    assert "2 Claude agent(s)" in off["why"] and "ANTHROPIC_API_KEY" in off["do"]
+    assert "who is winning the arena?" in out["try_asking"]
+
+
+def test_the_off_switch_is_not_mentioned_when_agents_can_run(monkeypatch):
+    arena = {**_no_arena(on=True), "arenas": 1, "running": ["war"],
+             "agents_running": 2, "claude_agents_running": 2, "dashboard_path": "/arena/k"}
+    _patch(monkeypatch, arena=arena)
+    steps = _steps(svc.get_started())
+    assert "Watch the arena" in steps
+    assert not any("switched off" in s for s in steps)
+
+
+def test_the_arena_state_is_read_for_the_owner_only(monkeypatch, tmp_path):
+    import contextvars
+
+    from tradingview_mcp.core import spaces
+    from tradingview_mcp.core.arena import service, store
+    from tradingview_mcp.core.services import paper_store
+
+    monkeypatch.setenv("TRADINGVIEW_MCP_DATA_DIR", str(tmp_path))
+    for var in ("TRADINGVIEW_MCP_AGENTS", "TRADINGVIEW_MCP_PAPER_DB",
+                "TRADINGVIEW_MCP_PUBLIC_URL"):
+        monkeypatch.delenv(var, raising=False)
+    store._initialised.clear()
+    paper_store._initialised.clear()
+    try:
+        assert svc._arena_state()["arenas"] == 0
+        assert not (tmp_path / "arena").exists(), "reading makes no arena file"
+        service.create_arena("war")
+        service.add_agent("war", "bot", "trend")
+        service.add_agent("war", "free", None, model="rule:ema-trend")
+        state = svc._arena_state()
+        assert state["running"] == ["war"] and state["agents_running"] == 2
+        assert state["claude_agents_running"] == 1
+        assert state["dashboard_path"].startswith("/arena/")
+
+        def as_friend():
+            spaces.CURRENT.set("friend")
+            return svc._arena_state()
+        assert contextvars.Context().run(as_friend) is None
+    finally:
+        store._initialised.clear()
+        paper_store._initialised.clear()
