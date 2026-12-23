@@ -176,3 +176,37 @@ def test_positioning_on_1d_reports_no_4h_change(monkeypatch):
     _feeds(monkeypatch, hist, funding=0.0001, oi_hist=_oi(DAY, 30))
     deltas = ps.analyze_positioning("XYZ", "1d", 30)["open_interest"]["deltas"]
     assert set(deltas) == {"24h", "72h"}
+
+
+# ── funding-screener-disagrees ────────────────────────────────────────────────
+
+@pytest.mark.parametrize("per_8h,state", [
+    (0.01, "NEUTRAL"), (0.014, "NEUTRAL"), (0.02, "LONGS_PAYING"),
+    (0.05, "EXPENSIVE_LONGS"), (-0.005, "NEUTRAL"), (-0.01, "SHORTS_PAYING"),
+    (None, "NEUTRAL"),
+])
+def test_funding_state_is_graded_per_8h_against_the_baseline(per_8h, state):
+    assert ps.funding_state(per_8h) == state
+
+
+def _board(monkeypatch, rates, intervals):
+    monkeypatch.setattr(bn, "get_premium_index_all", lambda: [
+        {"symbol": s, "lastFundingRate": str(r), "markPrice": "100"} for s, r in rates.items()])
+    monkeypatch.setattr(bn, "get_ticker_24h_all", lambda: [
+        {"symbol": s, "priceChangePercent": "-5", "quoteVolume": "1e9"} for s in rates])
+    monkeypatch.setattr(bn, "funding_intervals", lambda: intervals)
+    monkeypatch.setattr(scan, "_detail", lambda s, p: (s, {
+        "crowd_long": 0.8, "crowd_ratio": 4.0, "top_long": 0.7, "oi_change_pct": 0.0}))
+
+
+def test_the_squeeze_scan_agrees_with_positioning_on_baseline_funding(monkeypatch):
+    # BASE: 0.01% per 8h, the exchange baseline. FOURH: 0.01% per 4h, which
+    # is 0.02% per 8h. ONEH: 0.0125% per 1h, which is 0.10% per 8h.
+    _board(monkeypatch, {"BASE": 0.0001, "FOURH": 0.0001, "ONEH": 0.000125},
+           {"FOURH": 4.0, "ONEH": 1.0})
+    out = scan.scan_squeeze_risk(limit=5, min_quote_volume_usd=None)
+    states = {g["symbol"]: g["funding_state"] for g in out["ranked"]}
+    assert states == {"BASE": "NEUTRAL", "FOURH": "LONGS_PAYING", "ONEH": "EXPENSIVE_LONGS"}
+    assert out["thresholds"]["funding_baseline_pct_per_8h"] == ps._FUNDING_BASELINE_PCT
+    base = next(g for g in out["ranked"] if g["symbol"] == "BASE")
+    assert "longs are paying funding to hold" not in base["factors"]

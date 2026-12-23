@@ -25,9 +25,7 @@ from tradingview_mcp.core.services import binance_service as bn
 # Written-down thresholds.
 _FUNDING_RICH_PCT = 0.05      # per 8h: longs paying a lot
 # Binance's default interest component is 0.01% per 8h: in a quiet market
-# that is what funding settles at, so it is the baseline, not a signal. The
-# positioning scanner still reads this constant per interval.
-_FUNDING_ELEVATED_PCT = 0.01
+# that is what funding settles at, so it is the baseline, not a signal.
 _FUNDING_BASELINE_PCT = 0.01      # per 8h
 _FUNDING_NEUTRAL_BAND_PCT = 0.005  # +/- around the baseline still reads neutral
 _FUNDING_HIGH_PCT = 0.03          # per 8h: a real cost to hold a long (3x baseline)
@@ -278,6 +276,24 @@ def funding_cost_grade(pct_per_8h: Optional[float],
     return None
 
 
+def funding_state(pct_per_8h: Optional[float]) -> str:
+    """The funding label, graded per 8h against the exchange baseline.
+
+    0.01% per 8h is what a quiet market pays, so it is NEUTRAL, not "longs
+    paying". The positioning scanner grades with this too, so one coin
+    cannot read LONGS_PAYING there and NEUTRAL here.
+    """
+    if pct_per_8h is None:
+        return "NEUTRAL"
+    if pct_per_8h >= _FUNDING_RICH_PCT:
+        return "EXPENSIVE_LONGS"
+    if pct_per_8h > _FUNDING_BASELINE_PCT + _FUNDING_NEUTRAL_BAND_PCT:
+        return "LONGS_PAYING"
+    if pct_per_8h <= -_FUNDING_BASELINE_PCT:
+        return "SHORTS_PAYING"
+    return "NEUTRAL"
+
+
 def analyze_positioning(symbol: str, period: str = "4h", history_bars: int = 30) -> dict:
     """Positioning and funding for one perpetual contract.
 
@@ -411,21 +427,17 @@ def analyze_positioning(symbol: str, period: str = "4h", history_bars: int = 30)
 
     # Graded per 8h against the exchange baseline: 0.01% per 8h is what a
     # quiet market pays, so it is neutral, not "longs paying".
-    funding_state = "NEUTRAL"
-    if per_8h is not None:
-        if per_8h >= _FUNDING_RICH_PCT:
-            funding_state = "EXPENSIVE_LONGS"
-            reasons.append(
-                f"longs pay {funding_pct:.4f}% per {interval_h:.0f}h "
-                f"({annualised:.0f}%/yr annualised)"
-            )
-        elif per_8h > _FUNDING_BASELINE_PCT + _FUNDING_NEUTRAL_BAND_PCT:
-            funding_state = "LONGS_PAYING"
-            reasons.append(f"longs pay {funding_pct:.4f}% per {interval_h:.0f}h, "
-                           "above the 0.01%/8h baseline")
-        elif per_8h <= -_FUNDING_BASELINE_PCT:
-            funding_state = "SHORTS_PAYING"
-            reasons.append(f"shorts pay {abs(funding_pct):.4f}% per {interval_h:.0f}h")
+    funding_label = funding_state(per_8h)
+    if funding_label == "EXPENSIVE_LONGS":
+        reasons.append(
+            f"longs pay {funding_pct:.4f}% per {interval_h:.0f}h "
+            f"({annualised:.0f}%/yr annualised)"
+        )
+    elif funding_label == "LONGS_PAYING":
+        reasons.append(f"longs pay {funding_pct:.4f}% per {interval_h:.0f}h, "
+                       "above the 0.01%/8h baseline")
+    elif funding_label == "SHORTS_PAYING":
+        reasons.append(f"shorts pay {abs(funding_pct):.4f}% per {interval_h:.0f}h")
     if per_8h is None:
         vs_baseline = None
     elif abs(per_8h - _FUNDING_BASELINE_PCT) <= _FUNDING_NEUTRAL_BAND_PCT:
@@ -472,7 +484,7 @@ def analyze_positioning(symbol: str, period: str = "4h", history_bars: int = 30)
                             else "UNWINDING" if d24["oi_pct"] <= -_OI_SHIFT_24H_PCT
                             else "STABLE")
     squeeze, squeeze_why, squeeze_factors = _squeeze_risk(
-        crowding, funding_state, squeeze_oi_state, price_change_24h, divergence
+        crowding, funding_label, squeeze_oi_state, price_change_24h, divergence
     )
 
     unavailable = {
@@ -553,7 +565,7 @@ def analyze_positioning(symbol: str, period: str = "4h", history_bars: int = 30)
         "oi_price_read": oi_read,
         "assessment": {
             "crowding": crowding,
-            "funding": funding_state,
+            "funding": funding_label,
             "open_interest": oi_state,
             "squeeze_risk": squeeze,
             "squeeze_reasoning": squeeze_why,
