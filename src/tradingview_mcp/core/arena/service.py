@@ -132,9 +132,14 @@ def create_arena(name: str, starting_balance: float = 10_000.0,
 
 def _arena_settings(name: str, starting_balance: Any, days: Any,
                     starts_in_minutes: Any, fee_pct: Any, max_leverage: Any,
-                    rules: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+                    rules: Optional[Dict[str, Any]],
+                    number_fields: str = ("starting_balance, days, fee_pct, "
+                                          "max_leverage and starts_in_minutes")
+                    ) -> Dict[str, Any]:
     """An arena's settings checked and normalised, or the refusal (a dict
-    with "error"). Writes nothing, so a caller can check before creating."""
+    with "error"). Writes nothing, so a caller can check before creating.
+    ``number_fields`` names, in the refusal, the fields of the caller's own
+    tool that must be numbers."""
     name = (name or "").strip().lower()
     if not store.NAME_RE.match(name):
         return make_error(
@@ -158,8 +163,7 @@ def _arena_settings(name: str, starting_balance: Any, days: Any,
         days = None if days in (None, 0, "") else float(days)
     except (TypeError, ValueError):
         return make_error(ErrorCode.INVALID_PARAMETER,
-                          "starting_balance, days, fee_pct, max_leverage and "
-                          "starts_in_minutes must be numbers")
+                          f"{number_fields} must be numbers")
     if not 100 <= starting_balance <= 10_000_000:
         return make_error(ErrorCode.INVALID_PARAMETER,
                           "starting_balance must be 100 to 10,000,000")
@@ -560,6 +564,12 @@ def _name_chars(text: str) -> str:
     return re.sub(r"[^a-z0-9-]", "", str(text).lower())
 
 
+def _nothing_created(message: str) -> str:
+    """A quickstart refusal: its reason as one sentence, then that nothing
+    was made (one period, whether or not the reason had its own)."""
+    return message.rstrip().rstrip(".") + ". Nothing was created."
+
+
 def _check_roster(agents: Optional[List[Any]], include_rule_bots: bool
                   ) -> Tuple[Optional[dict], List[Dict[str, Any]]]:
     """Every Claude agent of a quickstart checked before anything is made:
@@ -567,9 +577,8 @@ def _check_roster(agents: Optional[List[Any]], include_rule_bots: bool
     from tradingview_mcp.core.arena import rulebots, runner, templates
 
     def bad(message: str, **extra: Any) -> Tuple[dict, List[Dict[str, Any]]]:
-        return (make_error(ErrorCode.INVALID_PARAMETER,
-                           message + " Nothing was created.", retryable=False,
-                           **extra), [])
+        return (make_error(ErrorCode.INVALID_PARAMETER, _nothing_created(message),
+                           retryable=False, **extra), [])
 
     raw_list = [dict(e) for e in QUICKSTART_ROSTER] if agents is None else agents
     if not isinstance(raw_list, (list, tuple)):
@@ -657,13 +666,15 @@ def quickstart(name: str, days: Optional[float] = 7.0,
                agents: Optional[List[Any]] = None, include_rule_bots: bool = True,
                starts_in_minutes: float = 10.0,
                max_total_drawdown_pct: Optional[float] = DEFAULT_TOTAL_DRAWDOWN_PCT,
-               title: Optional[str] = None) -> dict:
+               title: Optional[str] = None, accept_cost: bool = False) -> dict:
     """Set up a whole AI trading war in one call: the arena with a delayed
     start, every Claude agent listed and fresh copies of the rule bots, all
     entered before the start so everyone races the same window against the
     same BTC benchmark. Checks everything first and creates nothing when any
-    part is wrong. Returns the dashboard link, each agent's link and the
-    projected spend per day against the daily cap (an estimate)."""
+    part is wrong, or when the projected spend per day is over the daily cap
+    and ``accept_cost`` is not set. Returns the dashboard link, each agent's
+    link and the projected spend per day against the daily cap (an
+    estimate)."""
     refused = _owner_only("start an arena")
     if refused:
         return refused
@@ -674,17 +685,19 @@ def quickstart(name: str, days: Optional[float] = 7.0,
     except (TypeError, ValueError):
         starts_in_minutes = -1.0
     if not 1 <= starts_in_minutes <= 10_080:
-        return make_error(ErrorCode.INVALID_PARAMETER,
+        return make_error(ErrorCode.INVALID_PARAMETER, _nothing_created(
                           "starts_in_minutes must be 1 to 10,080 (a week): every "
-                          "agent is entered before the start. Nothing was created.",
-                          retryable=False)
+                          "agent is entered before the start"), retryable=False)
     rules = {"max_total_drawdown_pct": (DEFAULT_TOTAL_DRAWDOWN_PCT
                                         if max_total_drawdown_pct is None
                                         else max_total_drawdown_pct)}
+    # fee_pct and max_leverage are fixed here, and starts_in_minutes is
+    # already a number: only this tool's own fields can fail to be one.
     settings = _arena_settings(name, starting_balance, days, starts_in_minutes,
-                               0.05, 5.0, rules)
+                               0.05, 5.0, rules,
+                               number_fields="starting_balance and days")
     if "error" in settings:
-        settings["error"]["message"] += " Nothing was created."
+        settings["error"]["message"] = _nothing_created(settings["error"]["message"])
         return settings
     include_rule_bots = bool(include_rule_bots)
     problem, entries = _check_roster(agents, include_rule_bots)
@@ -708,6 +721,34 @@ def quickstart(name: str, days: Optional[float] = 7.0,
     total = others + this_arena
     fits = cap is None or total <= cap
     measured = sorted({e["model"] for e in entries if price(e["model"])[1]})
+    cost = {
+        "this_arena_usd_per_day": round(this_arena, 2),
+        "other_arenas_usd_per_day": round(others, 2),
+        "all_claude_agents_usd_per_day": round(total, 2),
+        "daily_cap_usd": cap,
+        "fits_daily_cap": fits,
+        "basis": (
+            "Estimate at list prices, not a bill. "
+            + (f"Average of past runs for {', '.join(measured)}; " if measured else "")
+            + "models with fewer than 3 past runs use an assumed run of about "
+              "ten model calls. Higher effort usually costs more than that. "
+              "Rule bots cost nothing."),
+    }
+    over_cap = None
+    if not fits:
+        over_cap = (
+            f"Over the daily cap: together the Claude agents would spend about "
+            f"${total:.2f} a day (this arena ${this_arena:.2f}, others "
+            f"${others:.2f}) against a ${cap:.2f} cap. Runs are paced, so some "
+            "turns are skipped, and once the cap is reached every Claude agent "
+            "waits until 00:00 UTC. Fewer agents, longer intervals or cheaper "
+            "models fit more in.")
+    # Refused before anything is written, unless the owner accepts it. Rule
+    # bots alone add nothing to the spend, so they are never held back.
+    if over_cap and this_arena > 0 and not accept_cost:
+        return make_error(ErrorCode.INVALID_PARAMETER, _nothing_created(
+                          over_cap + " Pass accept_cost=true to create it anyway"),
+                          retryable=False, cost=cost)
 
     created = create_arena(settings["name"], settings["starting_balance"], settings["days"],
                            settings["starts_in_minutes"], title=title, rules=rules)
@@ -750,14 +791,8 @@ def quickstart(name: str, days: Optional[float] = 7.0,
                  "usd_per_day_estimate": 0.0} for model, out in bots]
 
     warnings: List[str] = []
-    if not fits:
-        warnings.append(
-            f"Over the daily cap: together the Claude agents would spend about "
-            f"${total:.2f} a day (this arena ${this_arena:.2f}, others "
-            f"${others:.2f}) against a ${cap:.2f} cap. Runs are paced, so some "
-            "turns are skipped, and once the cap is reached every Claude agent "
-            "waits until 00:00 UTC. Fewer agents, longer intervals or cheaper "
-            "models fit more in.")
+    if over_cap:
+        warnings.append(over_cap)
     on, why = runner.enabled()
     if entries and not on:
         warnings.append(
@@ -779,19 +814,7 @@ def quickstart(name: str, days: Optional[float] = 7.0,
             "secret. "
             + ("agent_link is the full address." if base else
                "Append link_suffix to the server's base address (in place of /mcp).")),
-        "cost": {
-            "this_arena_usd_per_day": round(this_arena, 2),
-            "other_arenas_usd_per_day": round(others, 2),
-            "all_claude_agents_usd_per_day": round(total, 2),
-            "daily_cap_usd": cap,
-            "fits_daily_cap": fits,
-            "basis": (
-                "Estimate at list prices, not a bill. "
-                + (f"Average of past runs for {', '.join(measured)}; " if measured else "")
-                + "models with fewer than 3 past runs use an assumed run of about "
-                  "ten model calls. Higher effort usually costs more than that. "
-                  "Rule bots cost nothing."),
-        },
+        "cost": cost,
         "runner": {"on": on, "reason": None if on else why,
                    "claude_agents_paused": paused_all()},
         "warnings": warnings,
@@ -1270,7 +1293,8 @@ def standings(arena: str, include_series: bool = False) -> dict:
     """The leaderboard: every agent ranked by return after AI cost, each
     against BTC over its own window, with what it cost and what it is doing.
     ``include_series`` adds each agent's hourly equity and BTC buy-and-hold,
-    thinned to at most SERIES_MAX_POINTS points, and P&L per UTC day."""
+    thinned so all lines share SERIES_POINT_BUDGET points, and P&L per UTC
+    day for the last SERIES_DAYS_MAX days."""
     record = store.get_arena((arena or "").strip().lower()) if store.db_path().exists() else None
     if not record:
         return make_error(ErrorCode.RECORD_NOT_FOUND, f"No arena {arena!r}.",
@@ -1404,27 +1428,38 @@ def standings(arena: str, include_series: bool = False) -> dict:
         out["series"] = _series_block(record, recorded, bench)
         out["display_hint"] += (
             " With series: draw one equity line per agent and a dashed BTC "
-            "buy-and-hold line, with the starting balance as a reference, and a "
-            "daily P&L bar strip under it.")
+            "buy-and-hold line (x is t0 plus each point's hours), with the "
+            "starting balance as a reference, and a daily P&L bar strip under it.")
     return out
 
 
 # ── Equity over time ──────────────────────────────────────────────────────────
 
-SERIES_MAX_POINTS = 200
+# A tool result has to stay small enough to read: every line of a series
+# shares one budget of points, so a month with eight agents stays under
+# 20 KB of JSON (200 points a line with full timestamps was over 80 KB).
+SERIES_POINT_BUDGET = 1000
+SERIES_MIN_POINTS = 24       # per line, however many agents there are
+SERIES_DAYS_MAX = 60         # UTC days of P&L listed, the most recent
 _HOUR_MS = 3_600_000
 _DAY_MS = 86_400_000
 
 
+def series_points_per_line(agents: int) -> int:
+    """Each line's share of SERIES_POINT_BUDGET: one line per agent plus
+    one for the benchmark, and never fewer than SERIES_MIN_POINTS."""
+    return max(SERIES_MIN_POINTS, SERIES_POINT_BUDGET // (max(0, int(agents)) + 1))
+
+
 def series_step_ms(first_ms: Optional[int], last_ms: Optional[int],
-                   max_points: int = SERIES_MAX_POINTS) -> int:
+                   max_points: int) -> int:
     """The window that keeps every line at or under ``max_points`` points:
     one hour, or as many whole hours as needed. One window for every line,
     so they stay aligned."""
     if first_ms is None or last_ms is None:
         return _HOUR_MS
     hours = (last_ms - first_ms) // _HOUR_MS + 1
-    return _HOUR_MS * max(1, -(-hours // (max_points - 2)))
+    return _HOUR_MS * max(1, -(-hours // max(1, max_points - 2)))
 
 
 def thin_series(points: List[List[Any]], step_ms: int) -> List[List[Any]]:
@@ -1445,40 +1480,70 @@ def thin_series(points: List[List[Any]], step_ms: int) -> List[List[Any]]:
     return out
 
 
-def _daily(rows: List[Dict[str, Any]], start: float) -> List[Dict[str, Any]]:
-    return [{"day": (store.iso(d["period_ms"]) or "")[:10], "pnl": d["pnl"],
-             "equity": d["equity"]}
-            for d in stats.period_pnl(rows, _DAY_MS, start)]
+def _daily(rows: List[Dict[str, Any]], start: float) -> Dict[str, float]:
+    """P&L per UTC day, by 'YYYY-MM-DD', from the whole series (so each
+    day is measured from the day before, whatever is listed)."""
+    return {(store.iso(d["period_ms"]) or "")[:10]: d["pnl"]
+            for d in stats.period_pnl(rows, _DAY_MS, start)}
+
+
+def _minute_iso(ms: Optional[int]) -> Optional[str]:
+    """A UTC time to the minute, e.g. '2026-12-01T09:00Z'."""
+    return None if ms is None else (store.iso(ms) or "")[:16] + "Z"
 
 
 def _series_block(record: Dict[str, Any], recorded: Dict[str, List[Dict[str, Any]]],
                   bench: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Hourly equity per agent and for BTC buy-and-hold, as [time, equity]
-    pairs thinned to at most SERIES_MAX_POINTS, and P&L per UTC day."""
+    """Hourly equity per agent and for BTC buy-and-hold as [hours after t0,
+    equity] pairs, every line sharing SERIES_POINT_BUDGET, and P&L per UTC
+    day for the last SERIES_DAYS_MAX days, aligned with one list of days."""
     start = float(record["starting_balance"])
     lines = {name: [[r["hour_ms"], round(float(r["equity"]), 2)] for r in rows]
              for name, rows in recorded.items()}
     bench_line = [[r["hour_ms"], round(float(r["equity"]), 2)] for r in bench]
     ends = [p[0] for line in [*lines.values(), bench_line] for p in line[:1] + line[-1:]]
-    step = series_step_ms(min(ends, default=None), max(ends, default=None))
+    t0 = min(ends, default=None)
+    per_line = series_points_per_line(len(lines))
+    step = series_step_ms(t0, max(ends, default=None), per_line)
 
     def shown(line: List[List[Any]]) -> List[List[Any]]:
-        return [[store.iso(t), v] for t, v in thin_series(line, step)]
-    return {
+        return [[int((t - t0) // _HOUR_MS), v] for t, v in thin_series(line, step)]
+
+    daily = {name: _daily(rows, start) for name, rows in recorded.items()}
+    bench_daily = _daily(bench, start)
+    every_day = sorted({day for d in [*daily.values(), bench_daily] for day in d})
+    days = every_day[-SERIES_DAYS_MAX:]
+    left_out = len(every_day) - len(days)
+
+    def by_day(pnl: Dict[str, float]) -> List[Optional[float]]:
+        return [pnl.get(day) for day in days]
+
+    out = {
+        "t0": _minute_iso(t0),
         "equity": {name: shown(line) for name, line in lines.items()},
         "benchmark": shown(bench_line),
         "benchmark_name": f"{record['benchmark']} buy and hold",
         "starting_balance": start,
         "step_hours": step // _HOUR_MS,
-        "points_max": SERIES_MAX_POINTS,
-        "daily_pnl": {name: _daily(rows, start) for name, rows in recorded.items()},
-        "benchmark_daily_pnl": _daily(bench, start),
-        "note": ("Measured equity, recorded each hour, before AI cost; each point "
-                 "is the hour's close (the current hour: its latest value). Lines "
-                 "longer than the limit keep one point per window of step_hours "
-                 "(that window's close). daily_pnl is the change per UTC day; the "
-                 "days add up to the total."),
+        "points_per_line_max": per_line,
+        "days": days,
+        "daily_pnl": {name: by_day(d) for name, d in daily.items()},
+        "benchmark_daily_pnl": by_day(bench_daily),
+        "note": (
+            "Each equity point is [hours after t0, equity] (t0 in UTC): measured "
+            "equity recorded each hour, before AI cost, at the hour's close (the "
+            f"current hour: its latest value). All lines share about "
+            f"{SERIES_POINT_BUDGET} points, so a line longer than "
+            "points_per_line_max keeps one point per window of step_hours (that "
+            "window's close). daily_pnl is each line's change per UTC day, in the "
+            "order of days (null: nothing recorded for it that day); "
+            + (f"only the last {SERIES_DAYS_MAX} days are listed ({left_out} "
+               "earlier left out), so they add up to the change over those days, "
+               "not the total." if left_out else "the days add up to the total.")),
     }
+    if left_out:
+        out["days_left_out"] = left_out
+    return out
 
 
 def trades(arena: str, agent: Optional[str] = None, limit: int = 50) -> dict:

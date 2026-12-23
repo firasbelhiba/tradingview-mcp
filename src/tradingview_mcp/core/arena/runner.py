@@ -340,7 +340,10 @@ def cron_utc(every_minutes: int) -> Optional[str]:
             return f"{minute} 0 * * *"
         return f"{minute} */{hours} * * *"
     if every < 60 and 60 % every == 0:
-        return f"*/{every} * * * *"
+        # From the first slot after the hour, e.g. 2-59/15 fires at :02, :17,
+        # :32 and :47; */15 would fire on the close itself, before the candle
+        # is final.
+        return f"{minute % every}-59/{every} * * * *"
     return None
 
 

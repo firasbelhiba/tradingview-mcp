@@ -236,7 +236,7 @@ def test_quickstart_enters_the_default_roster_and_rule_bots_before_the_start():
 
 def test_quickstart_gives_full_links_when_the_server_knows_its_address(monkeypatch):
     monkeypatch.setenv("TRADINGVIEW_MCP_PUBLIC_URL", "https://mcp.example.com/mcp")
-    out = service.quickstart("war", agents=[{"template": "range"}], include_rule_bots=False)
+    out = service.quickstart("war", agents=[{"template": "trend"}], include_rule_bots=False)
     assert out["dashboard_url"].startswith("https://mcp.example.com/arena/")
     row = out["claude_agents"][0]
     assert row["agent_link"] == "https://mcp.example.com" + row["link_suffix"]
@@ -250,7 +250,7 @@ def test_quickstart_takes_a_roster_and_names_each_agent():
                                   "effort": "low"},
                                  {"template": "range", "model": "claude-haiku-5-5"},
                                  {"name": "mine", "strategy": "Only BTC longs on dips.",
-                                  "every_minutes": 120},
+                                  "every_minutes": 240},
                                  {"template": "firas-swing", "model": "claude-sonnet-5-6",
                                   "effort": "XHIGH", "strategy": "Also watch ETH."}])
     assert "error" not in out, out
@@ -258,7 +258,8 @@ def test_quickstart_takes_a_roster_and_names_each_agent():
     assert names == ["range-haiku", "range-haiku-2", "mine", "firas-sw-sonnet"]
     assert _agent("range-haiku")["effort"] == "low"
     assert _agent("range-haiku-2")["effort"] is None, "omitted: the server default"
-    assert _agent("mine")["every_minutes"] == 120 and _agent("mine")["template"] is None
+    assert _agent("mine")["every_minutes"] == 240 and _agent("mine")["template"] is None
+    assert out["cost"]["fits_daily_cap"] is True, "this roster fits the default cap"
     swing = _agent("firas-sw-sonnet")
     assert swing["effort"] == "xhigh" and swing["strategy"].endswith("Also: Also watch ETH.")
     arena = store.get_arena("war")
@@ -303,18 +304,84 @@ def test_quickstart_refuses_a_name_used_twice_and_bad_arena_settings():
     assert "already exists" in service.quickstart("war")["error"]["message"]
 
 
-def test_quickstart_warns_over_the_cap_and_counts_the_other_arenas(monkeypatch):
+def _another_arena_over_a_small_cap(monkeypatch):
     service.create_arena("old")
     service.add_agent("old", "busy", "x", every_minutes=60)
     monkeypatch.setenv("TRADINGVIEW_MCP_AGENT_DAILY_USD", "2")
+    return set(spaces.read_registry()["spaces"])
+
+
+def test_quickstart_over_the_cap_is_refused_before_anything_is_made(monkeypatch):
+    links_before = _another_arena_over_a_small_cap(monkeypatch)
     out = service.quickstart("war", include_rule_bots=False)
+    err = out["error"]
+    assert err["code"] == "INVALID_PARAMETER", out
+    assert err["message"].startswith("Over the daily cap")
+    assert err["message"].endswith(
+        "Pass accept_cost=true to create it anyway. Nothing was created.")
+    cost = err["cost"]
+    assert cost["fits_daily_cap"] is False and cost["daily_cap_usd"] == 2.0
+    assert cost["this_arena_usd_per_day"] > 0 and cost["other_arenas_usd_per_day"] > 0
+    assert "Estimate" in cost["basis"]
+    assert store.get_arena("war") is None
+    assert set(spaces.read_registry()["spaces"]) == links_before, "no wallet was made"
+
+
+def test_quickstart_over_the_cap_goes_ahead_when_the_cost_is_accepted(monkeypatch):
+    _another_arena_over_a_small_cap(monkeypatch)
+    out = service.quickstart("war", include_rule_bots=False, accept_cost=True)
+    assert "error" not in out, out
     cost = out["cost"]
     assert cost["other_arenas_usd_per_day"] > 0
     assert cost["all_claude_agents_usd_per_day"] == pytest.approx(
         cost["this_arena_usd_per_day"] + cost["other_arenas_usd_per_day"], abs=0.02)
     assert cost["fits_daily_cap"] is False
     assert any(w.startswith("Over the daily cap") for w in out["warnings"])
-    assert len(out["claude_agents"]) == 4, "a warning, not a refusal"
+    assert len(out["claude_agents"]) == 4, "accepted: a warning, not a refusal"
+
+
+def test_rule_bots_alone_add_no_cost_and_are_not_refused_over_the_cap(monkeypatch):
+    _another_arena_over_a_small_cap(monkeypatch)
+    out = service.quickstart("war", agents=[])
+    assert "error" not in out, out
+    assert out["cost"]["this_arena_usd_per_day"] == 0 and len(out["rule_bots"]) == 3
+
+
+def test_the_default_roster_fits_the_default_cap():
+    out = service.quickstart("war", accept_cost=False)
+    assert "error" not in out, out
+    assert out["cost"]["daily_cap_usd"] == 10.0 and out["cost"]["fits_daily_cap"] is True
+
+
+@pytest.mark.parametrize("kwargs, ending", [
+    # Messages with no closing period of their own.
+    ({"starting_balance": 5}, "starting_balance must be 100 to 10,000,000. Nothing was created."),
+    ({"days": 999}, "or omitted for no end. Nothing was created."),
+    ({"max_total_drawdown_pct": 300}, "or 0 to turn it off. Nothing was created."),
+    # Messages that have one keep a single period.
+    ({"name": "Bad Name"}, "e.g. 'dec-war'. Nothing was created."),
+    ({"agents": [{"template": "trend", "name": "a"}, {"template": "range", "name": "a"}]},
+     "the name 'a' is used twice. Nothing was created."),
+    ({"agents": [{"template": "trend", "name": "rule-rsi-dip"}]},
+     "(rule bots are named rule-...). Nothing was created."),
+])
+def test_quickstart_refusals_end_in_a_sentence_saying_nothing_was_made(kwargs, ending):
+    out = service.quickstart(**{"name": "war", **kwargs})
+    message = out["error"]["message"]
+    assert message.endswith(ending), message
+    assert message.count("Nothing was created") == 1 and ".. Nothing" not in message
+    _no_arena_left()
+
+
+@pytest.mark.parametrize("kwargs", [{"starting_balance": "lots"}, {"days": "soon"}])
+def test_quickstart_names_only_its_own_fields_when_a_number_is_not_one(kwargs):
+    out = service.quickstart("war", **kwargs)
+    message = out["error"]["message"]
+    assert message == "starting_balance and days must be numbers. Nothing was created."
+    assert "fee_pct" not in message and "max_leverage" not in message
+    _no_arena_left()
+    assert "fee_pct" in service.create_arena("war", **kwargs)["error"]["message"], \
+        "arena_create takes fee_pct, so it still names it"
 
 
 def test_quickstart_does_not_warn_about_a_runner_that_is_on(monkeypatch):
@@ -363,6 +430,22 @@ def test_the_quickstart_tool_takes_a_list_of_agents():
     body = json.loads(sdk.result_text(out))
     assert body["claude_agents"][0]["name"] == "trend-sonnet"
     assert body["claude_agents"][0]["effort"] == "high"
+
+
+def test_the_quickstart_tool_passes_accept_cost(monkeypatch):
+    import asyncio
+
+    from tradingview_mcp import sdk, server
+
+    monkeypatch.setenv("TRADINGVIEW_MCP_AGENT_DAILY_USD", "0.01")
+    args = {"name": "viaapi", "include_rule_bots": False, "agents": [{"template": "trend"}]}
+    refused = json.loads(sdk.result_text(asyncio.run(
+        server.mcp.call_tool("arena_quickstart", args))))
+    assert "accept_cost=true" in refused["error"]["message"]
+    assert store.get_arena("viaapi") is None
+    made = json.loads(sdk.result_text(asyncio.run(
+        server.mcp.call_tool("arena_quickstart", {**args, "accept_cost": True}))))
+    assert made["claude_agents"][0]["name"] == "trend-opus" and made["cost"]["fits_daily_cap"] is False
 
 
 # ── One run, step by step ─────────────────────────────────────────────────────
@@ -536,10 +619,25 @@ def test_a_finished_arena_gives_no_recipe():
 
 @pytest.mark.parametrize("every, cron", [
     (60, "2 * * * *"), (120, "2 */2 * * *"), (240, "2 */4 * * *"), (1440, "2 0 * * *"),
-    (15, "*/15 * * * *"), (5, "*/5 * * * *"), (45, None), (90, None), (300, None),
+    # Under an hour too: two minutes after each close, like the runner, not on it.
+    (15, "2-59/15 * * * *"), (5, "2-59/5 * * * *"), (10, "2-59/10 * * * *"),
+    (30, "2-59/30 * * * *"), (20, "2-59/20 * * * *"),
+    (45, None), (90, None), (300, None),
 ])
 def test_the_schedule_follows_candle_closes_like_the_runner(every, cron):
     assert runner.cron_utc(every) == cron
+
+
+@pytest.mark.parametrize("every", [5, 6, 10, 12, 15, 20, 30])
+def test_a_sub_hour_cron_fires_on_the_runners_own_minutes(every):
+    """The minutes the cron line names are the runner's slots: each candle
+    close plus the two-minute delay."""
+    first, rest = runner.cron_utc(every).split(" ", 1)
+    start, step = first.split("/")
+    low, high = (int(x) for x in start.split("-"))
+    fired = set(range(low, high + 1, int(step)))
+    slots = {m for m in range(60) if (m - runner._SLOT_DELAY_MS // 60_000) % every == 0}
+    assert fired == slots and 0 not in fired and rest == "* * * *"
 
 
 def test_the_recipe_prompt_leaves_out_a_rule_the_arena_turned_off():
@@ -551,22 +649,32 @@ def test_the_recipe_prompt_leaves_out_a_rule_the_arena_turned_off():
 
 # ── Equity series in the standings ────────────────────────────────────────────
 
-@pytest.mark.parametrize("hours", [1, 2, 50, 198, 199, 200, 201, 397, 1000, 8760])
+@pytest.mark.parametrize("hours", [1, 2, 22, 23, 50, 198, 199, 200, 201, 397, 1000, 8760])
 @pytest.mark.parametrize("offset_hours", [0, 5])
-def test_thinning_keeps_every_line_within_200_points_with_first_and_last(hours, offset_hours):
+@pytest.mark.parametrize("max_points", [24, 133, 200, 600])
+def test_thinning_keeps_every_line_within_its_points_with_first_and_last(
+        hours, offset_hours, max_points):
     t0 = 1_700_000_000_000 - 1_700_000_000_000 % HOUR + offset_hours * HOUR
     line = [[t0 + i * HOUR, float(i)] for i in range(hours)]
     late = line[hours // 3:]  # a late joiner: same window, fewer points
-    step = service.series_step_ms(line[0][0], line[-1][0])
+    step = service.series_step_ms(line[0][0], line[-1][0], max_points)
     for points in (line, late):
         if not points:
             continue
         out = service.thin_series(points, step)
-        assert len(out) <= service.SERIES_MAX_POINTS
+        assert len(out) <= max_points
         assert out[0] == points[0] and out[-1] == points[-1]
         assert [p[0] for p in out] == sorted({p[0] for p in out})
-    if hours <= 198:
+    if hours <= max_points - 2:
         assert service.thin_series(line, step) == line, "short lines are not thinned"
+
+
+@pytest.mark.parametrize("agents, per_line", [(1, 500), (2, 333), (8, 111), (15, 62),
+                                              (40, 24), (41, 24), (80, 24)])
+def test_the_point_budget_is_shared_by_every_line(agents, per_line):
+    assert service.series_points_per_line(agents) == per_line
+    if per_line > service.SERIES_MIN_POINTS:
+        assert per_line * (agents + 1) <= service.SERIES_POINT_BUDGET
 
 
 def _record_hours(arena, hours, per_hour):
@@ -582,32 +690,103 @@ def _record_hours(arena, hours, per_hour):
     return start
 
 
+def _minute(ms):
+    from datetime import datetime, timezone
+
+    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+
+
+def _utc_days(first_ms, hours):
+    return sorted({store.iso(first_ms + h * HOUR)[:10] for h in range(hours)})
+
+
 def test_standings_with_series_give_thinned_curves_and_daily_pnl():
     arena = _war(starting_balance=1000)
     service.add_agent("war", "bull", "x")
     service.add_agent("war", "flat", "x")
     bull, flat = _agent("bull")["id"], _agent("flat")["id"]
-    first = _record_hours(arena, 300, lambda aid, h: 1000.0 + (h if aid == bull else
-                                                            0.0 if aid == flat else h / 2))
+    first = _record_hours(arena, 1000, lambda aid, h: 1000.0 + (h if aid == bull else
+                                                             0.0 if aid == flat else h / 2))
     plain = service.standings("war")
     assert "series" not in plain
     out = service.standings("war", include_series=True)
     series = out["series"]
     assert set(series["equity"]) == {"bull", "flat"}
-    assert series["step_hours"] == 2 and series["points_max"] == 200
-    for line in [*series["equity"].values(), series["benchmark"]]:
-        assert 2 < len(line) <= 200
-        assert line[0][0] == store.iso(first)
-    assert series["equity"]["bull"][-1] == [store.iso(first + 299 * HOUR), 1299.0]
-    assert series["benchmark"][-1][1] == 1149.5
+    # Three lines share 1,000 points: 333 each, so 1,000 hours go in 4-hour windows.
+    assert series["points_per_line_max"] == 333 and series["step_hours"] == 4
+    assert series["t0"] == _minute(first) and len(series["t0"]) == 17
+    lines = [*series["equity"].values(), series["benchmark"]]
+    for line in lines:
+        assert 2 < len(line) <= 333
+        assert line[0] == [0, 1000.0], "[hours after t0, equity]"
+        assert all(isinstance(h, int) for h, _ in line)
+    assert sum(len(line) for line in lines) <= service.SERIES_POINT_BUDGET
+    assert series["equity"]["bull"][-1] == [999, 1999.0], "the newest value is kept"
+    assert series["benchmark"][-1] == [999, 1499.5]
     assert series["benchmark_name"] == "BTCUSDT buy and hold"
+    assert series["days"] == _utc_days(first, 1000) and len(series["days"][0]) == 10
     days = series["daily_pnl"]["bull"]
-    assert sum(d["pnl"] for d in days) == pytest.approx(299.0)
-    assert days[0]["day"] == store.iso(first)[:10] and len(days[0]["day"]) == 10
-    assert all(d["pnl"] == 0 for d in series["daily_pnl"]["flat"])
-    assert sum(d["pnl"] for d in series["benchmark_daily_pnl"]) == pytest.approx(149.5)
-    assert "before AI cost" in series["note"] and "With series" in out["display_hint"]
+    assert len(days) == len(series["days"]) and sum(days) == pytest.approx(999.0)
+    assert all(p == 0 for p in series["daily_pnl"]["flat"])
+    assert sum(series["benchmark_daily_pnl"]) == pytest.approx(499.5)
+    assert "days_left_out" not in series and "add up to the total" in series["note"]
+    assert "before AI cost" in series["note"] and "hours after t0" in series["note"]
+    assert "With series" in out["display_hint"]
     assert out["leaderboard"] == plain["leaderboard"], "the rows are unchanged"
+
+
+def test_a_month_long_war_with_eight_agents_stays_small():
+    """Nine lines over 720 hours: the series must stay well inside what a
+    tool result can carry (it was over 80 KB with 200 points a line)."""
+    arena = _war()
+    for i in range(8):
+        service.add_agent("war", f"agent-{i}", "x")
+    first = _record_hours(arena, 30 * 24, lambda aid, h: round(
+        10_000 + (h * 37.13 + aid * 911.7) % 900 - 450.123, 4))
+    series = service.standings("war", include_series=True)["series"]
+    size = len(json.dumps(series))
+    assert size < 20_000, f"{size} bytes"
+    lines = [*series["equity"].values(), series["benchmark"]]
+    assert len(lines) == 9 and series["points_per_line_max"] == 1000 // 9
+    assert all(len(line) <= series["points_per_line_max"] for line in lines)
+    assert sum(len(line) for line in lines) <= service.SERIES_POINT_BUDGET
+    assert all(v == round(v, 2) for line in lines for _, v in line), "cents, not more"
+    assert series["days"] == _utc_days(first, 30 * 24)
+    assert all(len(pnl) == len(series["days"]) for pnl in series["daily_pnl"].values())
+
+
+def test_daily_pnl_keeps_the_last_60_days_and_says_what_was_left_out():
+    arena = _war(starting_balance=1000)
+    service.add_agent("war", "bot", "x")
+    first = _record_hours(arena, 90 * 24, lambda aid, h: 1000.0 + h)
+    series = service.standings("war", include_series=True)["series"]
+    every_day = _utc_days(first, 90 * 24)
+    assert series["days"] == every_day[-60:]
+    assert len(series["daily_pnl"]["bot"]) == 60 and len(series["benchmark_daily_pnl"]) == 60
+    assert series["days_left_out"] == len(every_day) - 60
+    assert "last 60" in series["note"] and "add up to the total" not in series["note"]
+    # The first day listed is that day's change, not all the days before it.
+    assert series["daily_pnl"]["bot"][0] == 24.0
+    assert len(series["equity"]["bot"]) <= series["points_per_line_max"]
+    assert series["equity"]["bot"][0] == [0, 1000.0], "the curve still starts at the start"
+
+
+def test_a_late_joiner_has_no_pnl_for_the_days_before_it_joined():
+    arena = _war(starting_balance=1000)
+    service.add_agent("war", "early", "x")
+    service.add_agent("war", "late", "x")
+    late = _agent("late")["id"]
+    first = _record_hours(arena, 72, lambda aid, h: 1000.0 + h)
+    with store._connect() as conn:
+        conn.execute("DELETE FROM equity WHERE agent_id = ? AND hour_ms < ?",
+                     (late, first + 50 * HOUR))
+    series = service.standings("war", include_series=True)["series"]
+    joined_day = store.iso(first + 50 * HOUR)[:10]
+    pnl = series["daily_pnl"]["late"]
+    assert len(pnl) == len(series["days"]) == len(series["daily_pnl"]["early"])
+    before = series["days"].index(joined_day)
+    assert pnl[:before] == [None] * before and None not in pnl[before:]
+    assert series["equity"]["late"][0] == [50, 1050.0], "its curve starts when it joined"
 
 
 def test_a_short_arena_series_is_every_hour():
@@ -615,7 +794,8 @@ def test_a_short_arena_series_is_every_hour():
     service.add_agent("war", "bot", "x")
     _record_hours(arena, 3, lambda aid, h: 10_000.0 + h)
     series = service.standings("war", include_series=True)["series"]
-    assert series["step_hours"] == 1 and len(series["equity"]["bot"]) == 3
+    assert series["step_hours"] == 1
+    assert series["equity"]["bot"] == [[0, 10_000.0], [1, 10_001.0], [2, 10_002.0]]
 
 
 def test_series_of_an_arena_with_nothing_recorded_are_empty():
@@ -624,6 +804,7 @@ def test_series_of_an_arena_with_nothing_recorded_are_empty():
     series = service.standings("war", include_series=True)["series"]
     assert series["equity"] == {"bot": []} and series["benchmark"] == []
     assert series["daily_pnl"] == {"bot": []} and series["step_hours"] == 1
+    assert series["days"] == [] and series["t0"] is None
 
 
 def test_the_standings_tool_passes_include_series():

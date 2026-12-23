@@ -3271,7 +3271,7 @@ async def arena_list() -> dict:
 @mcp.tool(annotations=ToolAnnotations(title="Arena Leaderboard", readOnlyHint=True, destructiveHint=False, openWorldHint=True))
 async def arena_standings(
     arena: Annotated[str, Field(description="The arena's name")],
-    include_series: Annotated[bool, Field(description="Also return each agent's hourly equity and BTC buy-and-hold (at most 200 points per line) and P&L per UTC day, to draw the race as a chart")] = False,
+    include_series: Annotated[bool, Field(description="Also return each agent's hourly equity and BTC buy-and-hold (about 1,000 points shared by all the lines, each [hours after t0, equity]) and P&L per UTC day for the last 60 days, to draw the race as a chart")] = False,
 ) -> dict:
     """The leaderboard: agents ranked by return after AI cost, against BTC.
 
@@ -3406,6 +3406,7 @@ async def arena_quickstart(
     starts_in_minutes: Annotated[float, Field(description="Delay before trading opens, 1-10080; every agent is entered before it")] = 10.0,
     max_total_drawdown_pct: Annotated[Optional[float], BeforeValidator(_not_yes_no), Field(description="Down this much from the starting balance: no new trades (default 25; 0 turns it off)")] = 25.0,
     title: Annotated[Optional[str], Field(description="Display title for the dashboard")] = None,
+    accept_cost: Annotated[bool, Field(description="Create it even when the projected spend of all Claude agents is over the daily cap (they then wait for 00:00 UTC once it is reached). Leave false to be refused first, with the projection")] = False,
 ) -> dict:
     """Start an AI trading war in one call: an arena, its Claude agents and free rule bots.
 
@@ -3413,18 +3414,21 @@ async def arena_quickstart(
     agent listed and fresh copies of the three rule bots before the start,
     so all race the same window against BTC buy-and-hold. Checks every
     template, model and effort first and creates nothing if any is wrong.
-    Default roster when agents is omitted: trend, breakout and rotation on
-    claude-opus-5-6 plus trend on claude-sonnet-5-6, all at medium effort
-    (all decide on 4h candles, chosen to fit the default $10 daily cap).
-    Returns the dashboard link, each agent's private link, the projected
-    $/day against the daily cap (an estimate at list prices) and warnings
-    when it is over the cap or the agent runner is off.
+    Also creates nothing when the projected $/day of every Claude agent
+    (this arena and the others) is over the daily cap, unless accept_cost
+    is true: the refusal carries the projection. Default roster when agents
+    is omitted: trend, breakout and rotation on claude-opus-5-6 plus trend
+    on claude-sonnet-5-6, all at medium effort (all decide on 4h candles,
+    chosen to fit the default $10 daily cap). Returns the dashboard link,
+    each agent's private link, the projected $/day against the daily cap
+    (an estimate at list prices) and warnings when it is over the cap or
+    the agent runner is off.
     """
     try:
         from tradingview_mcp.core.arena import service as svc
         return await asyncio.to_thread(
             svc.quickstart, name, days, starting_balance, agents, include_rule_bots,
-            starts_in_minutes, max_total_drawdown_pct, title)
+            starts_in_minutes, max_total_drawdown_pct, title, accept_cost)
     except Exception as e:
         return exception_to_envelope(e, context="arena_quickstart")
 
