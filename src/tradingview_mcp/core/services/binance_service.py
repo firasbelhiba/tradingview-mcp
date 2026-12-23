@@ -23,19 +23,41 @@ fallback so a blip serves the last good answer instead of failing, and the
 proxy opener the rest of the package already uses when a direct call is
 blocked.
 
+The cache is bounded. The server runs for weeks, and every settle of an open
+paper position used to add a new entry of up to 1,500 klines (about a
+megabyte) that nothing ever removed. Now an entry older than the stale window
+is dropped whenever one is added, and past a cap on entries or rows the least
+recently used go first. History pages (``endTime`` requests) are not cached
+at all: each is read once by a backtest and never again.
+
+Binance answers 429 when a client runs hot and 418 when it bans the IP for
+having ignored the 429s. Either one now stops every call from this module
+until the time its ``Retry-After`` header gives (a short default when it has
+none): the stale cache answers meanwhile, or the call fails at once. A call
+already waiting to retry checks again before it goes out, so none slips
+through. Calls also pause until the next minute when the used weight Binance
+reports gets close to its limit, so the 429 should not come at all; that
+pause only holds back calls that can make do with an older answer. A price
+to fill a paper trade at is never served stale (``stale_ok=False``): that
+pause does not hold it back, and while Binance refuses it fails, so the
+caller can try again.
+
 Environment:
   TRADINGVIEW_MCP_BINANCE_CACHE_TTL   default 60    (seconds, fresh cache)
   TRADINGVIEW_MCP_BINANCE_STALE_TTL   default 1800  (30 min, fallback cache)
   TRADINGVIEW_MCP_BINANCE_RETRIES     default 2
+  TRADINGVIEW_MCP_BINANCE_CACHE_ROWS  default 40000 (rows kept across entries)
 """
 from __future__ import annotations
 
 import json
 import os
 import random
+import sys
 import time
 import urllib.error
 import urllib.request
+from collections import OrderedDict
 from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -80,8 +102,14 @@ _DEFAULT_FUNDING_INTERVAL_H = 8.0
 # Interpretation thresholds live in positioning_service, which owns the
 # verdicts. This module only fetches.
 
-_cache: Dict[Tuple, Tuple[float, Any]] = {}
+# Insertion order doubles as recency: a hit moves its entry to the end, so the
+# front holds the least recently used and is what goes first past a cap.
+_cache: "OrderedDict[Tuple, Tuple[float, Any]]" = OrderedDict()
 _cache_lock = Lock()
+_CACHE_MAX_ENTRIES = 512
+# Rows stand in for size: one kline row costs about 750 bytes once parsed, so
+# the default 40,000 is roughly 30 MB at worst, on a container with 400 MiB.
+_CACHE_MAX_ROWS = 40_000
 
 
 def _ttl(name: str, default: str) -> float:
@@ -91,11 +119,30 @@ def _ttl(name: str, default: str) -> float:
         return float(default)
 
 
+def _max_rows() -> int:
+    try:
+        return max(1, int(os.environ.get("TRADINGVIEW_MCP_BINANCE_CACHE_ROWS",
+                                         _CACHE_MAX_ROWS)))
+    except ValueError:
+        return _CACHE_MAX_ROWS
+
+
+def _rows(value: Any) -> int:
+    """How many rows an answer holds: klines, symbols, tickers, book levels."""
+    if isinstance(value, (list, tuple)):
+        return max(1, len(value))
+    if isinstance(value, dict):
+        return max(1, sum(len(v) for v in value.values() if isinstance(v, list)))
+    return 1
+
+
 def _cache_get(key: Tuple, allow_stale: bool = False) -> Optional[Any]:
     fresh = _ttl("TRADINGVIEW_MCP_BINANCE_CACHE_TTL", "60")
     stale = _ttl("TRADINGVIEW_MCP_BINANCE_STALE_TTL", "1800")
     with _cache_lock:
         hit = _cache.get(key)
+        if hit is not None:
+            _cache.move_to_end(key)
     if not hit:
         return None
     ts, value = hit
@@ -108,29 +155,187 @@ def _cache_get(key: Tuple, allow_stale: bool = False) -> Optional[Any]:
 
 
 def _cache_put(key: Tuple, value: Any) -> None:
+    """Store an answer, then trim: first what is too old to be served even
+    stale, then the least recently used until both caps hold."""
+    now = time.time()
+    keep_for = max(_ttl("TRADINGVIEW_MCP_BINANCE_CACHE_TTL", "60"),
+                   _ttl("TRADINGVIEW_MCP_BINANCE_STALE_TTL", "1800"))
+    max_rows = _max_rows()
     with _cache_lock:
-        _cache[key] = (time.time(), value)
+        for old in [k for k, (ts, _) in _cache.items() if now - ts > keep_for]:
+            del _cache[old]
+        _cache[key] = (now, value)
+        _cache.move_to_end(key)
+        rows = sum(_rows(v) for _, v in _cache.values())
+        # The entry just stored always stays, even when it alone is over.
+        while len(_cache) > 1 and (len(_cache) > _CACHE_MAX_ENTRIES
+                                   or rows > max_rows):
+            _, (_, dropped) = _cache.popitem(last=False)
+            rows -= _rows(dropped)
 
 
 class BinanceUnavailable(RuntimeError):
-    """Binance could not be reached, or answered with an error status."""
+    """Binance could not be reached, or answered with an error status.
+
+    ``transient`` is True when trying again later may work: a pause, the
+    network, a 5xx. It is False when Binance refused the request itself
+    (a 4xx such as an unknown symbol)."""
+
+    def __init__(self, message: str, transient: bool = True):
+        super().__init__(message)
+        self.transient = transient
+
+
+def _is_transient(exc: Optional[BaseException]) -> bool:
+    """False only for a refusal of the request itself (4xx, not 418/429)."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return not (400 <= exc.code < 500 and exc.code not in (418, 429))
+    return True
+
+
+# ── Rate limits ───────────────────────────────────────────────────────────────
+# One pause for the whole module: Binance limits by IP, so after a 429 every
+# further call from this process makes it worse, whoever makes it.
+
+_block_lock = Lock()
+_blocked_until = 0.0          # Binance refused (429/418): no call goes out before this
+_block_reason = ""
+# Weight near the limit: until this, only calls that cannot use an older
+# answer go out (Binance has refused nothing yet).
+_soft_until = 0.0
+_soft_reason = ""
+_COOL_DOWN_S = {429: 60.0, 418: 120.0}   # when Retry-After is missing
+_MAX_COOL_DOWN_S = 3 * 86_400.0          # Binance bans last 2 minutes to 3 days
+_WEIGHT_LIMIT = {_BASE: 2400, _SPOT_BASE: 6000}   # request weight per minute
+_WEIGHT_PAUSE_AT = 0.9
+_last_weight: Dict[str, int] = {}
+
+
+def _say(line: str) -> None:
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    print(f"{stamp} [binance] {line}", file=sys.stderr, flush=True)
+
+
+def _block(seconds: float, reason: str, hard: bool = True) -> None:
+    """Pause calls to Binance for ``seconds``. ``hard``: Binance refused, so
+    nothing goes out. Not hard: only calls that may be served an older
+    answer wait."""
+    global _blocked_until, _block_reason, _soft_until, _soft_reason
+    seconds = max(1.0, min(float(seconds), _MAX_COOL_DOWN_S))
+    until = time.time() + seconds
+    with _block_lock:
+        if hard:
+            if until <= _blocked_until:
+                return
+            _blocked_until, _block_reason = until, reason
+        else:
+            if until <= max(_soft_until, _blocked_until):
+                return
+            _soft_until, _soft_reason = until, reason
+    _say(f"{reason}: no calls to Binance for {seconds:.0f} s" if hard else
+         f"{reason}: calls that can use an older answer wait {seconds:.0f} s")
+
+
+def _wait_for(stale_ok: bool) -> Tuple[float, str]:
+    """Seconds a call must wait before it may go out, and why; 0 if now.
+
+    A call that may not be served stale (a price to fill at, the order book)
+    waits only while Binance refuses; the weight pause does not hold it."""
+    now = time.time()
+    with _block_lock:
+        hard = _blocked_until - now
+        soft = (_soft_until - now) if stale_ok else 0.0
+        if hard <= 0 and soft <= 0:
+            return 0.0, ""
+        return max(hard, soft), (_block_reason if hard > 0 else _soft_reason)
+
+
+def blocked_for() -> float:
+    """Seconds left before every call to Binance is allowed again; 0 when
+    none waits."""
+    now = time.time()
+    with _block_lock:
+        return max(0.0, _blocked_until - now, _soft_until - now)
+
+
+def _retry_after(headers: Any, code: int) -> float:
+    raw = None
+    try:
+        raw = headers.get("Retry-After") if headers is not None else None
+    except Exception:  # noqa: BLE001 - a header we cannot read is a missing one
+        raw = None
+    try:
+        seconds = float(raw)
+    except (TypeError, ValueError):
+        seconds = 0.0
+    return seconds if seconds > 0 else _COOL_DOWN_S.get(code, 60.0)
+
+
+def _note_weight(base: str, resp: Any) -> None:
+    """Pause until the next minute when the weight used nears the limit."""
+    try:
+        used = int(resp.headers.get("X-MBX-USED-WEIGHT-1M"))
+    except Exception:  # noqa: BLE001 - absent or odd: nothing to act on
+        return
+    _last_weight[base] = used
+    limit = _WEIGHT_LIMIT.get(base)
+    if limit and used >= limit * _WEIGHT_PAUSE_AT:
+        # Not a refusal: answers that can be a little old come from the
+        # cache until the minute turns, which leaves the rest of the weight
+        # for prices that must be fresh.
+        _block(61.0 - time.time() % 60.0,
+               f"used weight {used} of {limit} this minute", hard=False)
+
+
+def cache_stats() -> Dict[str, Any]:
+    """What the cache and the rate limiter hold now, for a status report."""
+    with _cache_lock:
+        entries = len(_cache)
+        rows = sum(_rows(v) for _, v in _cache.values())
+    wait, reason = _wait_for(stale_ok=True)
+    return {
+        "entries": entries,
+        "rows": rows,
+        "max_entries": _CACHE_MAX_ENTRIES,
+        "max_rows": _max_rows(),
+        "paused_for_s": round(wait) if wait else 0,
+        "pause_reason": reason or None,
+        # True while Binance itself refuses: then even fresh prices fail.
+        "refused": _wait_for(stale_ok=False)[0] > 0,
+        "last_used_weight": dict(_last_weight),
+    }
 
 
 def _fetch(path: str, params: Optional[Dict[str, Any]] = None,
-           base: Optional[str] = None, stale_ok: bool = True) -> Any:
+           base: Optional[str] = None, stale_ok: bool = True,
+           cache: bool = True) -> Any:
     """GET a public endpoint, with cache, retries and a stale fallback.
 
     ``base`` selects the futures host (default) or the spot host; it is part
     of the cache key, so the same path on both books cannot collide.
+    ``cache=False`` neither reads nor stores the answer: for one-off reads,
+    like history pages, that would only crowd out what is read again.
+    ``stale_ok=False`` never serves an older answer, and is not held back
+    by the weight pause, only by a refusal from Binance (429/418).
     """
     base = base or _BASE
     query = "&".join(f"{k}={v}" for k, v in sorted((params or {}).items()))
     url = f"{base}{path}" + (f"?{query}" if query else "")
     key = ("binance", base, path, query)
 
-    cached = _cache_get(key)
-    if cached is not None:
-        return cached
+    if cache:
+        cached = _cache_get(key)
+        if cached is not None:
+            return cached
+
+    def stale_or(message: str, cause: Optional[BaseException] = None,
+                 transient: bool = True) -> Any:
+        # Serve the last good answer rather than failing outright: positioning
+        # from a few minutes ago still beats nothing.
+        stale = _cache_get(key, allow_stale=True) if (stale_ok and cache) else None
+        if stale is not None:
+            return stale
+        raise BinanceUnavailable(message, transient=transient) from cause
 
     try:
         retries = max(0, int(os.environ.get("TRADINGVIEW_MCP_BINANCE_RETRIES", "2")))
@@ -140,25 +345,36 @@ def _fetch(path: str, params: Optional[Dict[str, Any]] = None,
     last_exc: Optional[BaseException] = None
     for attempt in range(retries + 1):
         if attempt:
-            # Jittered backoff; Binance rate-limits by weight per minute and
-            # answers 429/418 when a client runs hot.
+            # Jittered backoff for blips. A 429 or 418 never gets here: it
+            # stops the loop and pauses the whole module instead.
             time.sleep(min(8.0, 1.0 * (2 ** (attempt - 1))) * (0.8 + 0.4 * random.random()))
         for opener in _openers():
+            # Checked before every request, not once: another call may have
+            # been refused while this one slept between retries.
+            wait, reason = _wait_for(stale_ok)
+            if wait:
+                return stale_or(f"{path}: calls to Binance are paused ({reason}); "
+                                f"they resume in {wait:.0f} s")
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": _UA})
                 with opener(req, timeout=_TIMEOUT) as resp:
                     payload = json.loads(resp.read().decode("utf-8"))
-                _cache_put(key, payload)
+                    _note_weight(base, resp)
+                if cache:
+                    _cache_put(key, payload)
                 return payload
+            except urllib.error.HTTPError as exc:
+                last_exc = exc
+                if exc.code in (418, 429):
+                    _block(_retry_after(exc.headers, exc.code), f"HTTP {exc.code}")
+                    return stale_or(f"{path}: Binance asked this server to slow "
+                                    f"down (HTTP {exc.code}); calls resume in "
+                                    f"{_wait_for(False)[0]:.0f} s", exc)
             except Exception as exc:  # noqa: BLE001 - retried below
                 last_exc = exc
 
-    # Serve the last good answer rather than failing outright: positioning
-    # from a few minutes ago still beats nothing.
-    stale = _cache_get(key, allow_stale=True) if stale_ok else None
-    if stale is not None:
-        return stale
-    raise BinanceUnavailable(f"{path} failed: {last_exc}") from last_exc
+    return stale_or(f"{path} failed: {last_exc}", last_exc,
+                    transient=_is_transient(last_exc))
 
 
 def _openers():
@@ -234,6 +450,24 @@ def kline_timeframes() -> List[str]:
     return sorted(set(_KLINE_INTERVAL))
 
 
+def _request_limit(limit: int) -> int:
+    """The ``limit`` to ask Binance for: the top of the limit's weight band.
+
+    Binance futures charges klines by band (under 100 bars: 1, under 500: 2,
+    up to 1000: 5, above: 10), so asking for the top of the band costs the
+    same weight. It also gives one cache key per band instead of one per bar
+    count: the paper-trading settler asks for one bar more each minute a
+    position stays open, and used to leave a new entry behind every pass.
+    """
+    if limit < 100:
+        return limit
+    if limit < 500:
+        return 499
+    if limit <= 1000:
+        return 1000
+    return _MAX_KLINES
+
+
 def spot_symbols() -> List[str]:
     """Every spot symbol currently TRADING on Binance."""
     key = ("binance", "spot-universe")
@@ -250,7 +484,8 @@ def spot_symbols() -> List[str]:
 
 
 def get_klines(symbol: str, timeframe: str = "4h", limit: int = 500,
-               market: str = "futures", end_ms: Optional[int] = None) -> List[dict]:
+               market: str = "futures", end_ms: Optional[int] = None,
+               stale_ok: bool = True) -> List[dict]:
     """Native OHLC candles for ``symbol``.
 
     Returns oldest-first dicts shaped like the rest of the package's candles
@@ -259,6 +494,9 @@ def get_klines(symbol: str, timeframe: str = "4h", limit: int = 500,
 
     The final candle is the one still forming — deliberate, since the scans
     want the current bar — and carries ``complete: False``.
+
+    ``stale_ok=False`` for a price to trade at: never an answer older than
+    the fresh cache (see ``_fetch``).
     """
     interval = kline_interval_for(timeframe)
     if not interval:
@@ -269,13 +507,19 @@ def get_klines(symbol: str, timeframe: str = "4h", limit: int = 500,
     base, path = (
         (_SPOT_BASE, "/api/v3/klines") if market == "spot" else (_BASE, "/fapi/v1/klines")
     )
+    limit = max(2, min(int(limit), _MAX_KLINES))
     params: Dict[str, Any] = {"symbol": symbol, "interval": interval,
-                              "limit": max(2, min(limit, _MAX_KLINES))}
+                              "limit": _request_limit(limit)}
     if end_ms is not None:
         params["endTime"] = int(end_ms)
-    raw = _fetch(path, params, base=base)
+    # A history page (endTime) is read once by a backtest: caching it only
+    # pushed out what is read again, at up to a megabyte a page.
+    raw = _fetch(path, params, base=base, cache=end_ms is None, stale_ok=stale_ok)
     if not isinstance(raw, list):
         raise BinanceUnavailable(f"unexpected klines payload for {symbol}")
+    # The request may have asked for more (see _request_limit); the newest
+    # ``limit`` bars are exactly what a request for ``limit`` would return.
+    raw = raw[-limit:]
 
     out: List[dict] = []
     for i, k in enumerate(raw):
@@ -365,8 +609,9 @@ def fetch_history(symbol: str, timeframe: str, bars: int,
 
 # ── Raw reads ─────────────────────────────────────────────────────────────────
 
-def get_premium_index(symbol: str) -> dict:
-    return _fetch("/fapi/v1/premiumIndex", {"symbol": symbol})
+def get_premium_index(symbol: str, stale_ok: bool = True) -> dict:
+    """Mark price and funding. ``stale_ok=False`` for a price to trade at."""
+    return _fetch("/fapi/v1/premiumIndex", {"symbol": symbol}, stale_ok=stale_ok)
 
 
 def get_open_interest(symbol: str) -> dict:

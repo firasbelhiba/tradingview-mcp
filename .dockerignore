@@ -41,3 +41,23 @@ tests/
 *.md
 !README.md
 LICENSE
+
+# Secrets and user data: never baked into an image. The Dockerfile copies the
+# whole build context, so a .env or a database left in the checkout would
+# otherwise ship inside :local and :previous. "**/" matches at any depth;
+# "data/" is the top-level folder only (src/.../core/data is code).
+**/.env
+**/.env.*
+!.env.example
+**/.envrc
+**/*.sqlite3
+**/*.sqlite3-*
+**/*.sqlite
+**/*.db
+data/
+backups/
+*.log.*
+
+# Local tooling
+.claude/
+.pytest_cache/
