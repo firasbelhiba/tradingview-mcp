@@ -483,3 +483,99 @@ def test_a_few_lucky_trades_are_not_called_skill():
     assert few["read"].startswith("ahead of holding BTC so far, but on 3 closed trade(s)")
     assert few["p_beats_buy_and_hold"] > 0.99, "the number is still reported"
     assert stats.edge(winner, bench, competitors=3, trades=12)["read"].startswith("strong")
+
+
+# ── Review fixes ──────────────────────────────────────────────────────────────
+
+def test_the_day_starts_at_the_last_value_before_midnight(monkeypatch):
+    _arena()
+    agent = _agent()
+    arena = store.get_arena("war")
+    now = store.now_ms()
+    midnight = now - now % 86_400_000
+    store.record_equity(arena["id"], agent["id"], midnight - 3_600_000, 10_000.0)
+    # Today's first hour is rewritten every tick: it follows the loss down.
+    store.record_equity(arena["id"], agent["id"], midnight + 60_000, 9_300.0)
+    assert rules.day_start_equity(agent, arena) == 10_000.0
+    monkeypatch.setattr(rules, "wallet_equity", lambda: 9_300.0)  # -7% today
+    assert agent_open(agent)["error"]["rule"] == "max_daily_loss"
+
+
+def test_a_stop_cannot_be_moved_past_the_risk_limit():
+    _arena()
+    agent = _agent()
+    opened = agent_open(agent, notional=4_000.0, stop_loss=98.0)  # 0.8% risk
+    pid = opened["opened"]["position_id"]
+    wide = as_space(agent["space"], svc.modify_trade, pid, stop_loss=1.0)
+    assert wide["error"]["rule"] == "max_risk", wide
+    assert wide["error"]["furthest_stop"] == pytest.approx(95.0, abs=0.01)
+    assert "error" not in as_space(agent["space"], svc.modify_trade, pid, stop_loss=96.0)
+    assert "error" not in as_space(agent["space"], svc.modify_trade, pid, stop_loss=99.0)
+
+
+def test_agent_space_names_never_collide():
+    _arena("a-b", days=3)
+    _arena("a", days=3)
+    one = service.add_agent("a-b", "c", "x")
+    two = service.add_agent("a", "b-c", "x")
+    assert "agent" in one and "agent" in two, (one, two)
+    _arena("december-war-26", days=3)
+    for name in ("trend-follower1", "trend-follower2"):
+        assert "agent" in service.add_agent("december-war-26", name, "x")
+    names = [a["space"] for a in store.list_agents(store.get_arena("december-war-26")["id"])]
+    assert len(set(names)) == 2 and all(len(n) <= 32 for n in names)
+
+
+def test_an_unknown_model_still_counts_against_the_budget():
+    from tradingview_mcp.core.arena import pricing
+
+    _arena()
+    out = service.add_agent("war", "odd", "x", model="claude-made-up-9")
+    assert "model_warning" in out
+    known = pricing.cost_usd("claude-opus-5-6", 1_000_000, 0)
+    assert pricing.cost_usd("claude-made-up-9", 1_000_000, 0) >= known > 0
+
+
+def test_a_zero_budget_means_no_claude_runs(monkeypatch):
+    from tradingview_mcp.core.arena import runner
+
+    monkeypatch.setenv("TRADINGVIEW_MCP_AGENT_DAILY_USD", "0")
+    assert runner.daily_budget_usd() == 0.0
+    assert runner.budget()["exhausted"] is True
+    monkeypatch.setenv("TRADINGVIEW_MCP_AGENT_DAILY_USD", "off")
+    assert runner.daily_budget_usd() is None
+
+
+def test_each_closed_trade_is_reported_once_even_if_stamped_early():
+    from tradingview_mcp.core.arena import runner
+
+    _arena()
+    agent = _agent()
+    pid = agent_open(agent)["opened"]["position_id"]
+    as_space(agent["space"], svc.close_trade, pid)
+    rows = as_space(agent["space"], wallet_store.list_positions, None)
+    closed = [p for p in rows if p["status"] != wallet_store.OPEN]
+    assert [p["id"] for p in runner.take_unseen(agent["id"], "brief", closed)] == [pid]
+    assert runner.take_unseen(agent["id"], "brief", closed) == []
+    assert len(runner.take_unseen(agent["id"], "telegram", closed)) == 1, "own list"
+
+
+def test_a_manual_run_waits_for_the_one_in_progress(monkeypatch):
+    from tradingview_mcp.core.arena import runner
+
+    _arena()
+    agent = _agent()
+    store.start_run(agent["id"], agent["model"])
+    monkeypatch.setattr(runner, "enabled", lambda: (True, ""))
+    out = service.run_agent_now("war", "bot")
+    assert "middle of a run" in out["error"]["message"]
+
+
+def test_the_final_values_are_recorded_once():
+    _arena(days=1)
+    arena = store.get_arena("war")
+    end = store.arena_end_ms(arena)
+    assert recorder._needs_ticking(arena, end + 60_000) is True
+    recorder.mark_final(arena, end + 60 * 60_000)
+    assert recorder._needs_ticking(arena, end + 120 * 60_000) is False
+    assert store.get_setting(f"final-late-{arena['id']}") == "60"

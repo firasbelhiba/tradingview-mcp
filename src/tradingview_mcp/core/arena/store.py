@@ -316,6 +316,18 @@ def dashboard_key() -> str:
     return row["value"]
 
 
+def get_setting(key: str) -> Optional[str]:
+    with _connect() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row else None
+
+
+def set_setting(key: str, value: str) -> None:
+    with _connect() as conn:
+        conn.execute("INSERT INTO settings (key, value) VALUES (?, ?) "
+                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
+
+
 # ── Runs ──────────────────────────────────────────────────────────────────────
 
 def start_run(agent_id: int, model: Optional[str]) -> int:

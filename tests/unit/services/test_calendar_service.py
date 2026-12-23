@@ -23,7 +23,7 @@ FEED = [
 @pytest.fixture(autouse=True)
 def _fresh(tmp_path, monkeypatch):
     monkeypatch.setenv("TRADINGVIEW_MCP_DATA_DIR", str(tmp_path))
-    cal._cache.update(at=0.0, events=None, errors=[])
+    cal._cache.update(at=0.0, events=None, errors=[], retry_at=0.0)
     calls = {"n": 0}
 
     def fake_get(url):
@@ -33,7 +33,7 @@ def _fresh(tmp_path, monkeypatch):
         return FEED
     monkeypatch.setattr(cal, "_get", fake_get)
     yield calls
-    cal._cache.update(at=0.0, events=None, errors=[])
+    cal._cache.update(at=0.0, events=None, errors=[], retry_at=0.0)
 
 
 def test_high_impact_usd_by_default_in_utc(_fresh):
@@ -52,7 +52,7 @@ def test_cached_for_an_hour_then_on_disk(_fresh):
     cal.upcoming(72, now=NOW)
     cal.upcoming(72, now=NOW + 600)
     assert _fresh["n"] == 2, "this week + next week, once"
-    cal._cache.update(at=0.0, events=None, errors=[])  # a restart
+    cal._cache.update(at=0.0, events=None, errors=[], retry_at=0.0)  # a restart
     cal.upcoming(72, now=NOW + 1200)
     assert _fresh["n"] == 2, "picked up from disk, not refetched"
 

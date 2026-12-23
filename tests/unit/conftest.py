@@ -12,6 +12,6 @@ def _no_live_calendar(monkeypatch):
         raise OSError("network disabled in unit tests")
 
     monkeypatch.setattr(calendar_service, "_get", offline)
-    calendar_service._cache.update(at=0.0, events=None, errors=[])
+    calendar_service._cache.update(at=0.0, events=None, errors=[], retry_at=0.0)
     yield
-    calendar_service._cache.update(at=0.0, events=None, errors=[])
+    calendar_service._cache.update(at=0.0, events=None, errors=[], retry_at=0.0)

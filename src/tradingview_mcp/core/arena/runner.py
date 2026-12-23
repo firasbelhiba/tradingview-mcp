@@ -92,10 +92,10 @@ def daily_budget_usd() -> Optional[float]:
     """Most to spend on agent runs per UTC day, all arenas together; None
     for no cap. TRADINGVIEW_MCP_AGENT_DAILY_USD, default 10."""
     raw = os.environ.get("TRADINGVIEW_MCP_AGENT_DAILY_USD", "10").strip().lower()
-    if raw in ("off", "none", "0", ""):
+    if raw in ("off", "none", "no", "unlimited"):
         return None
     try:
-        return max(0.01, float(raw))
+        return max(0.0, float(raw))  # 0 means no Claude runs at all
     except ValueError:
         return 10.0
 
@@ -143,6 +143,24 @@ def kickoff(run_number: int, brief: str = "") -> str:
     return f"It is {now}. This is run {run_number}." + (f"\n\n{brief}" if brief else "") + "\n\nBegin."
 
 
+def take_unseen(agent_id: int, purpose: str,
+                closed: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The closed positions not yet handed to ``purpose`` ("brief" or
+    "telegram"), marked as handed now. By id, not by time: a stop settled
+    after the fact is stamped with its bar's open, which can be earlier
+    than the run that finds it."""
+    key = f"seen-{purpose}-{agent_id}"
+    try:
+        seen = set(json.loads(store.get_setting(key) or "[]"))
+    except (TypeError, ValueError):
+        seen = set()
+    fresh = [p for p in closed if p["id"] not in seen]
+    if fresh:
+        seen.update(p["id"] for p in fresh)
+        store.set_setting(key, json.dumps(sorted(seen)[-2000:]))
+    return fresh
+
+
 def run_brief(agent: Dict[str, Any], since_ms: Optional[int]) -> str:
     """What changed in the agent's wallet since its last run, read in its own
     space: trades that closed (stops and targets that filled while it was
@@ -158,7 +176,8 @@ def run_brief(agent: Dict[str, Any], since_ms: Optional[int]) -> str:
     except Exception:  # noqa: BLE001 - the brief is best effort
         pass
     rows = paper_store.list_positions()
-    closed = [p for p in rows if since_ms and (p.get("closed_ms") or 0) >= since_ms]
+    closed = take_unseen(agent["id"], "brief",
+                         [p for p in rows if p["status"] != paper_store.OPEN])
     still = [p for p in rows if p["status"] == paper_store.OPEN]
     lines = []
     if closed:
@@ -366,11 +385,9 @@ def run_agent(agent: Dict[str, Any], arena: Dict[str, Any],
 
 # ── Telling the owner ─────────────────────────────────────────────────────────
 
-def _run_trades(space: str, since_ms: int,
-                closed_since_ms: Optional[int] = None) -> Dict[str, List[Dict[str, Any]]]:
-    """Opened during this run; closed since the previous run ended, so a stop
-    that filled between runs is reported too, once."""
-    closed_since_ms = since_ms if closed_since_ms is None else closed_since_ms
+def _run_trades(space: str, since_ms: int, agent_id: int) -> Dict[str, List[Dict[str, Any]]]:
+    """Opened during this run, and every close not reported yet (stops that
+    filled between runs included), each exactly once."""
 
     def read() -> Dict[str, List[Dict[str, Any]]]:
         from tradingview_mcp.core.services import paper_store
@@ -382,7 +399,8 @@ def _run_trades(space: str, since_ms: int,
         rows = paper_store.list_positions()
         return {
             "opened": [p for p in rows if p["opened_ms"] >= since_ms],
-            "closed": [p for p in rows if (p.get("closed_ms") or 0) >= closed_since_ms],
+            "closed": take_unseen(agent_id, "telegram",
+                                  [p for p in rows if p["status"] != paper_store.OPEN]),
         }
     return contextvars.Context().run(read)
 
@@ -429,10 +447,8 @@ def _tell_owner(agent: Dict[str, Any], arena: Dict[str, Any], run_id: int,
     runs = store.list_runs(agent["id"], 5)
     run = next((r for r in runs if r["id"] == run_id), None)
     since = run["started_ms"] if run else store.now_ms()
-    before = next((r for r in runs if r["id"] < run_id and r.get("finished_ms")), None)
     trades = ({"opened": [], "closed": []} if mode == "errors"
-              else _run_trades(agent["space"], since,
-                               before["finished_ms"] if before else since))
+              else _run_trades(agent["space"], since, agent["id"]))
     text = owner_message(agent, arena, trades, error)
     if text:
         def queue() -> None:
@@ -446,6 +462,14 @@ def _tell_owner(agent: Dict[str, Any], arena: Dict[str, Any], run_id: int,
 def _runs_today(agent_id: int, now_ms: int) -> int:
     day_start = now_ms - now_ms % 86_400_000
     return sum(1 for r in store.list_runs(agent_id, 500) if r["started_ms"] >= day_start)
+
+
+def running_now(agent_id: int, now_ms: Optional[int] = None) -> bool:
+    """A run started under an hour ago and not finished (older: crashed)."""
+    now_ms = now_ms if now_ms is not None else store.now_ms()
+    last = store.last_run(agent_id)
+    return bool(last and not last.get("finished_ms")
+                and now_ms - last["started_ms"] < 3_600_000)
 
 
 def due_agents(now_ms: Optional[int] = None) -> List[Tuple[Dict[str, Any], Dict[str, Any]]]:
@@ -465,9 +489,9 @@ def due_agents(now_ms: Optional[int] = None) -> List[Tuple[Dict[str, Any], Dict[
                 continue
             if broke and not rulebots.is_rule(agent.get("model")):
                 continue
-            last = store.last_run(agent["id"])
-            if last and not last.get("finished_ms") and now_ms - last["started_ms"] < 3_600_000:
+            if running_now(agent["id"], now_ms):
                 continue  # still running (or crashed under an hour ago)
+            last = store.last_run(agent["id"])
             if last and now_ms - last["started_ms"] < agent["every_minutes"] * 60_000:
                 continue
             if _runs_today(agent["id"], now_ms) >= cap:
@@ -494,8 +518,11 @@ def start() -> Optional[threading.Thread]:
         while True:
             try:
                 for agent, arena in due_agents():
-                    # Rule bots need no key; Claude agents need the switch.
-                    if on or rulebots.is_rule(agent.get("model")):
+                    rule = rulebots.is_rule(agent.get("model"))
+                    # Rule bots need no key; Claude agents need the switch,
+                    # and the budget is checked before each run, not once
+                    # per batch, so a batch cannot overshoot it.
+                    if rule or (on and not budget()["exhausted"]):
                         run_agent(agent, arena)
             except Exception as exc:  # noqa: BLE001
                 _note(f"scheduler: {type(exc).__name__}: {exc}")

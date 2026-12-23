@@ -94,12 +94,21 @@ def wallet_equity() -> Optional[float]:
 
 
 def day_start_equity(agent: Dict[str, Any], arena: Dict[str, Any]) -> float:
-    """Equity at the first record of today (UTC), else the starting balance."""
+    """Equity when today (UTC) began: the last value recorded before midnight.
+
+    An hour's row is rewritten on every tick during that hour, so today's
+    first row is not the open: it follows the price. The 23:00 row, last
+    written just before midnight, is. With no row before today (the arena
+    started today), the starting balance is the day's open."""
     now = store.now_ms()
     day_start = now - now % 86_400_000
+    before = None
     for row in store.equity_series(arena["id"], agent["id"]):
         if row["hour_ms"] >= day_start:
-            return float(row["equity"])
+            break
+        before = row
+    if before is not None:
+        return float(before["equity"])
     return float(arena["starting_balance"])
 
 
@@ -205,4 +214,37 @@ def check_open(symbol: str, side: str, notional: float, market: str,
                 risk_at_stop=round(risk, 2), max_risk=round(max_risk, 2),
                 max_notional_for_this_stop=round(allowed, 2),
             )
+    return None
+
+
+def check_modify(position: Dict[str, Any], new_stop: float, price: float) -> Optional[dict]:
+    """Refuse moving a stop further away than the arena's risk limit allows.
+
+    Tightening is always fine. Loosening is checked like a new trade, from
+    the current price: otherwise a trade opened at 1% risk could have its
+    stop moved to nearly zero and carry half the wallet."""
+    agent, arena = current()
+    if agent is None or arena is None:
+        return None
+    old = position.get("stop_loss")
+    long = position["side"] == "long"
+    if old is not None and ((long and new_stop >= old) or (not long and new_stop <= old)):
+        return None  # tighter, or the same
+    rules = {**store.DEFAULT_RULES, **(arena.get("rules") or {})}
+    equity = wallet_equity()
+    if not equity or equity <= 0 or not price:
+        return None
+    quantity = float(position["quantity"])
+    risk = quantity * abs(price - new_stop)
+    max_risk = equity * float(rules["max_risk_pct"]) / 100
+    if risk > max_risk * 1.0001:
+        furthest = price - max_risk / quantity if long else price + max_risk / quantity
+        return _refuse(
+            "max_risk",
+            f"A stop at {new_stop:g} would put {risk:,.2f} "
+            f"({risk / equity * 100:.1f}% of equity) at risk from the current "
+            f"price {price:g}; the arena allows {float(rules['max_risk_pct']):g}%. "
+            f"The furthest stop that fits is {furthest:g}.",
+            furthest_stop=round(furthest, 8),
+        )
     return None

@@ -118,11 +118,25 @@ def _needs_ticking(arena: Dict[str, Any], now_ms: int) -> bool:
     if state == "running":
         return True
     if state == "finished":
-        # One more tick after the end books the final hour, then it rests.
+        # One more tick after the end books the final hour, then it rests,
+        # even if the benchmark price could not be had (else every later
+        # tick would rewrite the end with post-end values).
+        if store.get_setting(f"final-{arena['id']}"):
+            return False
         end = store.arena_end_ms(arena) or now_ms
         last = store.equity_series(arena["id"], 0)
         return not last or last[-1]["at_ms"] < end
     return False
+
+
+def mark_final(arena: Dict[str, Any], at_ms: int) -> None:
+    """Note that the final values are in, and how late after the end they
+    were taken (the server may have been down at the end)."""
+    end = store.arena_end_ms(arena) or at_ms
+    store.set_setting(f"final-{arena['id']}", str(at_ms))
+    late = max(0, (at_ms - end) // 60_000)
+    if late > 15:
+        store.set_setting(f"final-late-{arena['id']}", str(late))
 
 
 def tick() -> Dict[str, int]:
@@ -137,6 +151,7 @@ def tick() -> Dict[str, int]:
             record_arena(arena, now)
             count += 1
             if store.arena_state(arena, now) == "finished":
+                mark_final(arena, now)
                 from tradingview_mcp.core.arena import service
                 service.queue_final_report(arena)
         except Exception as exc:  # noqa: BLE001

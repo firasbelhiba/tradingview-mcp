@@ -257,7 +257,7 @@ def test_a_run_is_priced_and_standings_net_it_out():
     out = runner.run_agent(agent, arena, client=FakeClaude(resp))
     expected = (10_000 * 4 + 2_000 * 20 + 100_000 * 0.20 + 8_000 * 4 * 1.25) / 1e6
     assert out["estimated_cost_usd"] == pytest.approx(expected)
-    assert pricing.cost_usd("unknown-model", 1, 1) is None
+    assert pricing.cost_usd("unknown-model", 1_000_000, 0) == pytest.approx(10.0), "highest list price"
 
     store.record_equity(arena["id"], agent["id"], store.now_ms(), 10_100)
     row = service.standings("war")["leaderboard"][0]

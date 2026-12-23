@@ -29,7 +29,8 @@ _STALE_OK_S = 86_400.0
 _IMPACT_RANK = {"Holiday": -1, "Low": 0, "Medium": 1, "High": 2}
 
 _lock = threading.Lock()
-_cache: Dict[str, Any] = {"at": 0.0, "events": None, "errors": []}
+_cache: Dict[str, Any] = {"at": 0.0, "events": None, "errors": [], "retry_at": 0.0}
+_BACKOFF_S = 300.0
 
 
 def _get(url: str) -> Optional[list]:
@@ -92,6 +93,12 @@ def events(now: Optional[float] = None) -> Dict[str, Any]:
             _load_disk()
         if _cache["events"] is not None and now - _cache["at"] < _FRESH_S:
             return {"events": _cache["events"], "stale": False, "errors": _cache["errors"]}
+        if now < _cache.get("retry_at", 0.0):
+            # The feed failed a moment ago: do not hammer it (it rate-limits).
+            if _cache["events"] is not None and now - _cache["at"] < _STALE_OK_S:
+                return {"events": _cache["events"], "stale": True, "errors": _cache["errors"]}
+            return {"events": None, "stale": False,
+                    "errors": _cache["errors"] or ["feed failed recently; retrying shortly"]}
         got: List[Dict[str, Any]] = []
         raws: list = []
         errors: List[str] = []
@@ -114,6 +121,8 @@ def events(now: Optional[float] = None) -> Dict[str, Any]:
             _cache.update(at=now, events=unique, errors=errors)
             _save_disk(raws, now)
             return {"events": unique, "stale": False, "errors": errors}
+        _cache["retry_at"] = now + _BACKOFF_S
+        _cache["errors"] = errors or ["no data"]
         if _cache["events"] is not None and now - _cache["at"] < _STALE_OK_S:
             return {"events": _cache["events"], "stale": True, "errors": errors}
         return {"events": None, "stale": False, "errors": errors or ["no data"]}
@@ -151,7 +160,8 @@ def upcoming(hours: float = 72, min_impact: str = "High",
         r = _row(e, now_dt)
         if lo <= r["in_hours"] <= hi:
             rows.append(r)
-    covered_to = max(e["at"] for e in got["events"]).isoformat(timespec="minutes")
+    covered_to = (max(e["at"] for e in got["events"]).isoformat(timespec="minutes")
+                  if got["events"] else None)
     nxt = next((r for r in rows if r["in_hours"] >= 0), None)
     return {
         "events": rows,

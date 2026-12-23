@@ -353,8 +353,11 @@ def position_size(symbol: str, entry: Optional[float], stop: float,
     max_lev = float(arena["max_leverage"]) if arena else float(wallet.get("max_leverage") or 1)
     leverage = max(1.0, min(float(leverage or 1.0), max_lev))
     margin = notional / leverage
-    if margin > float(wallet["cash"]):
-        notional, capped_by = float(wallet["cash"]) * leverage, "available cash"
+    # Opening needs the margin plus the entry fee in cash.
+    entry_fee = notional * fee_pct / 100
+    if margin + entry_fee > float(wallet["cash"]):
+        notional = float(wallet["cash"]) / (1 / leverage + fee_pct / 100) * 0.999
+        capped_by = "available cash (margin plus entry fee)"
         margin = notional / leverage
     notional = math.floor(notional * 100) / 100
 

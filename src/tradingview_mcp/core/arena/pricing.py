@@ -45,12 +45,18 @@ def prices(model: str) -> Optional[Tuple[float, float, float]]:
     return _PRICES.get(model)
 
 
+# A model missing from the table is priced at the highest list price here, so
+# the daily budget still counts it (over-counting is the safe side).
+_UNKNOWN = max(_PRICES.values(), key=lambda p: p[1])
+
+
+def is_known(model: str) -> bool:
+    return prices(model) is not None
+
+
 def cost_usd(model: str, input_tokens: int, output_tokens: int,
-             cache_read_tokens: int = 0, cache_write_tokens: int = 0) -> Optional[float]:
+             cache_read_tokens: int = 0, cache_write_tokens: int = 0) -> float:
     """``input_tokens`` is the uncached input only, as the API reports it."""
-    p = prices(model)
-    if p is None:
-        return None
-    inp, out, read = p
+    inp, out, read = prices(model) or _UNKNOWN
     return round((input_tokens * inp + output_tokens * out
                   + cache_read_tokens * read + cache_write_tokens * inp * 1.25) / 1e6, 6)

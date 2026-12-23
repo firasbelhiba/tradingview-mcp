@@ -74,7 +74,7 @@ def test_the_key_is_required():
     _war()
     key = store.dashboard_key()
     assert dashboard.key_ok(key) is True
-    assert dashboard.key_ok(key[:-1] + "x") is False
+    assert dashboard.key_ok(key[:-1] + ("y" if key[-1] == "x" else "x")) is False
     assert store.dashboard_key() == key, "made once, then stable"
 
 

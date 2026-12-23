@@ -752,6 +752,10 @@ def modify_trade(position_id: int, stop_loss: Optional[float] = None,
                 f"{'below' if side == px.LONG else 'above'} the current price "
                 f"({price}); {stop_loss} would fill immediately.",
             )
+        from tradingview_mcp.core.arena import rules as arena_rules
+        refused = arena_rules.check_modify(position, stop_loss, float(price))
+        if refused:
+            return refused
         updates["stop_loss"] = stop_loss
     if take_profit is not None:
         take_profit = float(take_profit)

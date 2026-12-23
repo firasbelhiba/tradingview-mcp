@@ -30,7 +30,22 @@ def _owner_only(action: str) -> Optional[dict]:
 
 
 def space_name(arena: str, agent: str) -> str:
-    return f"ar-{arena}-{agent}"[:32]
+    """The agent's space: readable when it fits and is free, else a hash.
+
+    "ar-<arena>-<agent>" can collide: truncation to 32 characters, and
+    hyphens ("a-b" + "c" and "a" + "b-c" are both "ar-a-b-c")."""
+    import hashlib
+
+    readable = f"ar-{arena}-{agent}"
+    taken = {e.get("name") for e in spaces.read_registry()["spaces"].values()}
+    if len(readable) <= 32 and readable not in taken:
+        return readable
+    digest = hashlib.sha1(f"{arena}/{agent}".encode()).hexdigest()
+    for n in range(10, 29):
+        candidate = f"ar-{digest[:n]}"
+        if candidate not in taken:
+            return candidate
+    raise ValueError("no free space name")
 
 
 def in_space(space: Optional[str], fn, *args, **kwargs):
@@ -181,9 +196,13 @@ def add_agent(arena: str, name: str, strategy: Optional[str] = None,
         every_minutes = 60
     every_minutes = max(5, min(every_minutes, 1440))
 
+    from tradingview_mcp.core.arena import pricing
+
+    model = (model or _DEFAULT_MODEL).strip()
+    unknown_model = not rulebots.is_rule(model) and not pricing.is_known(model)
     space = space_name(record["name"], name)
     key = spaces.add(space)
-    agent = store.add_agent(record["id"], name, space, model or _DEFAULT_MODEL,
+    agent = store.add_agent(record["id"], name, space, model,
                             strategy.strip(), every_minutes)
 
     # The wallet is made as the owner would make it, before the guards know
@@ -205,6 +224,10 @@ def add_agent(arena: str, name: str, strategy: Optional[str] = None,
             "server's base address (in place of /mcp) to connect a Claude to "
             "it. Treat it as a secret: whoever has it trades for this agent."
         ),
+        **({"model_warning": (
+            f"{model!r} is not in the price table: if it is not a real model "
+            "the runs will fail, and its cost is counted at the highest list "
+            "price so the daily budget still holds.")} if unknown_model else {}),
     }
 
 
@@ -223,6 +246,7 @@ def stop_arena(arena: str) -> dict:
     store.update_arena(record["id"], stopped_ms=stopped)
     final = store.get_arena(record["id"])
     recorder.record_arena(final, stopped)  # the final values, at the end
+    recorder.mark_final(final, stopped)
     queue_final_report(final)
     return {"stopped": describe_arena(final),
             "final": standings(final["name"]).get("leaderboard")}
@@ -254,6 +278,10 @@ def final_report(record: Dict[str, Any]) -> str:
         lines.append(f"Winner: {edge}.")
     if board.get("reliability"):
         lines.append(f"⚠️ {board['reliability']}")
+    late = store.get_setting(f"final-late-{record['id']}")
+    if late:
+        lines.append(f"⚠️ Final values were taken {late} minutes after the end "
+                     "(the server was not running at the end).")
     return "\n".join(lines)
 
 
@@ -373,6 +401,10 @@ def run_agent_now(arena: str, agent: str) -> Dict[str, Any]:
     if store.arena_state(record) != "running":
         return make_error(ErrorCode.INVALID_PARAMETER,
                           f"{arena} is {store.arena_state(record)}, not running")
+    if runner.running_now(found["id"]):
+        return make_error(ErrorCode.INVALID_PARAMETER,
+                          f"{agent} is in the middle of a run; try again when it ends.",
+                          retryable=True)
     spend = runner.budget()
     if spend["exhausted"] and not rule:
         return make_error(
