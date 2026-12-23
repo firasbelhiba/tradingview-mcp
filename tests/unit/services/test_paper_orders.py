@@ -261,11 +261,12 @@ def test_a_fill_beats_an_expiry_that_came_later(monkeypatch):
     _patch_funding(monkeypatch)
     orders.place_order("BTCUSDT", "long", 1000.0, 90.0, good_for_hours=1)
     oid = store.list_orders(store.PENDING)[0]["id"]
-    with store._connect() as conn:
-        conn.execute("UPDATE orders SET expires_ms = ? WHERE id = ?",
-                     (store.now_ms() - 1000, oid))
     ms = store.now_ms()
-    _patch_bars(monkeypatch, [_bar(95, 88, ms + 1)])
+    # Placed 10 minutes ago, expired a minute ago; reached 5 minutes ago.
+    with store._connect() as conn:
+        conn.execute("UPDATE orders SET placed_ms = ?, expires_ms = ? "
+                     "WHERE id = ?", (ms - 600_000, ms - 60_000, oid))
+    _patch_bars(monkeypatch, [_bar(95, 88, ms - 300_000)])
     status = svc.wallet_status()
     assert status["orders_resolved_this_check"][0]["outcome"] == "filled"
 
