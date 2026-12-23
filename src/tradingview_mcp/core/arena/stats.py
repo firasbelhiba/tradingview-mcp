@@ -198,14 +198,21 @@ def edge(agent_series: List[Dict[str, Any]], bench_series: List[Dict[str, Any]],
         read = "no evidence either way yet: could be luck"
     # A smooth curve from two or three trades resamples as a sure thing; it is
     # not. Hourly returns say little until there are enough decisions behind them.
-    if trades is not None and trades < MIN_EDGE_TRADES and read.startswith(("strong", "some")):
+    few = trades is not None and trades < MIN_EDGE_TRADES
+    if few and read.startswith(("strong", "some")):
         ahead = "ahead of" if "beats" in read else "behind"
         read = (f"{ahead} holding BTC so far, but on {trades} closed trade(s): "
                 f"too few to call it skill (needs {MIN_EDGE_TRADES})")
-    return {
+    out = {
         "hours": hours,
-        "p_beats_buy_and_hold": round(beats, 3) if beats is not None else None,
-        "p_sharpe_above_zero": round(psr, 3) if psr is not None else None,
+        # Withheld under the trade minimum: "beats BTC in 99% of resamples"
+        # next to three trades reads as a verdict it is not.
+        "p_beats_buy_and_hold": round(beats, 3) if beats is not None and not few else None,
+        "p_sharpe_above_zero": round(psr, 3) if psr is not None and not few else None,
         "bar_for_strong": round(strong, 4),
         "read": read,
     }
+    if few:
+        out["withheld"] = (f"the probabilities are shown from {MIN_EDGE_TRADES} "
+                           f"closed trades; {trades} so far")
+    return out

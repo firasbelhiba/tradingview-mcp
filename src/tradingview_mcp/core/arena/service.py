@@ -8,14 +8,25 @@ could change its rules or its rivals' balances.
 from __future__ import annotations
 
 import contextvars
-from typing import Any, Dict, List, Optional
+import os
+from typing import Any, Dict, List, Optional, Tuple
 
 from tradingview_mcp.core import spaces
 from tradingview_mcp.core.arena import stats, store
 from tradingview_mcp.core.errors import ErrorCode, make_error
 
 _DEFAULT_MODEL = "claude-opus-5-6"
-_ALLOWED_RULES = set(store.DEFAULT_RULES)
+# New arenas refuse new trades once an agent is this far below its start.
+DEFAULT_TOTAL_DRAWDOWN_PCT = 25.0
+_ALLOWED_RULES = set(store.DEFAULT_RULES) | {"max_total_drawdown_pct"}
+# An agent added this long after the start would race a shorter window, so
+# adding it needs force=True.
+LATE_JOIN_GRACE_MS = 3_600_000
+# The runner makes a pass every minute, but one pass can hold several runs
+# of a few minutes each; later than this and it is not running at all.
+RUNNER_STALE_MS = 30 * 60_000
+# Roughly when this process started: the arena modules load at startup.
+_STARTED_MS = store.now_ms()
 
 
 def _owner_only(action: str) -> Optional[dict]:
@@ -56,6 +67,42 @@ def in_space(space: Optional[str], fn, *args, **kwargs):
     return contextvars.Context().run(run)
 
 
+# ── Pause switches ────────────────────────────────────────────────────────────
+# Settings, not environment variables, so the owner can flip them from Claude
+# without a restart. The runner honours them; "1" is on, empty or missing off.
+
+def _setting(key: str) -> Optional[str]:
+    if not store.db_path().exists():
+        return None
+    try:
+        return store.get_setting(key)
+    except Exception:  # noqa: BLE001 - an unreadable switch reads as off
+        return None
+
+
+def paused_all() -> bool:
+    """Every Claude agent everywhere is paused (rule bots still run)."""
+    return _setting("paused-all") == "1"
+
+
+def arena_paused(arena_id: int) -> bool:
+    """Every agent of this arena is paused, rule bots included."""
+    return _setting(f"paused-arena-{arena_id}") == "1"
+
+
+def public_url() -> Optional[str]:
+    """The server's base address, if the owner set TRADINGVIEW_MCP_PUBLIC_URL
+    (e.g. https://mcp.example.com): the part before /mcp."""
+    raw = os.environ.get("TRADINGVIEW_MCP_PUBLIC_URL", "").strip().rstrip("/")
+    if raw.endswith("/mcp"):
+        raw = raw[:-4].rstrip("/")
+    if not raw:
+        return None
+    if not raw.startswith(("http://", "https://")):
+        raw = "https://" + raw
+    return raw
+
+
 # ── Create ────────────────────────────────────────────────────────────────────
 
 def create_arena(name: str, starting_balance: float = 10_000.0,
@@ -74,6 +121,10 @@ def create_arena(name: str, starting_balance: float = 10_000.0,
             "hyphens, starting with a letter or digit, e.g. 'dec-war'.",
             name=name,
         )
+    if name == "all":
+        return make_error(ErrorCode.INVALID_PARAMETER,
+                          "'all' is kept for arena_pause and arena_resume; pick "
+                          "another name.", name=name)
     if store.get_arena(name):
         return make_error(ErrorCode.INVALID_PARAMETER,
                           f"An arena called {name!r} already exists.", name=name)
@@ -100,12 +151,28 @@ def create_arena(name: str, starting_balance: float = 10_000.0,
                           "days must be about an hour (0.04) to 366, or omitted "
                           "for no end")
     merged = dict(store.DEFAULT_RULES)
+    merged.setdefault("max_total_drawdown_pct", DEFAULT_TOTAL_DRAWDOWN_PCT)
     for key, value in (rules or {}).items():
         if key not in _ALLOWED_RULES:
             return make_error(
                 ErrorCode.INVALID_PARAMETER,
                 f"Unknown rule {key!r}. Rules: {', '.join(sorted(_ALLOWED_RULES))}",
             )
+        if key == "max_total_drawdown_pct":
+            try:
+                if isinstance(value, bool):  # true would read as a 1% halt
+                    raise TypeError("a yes/no is not a percentage")
+                value = None if value in (None, "") else float(value)
+            except (TypeError, ValueError):
+                return make_error(ErrorCode.INVALID_PARAMETER,
+                                  "max_total_drawdown_pct must be a number: 1 to "
+                                  "100, or 0 to turn it off")
+            if value is not None and not (value == 0 or 1 <= value <= 100):
+                return make_error(ErrorCode.INVALID_PARAMETER,
+                                  "max_total_drawdown_pct must be 1 to 100, or 0 "
+                                  "to turn it off")
+            merged[key] = value or None  # 0 turns it off
+            continue
         merged[key] = bool(value) if key == "require_stop" else float(value)
 
     starts_ms = store.now_ms() + int(starts_in_minutes * 60_000)
@@ -121,23 +188,38 @@ def create_arena(name: str, starting_balance: float = 10_000.0,
 
 
 def dashboard_link() -> Dict[str, str]:
+    path = f"/arena/{store.dashboard_key()}"
+    base = public_url()
+    if base:
+        return {
+            "dashboard_url": base + path,
+            "dashboard_path": path,
+            "dashboard_note": (
+                "Open dashboard_url in a browser to watch every arena live. It "
+                "is a secret: whoever has it can see the arenas (not trade)."
+            ),
+        }
     return {
-        "dashboard_path": f"/arena/{store.dashboard_key()}",
+        "dashboard_path": path,
         "dashboard_note": (
             "Open the server's base address (the part before /mcp) followed "
             "by this path in a browser to watch every arena live. The key in "
-            "it is a secret: whoever has it can see the arenas (not trade)."
+            "it is a secret: whoever has it can see the arenas (not trade). "
+            "Setting TRADINGVIEW_MCP_PUBLIC_URL on the server gives a full "
+            "link here instead."
         ),
     }
 
 
 def add_agent(arena: str, name: str, strategy: Optional[str] = None,
               model: Optional[str] = None, every_minutes: Optional[int] = None,
-              template: Optional[str] = None) -> dict:
+              template: Optional[str] = None, force: bool = False) -> dict:
     """Enter an agent: a private space with one wallet at the arena's balance.
 
     ``template`` fills in the strategy (and the interval, unless given) from
-    a ready-made one; a strategy given as well is added to it.
+    a ready-made one; a strategy given as well is added to it. An arena that
+    started more than an hour ago takes a new agent only with ``force``: it
+    would race a shorter window than the others.
     """
     refused = _owner_only("add agents")
     if refused:
@@ -190,6 +272,19 @@ def add_agent(arena: str, name: str, strategy: Optional[str] = None,
         return make_error(ErrorCode.INVALID_PARAMETER,
                           "Give the agent a strategy: what it trades, when, "
                           "and how it manages risk.")
+    late_ms = store.now_ms() - int(record["starts_ms"])
+    if store.arena_state(record) == "running" and late_ms > LATE_JOIN_GRACE_MS \
+            and not force:
+        hours = late_ms / 3_600_000
+        return make_error(
+            ErrorCode.INVALID_PARAMETER,
+            f"Arena {record['name']!r} started {hours:.1f} hours ago. An agent "
+            "added now is compared with BTC from the moment it joins, but it "
+            "races a shorter window than the others, so its rank is not a "
+            "like-for-like comparison. Pass force=true to add it anyway, or "
+            "create a new arena and add every agent before it starts "
+            "(starts_in_minutes).",
+            retryable=False, needs_force=True, started_hours_ago=round(hours, 1))
     try:
         every_minutes = int(every_minutes)
     except (TypeError, ValueError):
@@ -199,11 +294,13 @@ def add_agent(arena: str, name: str, strategy: Optional[str] = None,
     from tradingview_mcp.core.arena import pricing
 
     model = (model or _DEFAULT_MODEL).strip()
-    unknown_model = not rulebots.is_rule(model) and not pricing.is_known(model)
+    rule = rulebots.is_rule(model)
+    unknown_model = not rule and not pricing.is_known(model)
     space = space_name(record["name"], name)
     key = spaces.add(space)
     agent = store.add_agent(record["id"], name, space, model,
                             strategy.strip(), every_minutes)
+    _remember_join_price(record, agent)
 
     # The wallet is made as the owner would make it, before the guards know
     # the space is an agent's: the rules forbid an agent from resetting.
@@ -216,19 +313,157 @@ def add_agent(arena: str, name: str, strategy: Optional[str] = None,
                                  note=f"arena {record['name']} / {name}")
     contextvars.Context().run(make_wallet)
 
-    return {
+    base = public_url()
+    out: Dict[str, Any] = {
         "agent": describe_agent(agent),
+        **({"agent_link": base + spaces.link_suffix(key)} if base else {}),
         "link_suffix": spaces.link_suffix(key),
         "link_note": (
-            "This link opens ONLY this agent's wallet. Append it to the "
-            "server's base address (in place of /mcp) to connect a Claude to "
-            "it. Treat it as a secret: whoever has it trades for this agent."
+            "This link opens ONLY this agent's wallet. "
+            + ("agent_link is the full address. " if base else
+               "Append it to the server's base address (in place of /mcp). ")
+            + "Connect a Claude to it to drive the agent yourself. Treat it "
+            "as a secret: whoever has it trades for this agent."
         ),
         **({"model_warning": (
             f"{model!r} is not in the price table: if it is not a real model "
             "the runs will fail, and its cost is counted at the highest list "
             "price so the daily budget still holds.")} if unknown_model else {}),
     }
+    blocked = _will_not_run(record, rule)
+    if blocked:
+        out["will_not_run"] = blocked
+    if not rule:
+        out["cost_estimate"] = cost_estimate(model, every_minutes)
+    late_hours = round(max(0, late_ms) / 3_600_000, 1)
+    if late_hours > 0 and store.arena_state(record) == "running":
+        out["joined_late_hours"] = late_hours
+        out["late_note"] = ("Its return and its comparison with BTC are both "
+                            "measured from now, when it joins.")
+    return out
+
+
+def _remember_join_price(record: Dict[str, Any], agent: Dict[str, Any]) -> None:
+    """Keep BTC's price when an agent joins a running arena, so its window
+    against buy-and-hold starts with it. Kept even before the recorder has
+    a start price (its first tick, or a feed that was down): the ratio to
+    that start price is only taken when the standings are read."""
+    if store.arena_state(record) != "running":
+        return
+    from tradingview_mcp.core.arena import recorder
+
+    try:
+        price = recorder._benchmark_price(record["benchmark"])
+        if price:
+            store.set_setting(f"join-price-{agent['id']}", repr(float(price)))
+    except Exception:  # noqa: BLE001 - the recorded hours are the fallback
+        pass
+
+
+def _will_not_run(record: Dict[str, Any], rule: bool) -> Optional[Dict[str, str]]:
+    """Why a newly added agent would sit idle, and how to change that."""
+    if arena_paused(record["id"]):
+        return {"reason": f"arena {record['name']!r} is paused",
+                "to_turn_on": f"arena_resume with arena={record['name']!r}"}
+    if rule:
+        return None
+    from tradingview_mcp.core.arena import runner
+
+    on, why = runner.enabled()
+    if not on:
+        return {
+            "reason": f"the agent runner is off: {why}",
+            "to_turn_on": "On the server, set TRADINGVIEW_MCP_AGENTS=on and "
+                          "ANTHROPIC_API_KEY, then restart it.",
+            "meanwhile": "Rule bots (model rule:ema-trend, rule:rsi-dip, "
+                         "rule:breakout) run for free. Or connect a Claude to "
+                         "this agent's link and drive it yourself.",
+        }
+    if paused_all():
+        return {"reason": "Claude agents are paused everywhere",
+                "to_turn_on": "arena_resume with arena='all'"}
+    return None
+
+
+# ── Cost preview ──────────────────────────────────────────────────────────────
+
+# A guess at one run until real runs exist: about ten model calls over the
+# cached tool list and a growing conversation.
+_ASSUMED_RUN_TOKENS = {"input_tokens": 2_000, "output_tokens": 8_000,
+                       "cache_read_tokens": 300_000, "cache_write_tokens": 45_000}
+
+
+def _run_price(model: str) -> Tuple[float, int]:
+    """Estimated USD per run of ``model``, and how many past runs it is the
+    average of (0: list prices and an assumed run)."""
+    costs: List[float] = []
+    if store.db_path().exists():
+        for arena in store.list_arenas():
+            for agent in store.list_agents(arena["id"]):
+                for run in store.list_runs(agent["id"], 50):
+                    if run.get("model") == model and run.get("finished_ms") \
+                            and run.get("cost_usd"):
+                        costs.append(float(run["cost_usd"]))
+    if len(costs) >= 3:
+        return sum(costs) / len(costs), len(costs)
+    from tradingview_mcp.core.arena import pricing
+
+    return pricing.cost_usd(model, **_ASSUMED_RUN_TOKENS), 0
+
+
+def _runs_per_day(every_minutes: int) -> float:
+    from tradingview_mcp.core.arena import runner
+
+    cap = runner._int_env("TRADINGVIEW_MCP_AGENT_DAILY_RUNS", 48, 1, 1440)
+    return min(1440 / max(5, int(every_minutes or 60)), float(cap))
+
+
+def cost_estimate(model: str, every_minutes: int) -> Dict[str, Any]:
+    """What a Claude agent would cost a day, and whether every Claude agent
+    together fits the shared daily cap. An estimate, labelled as one."""
+    from tradingview_mcp.core.arena import rulebots, runner
+
+    prices: Dict[str, Tuple[float, int]] = {}
+
+    def price(m: str) -> Tuple[float, int]:
+        if m not in prices:
+            prices[m] = _run_price(m)
+        return prices[m]
+
+    per_run, measured = price(model)
+    per_day = per_run * _runs_per_day(every_minutes)
+    total = 0.0
+    if store.db_path().exists():
+        for arena in store.list_arenas():
+            if store.arena_state(arena) == "finished":
+                continue
+            for agent in store.list_agents(arena["id"], include_retired=False):
+                m = agent.get("model") or _DEFAULT_MODEL
+                if not rulebots.is_rule(m):
+                    total += price(m)[0] * _runs_per_day(agent["every_minutes"])
+    cap = runner.daily_budget_usd()
+    fits = cap is None or total <= cap
+    out: Dict[str, Any] = {
+        "model": model,
+        "runs_per_day": round(_runs_per_day(every_minutes), 1),
+        "usd_per_run": round(per_run, 3),
+        "usd_per_day": round(per_day, 2),
+        "all_claude_agents_usd_per_day": round(total, 2),
+        "daily_cap_usd": cap,
+        "fits_daily_cap": fits,
+        "basis": (f"Estimate: the average of {measured} past runs of this model."
+                  if measured else
+                  "Estimate: list prices and an assumed run of about ten model "
+                  "calls. No runs of this model yet, so it is a guess."),
+    }
+    if not fits:
+        out["warning"] = (
+            f"Together the Claude agents would spend about ${total:.2f} a day, "
+            f"over the ${cap:.2f} daily cap. Once the cap is reached every "
+            "Claude agent waits until 00:00 UTC. Run this one less often "
+            "(every_minutes) or on a cheaper model (claude-sonnet-5-6, "
+            "claude-haiku-5-5).")
+    return out
 
 
 def stop_arena(arena: str) -> dict:
@@ -266,16 +501,34 @@ def final_report(record: Dict[str, Any]) -> str:
     for r in rows[:8]:
         after = (f", {r['return_after_ai_cost_pct']:+.2f}% after ${r['ai_cost_usd']:.2f} of AI"
                  if r.get("ai_cost_usd") else "")
-        lines.append(f"{r['rank']}. {r['agent']} {r['return_pct']:+.2f}%{after} · "
-                     f"{r['trades']} trades · max drawdown {r['max_drawdown_pct']:.1f}%")
+        place = f"{r['rank']}." if r.get("rank") else "–"
+        late = (f" · joined {r['joined_late_hours']:g} h late"
+                if (r.get("joined_late_hours") or 0) >= 1 else "")
+        lines.append(f"{place} {r['agent']} {r['return_pct']:+.2f}%{after} · "
+                     f"{r['trades']} trades · max drawdown {r['max_drawdown_pct']:.1f}%{late}")
+    ranked = [r for r in rows if r.get("rank")]
     if hold is not None:
         lines.append(f"BTC buy & hold {hold:+.2f}%")
-        net = [r for r in rows if r.get("return_after_ai_cost_pct", r["return_pct"]) > hold]
-        lines.append(f"{len(net)} of {len(rows)} beat holding BTC after AI cost."
-                     if net else "Nobody beat holding BTC after AI cost.")
-    edge = (rows[0].get("edge") or {}).get("read")
+        # Each ranked agent against BTC over its own window (a late joiner's
+        # is shorter). One that never ran or traded beat nothing: it sat out.
+        net = [r for r in ranked if r.get("vs_buy_and_hold_after_ai_cost_pct",
+                                           r["return_pct"] - hold) > 0]
+        if not ranked:
+            lines.append("No agent ran or traded, so none is compared with BTC.")
+        else:
+            lines.append(f"{len(net)} of {len(ranked)} ranked agents beat holding "
+                         "BTC after AI cost." if net
+                         else "Nobody beat holding BTC after AI cost.")
+    idle = len(rows) - len(ranked)
+    if idle == 1:
+        lines.append("1 Claude agent never ran or traded and is not ranked.")
+    elif idle:
+        lines.append(f"{idle} Claude agents never ran or traded and are not ranked.")
+    winner = next((r for r in rows if r.get("rank") == 1), None)
+    edge = winner and ((winner.get("edge_after_ai_cost") or winner.get("edge") or {})
+                       .get("read"))
     if edge:
-        lines.append(f"Winner: {edge}.")
+        lines.append(f"Winner after AI cost: {winner['agent']}, {edge}.")
     if board.get("reliability"):
         lines.append(f"⚠️ {board['reliability']}")
     late = store.get_setting(f"final-late-{record['id']}")
@@ -313,9 +566,66 @@ def retire_agent(arena: str, agent: str) -> dict:
                     "nothing new and is no longer run."}
 
 
+def _set_pause(arena: str, on: bool) -> dict:
+    action = "pause arenas" if on else "resume arenas"
+    refused = _owner_only(action)
+    if refused:
+        return refused
+    target = (arena or "").strip().lower()
+    value = "1" if on else ""
+    if target == "all":
+        store.set_setting("paused-all", value)
+        return {
+            ("paused" if on else "resumed"): "every Claude agent, in every arena",
+            "note": ("The runner starts no Claude agent until arena_resume "
+                     "with arena='all'. Rule bots keep running (they cost "
+                     "nothing). Open positions keep their stops and targets."
+                     if on else
+                     "Claude agents run again on their schedules. A pause "
+                     "set on one arena stays until that arena is resumed."),
+            "as_of": store.iso(store.now_ms()),
+        }
+    record = store.get_arena(target) if store.db_path().exists() else None
+    if not record:
+        return make_error(ErrorCode.RECORD_NOT_FOUND,
+                          f"No arena {arena!r}. Give an arena's name, or 'all' "
+                          "for every Claude agent.", retryable=False)
+    store.set_setting(f"paused-arena-{record['id']}", value)
+    agents = [a["name"] for a in store.list_agents(record["id"], include_retired=False)]
+    out = {
+        ("paused" if on else "resumed"): record["name"],
+        "agents": agents,
+        "note": ("The runner starts none of its agents, rule bots included, "
+                 "until arena_resume. Open positions keep their stops and "
+                 "targets, and equity is still recorded every hour."
+                 if on else "Its agents run again on their schedules."),
+        "as_of": store.iso(store.now_ms()),
+    }
+    if not on and paused_all():
+        out["still_paused"] = ("Claude agents are still paused everywhere; "
+                               "arena_resume with arena='all' lifts that.")
+    if store.arena_state(record) == "finished":
+        out["note"] = f"Arena {record['name']!r} is over, so nothing runs in it anyway."
+    return out
+
+
+def pause(arena: str) -> dict:
+    """Stop the runner starting agents: one arena's (rule bots included), or
+    with ``arena="all"`` every Claude agent's. Reversible with resume()."""
+    return _set_pause(arena, True)
+
+
+def resume(arena: str) -> dict:
+    return _set_pause(arena, False)
+
+
 # ── Read ──────────────────────────────────────────────────────────────────────
 
 def describe_arena(arena: Dict[str, Any]) -> Dict[str, Any]:
+    stored = arena.get("rules") or {}
+    rules = {**store.DEFAULT_RULES, **stored}
+    # Off unless the arena itself has it: arenas made before it existed.
+    rules["max_total_drawdown_pct"] = stored.get("max_total_drawdown_pct")
     return {
         "name": arena["name"],
         "title": arena.get("title"),
@@ -326,8 +636,9 @@ def describe_arena(arena: Dict[str, Any]) -> Dict[str, Any]:
         "currency": arena["currency"],
         "fee_pct_per_side": arena["fee_pct"],
         "max_leverage": arena["max_leverage"],
-        "rules": {**store.DEFAULT_RULES, **(arena.get("rules") or {})},
+        "rules": rules,
         "benchmark": f"{arena['benchmark']} buy and hold",
+        "paused": arena_paused(arena["id"]) if "id" in arena else False,
     }
 
 
@@ -337,6 +648,7 @@ def describe_agent(agent: Dict[str, Any]) -> Dict[str, Any]:
         "model": agent.get("model"),
         "strategy": agent.get("strategy"),
         "runs_every_minutes": agent.get("every_minutes"),
+        "joined_at": store.iso(agent.get("created_ms")),
         "retired": bool(agent.get("retired_ms")),
     }
 
@@ -371,7 +683,8 @@ def list_arenas() -> dict:
         from tradingview_mcp.core.arena import runner
         on, why = runner.enabled()
         out["agent_runner"] = {"on": on, "reason": None if on else why,
-                               "budget": runner.budget()}
+                               "budget": runner.budget(),
+                               "claude_agents_paused": paused_all()}
     return out
 
 
@@ -441,10 +754,11 @@ _EDGE_CACHE: Dict[tuple, Dict[str, Any]] = {}
 
 
 def _edge_cached(arena_id: int, agent_id: int, series: list, bench: list,
-                 competitors: int, trades: Optional[int] = None) -> Dict[str, Any]:
+                 competitors: int, trades: Optional[int] = None,
+                 kind: str = "raw") -> Dict[str, Any]:
     """The bootstrap is the slow part of the standings; its inputs change only
     when a new hour is recorded (or the current one is rewritten)."""
-    key = (arena_id, agent_id, competitors, trades, len(series), len(bench),
+    key = (kind, arena_id, agent_id, competitors, trades, len(series), len(bench),
            series[-1]["equity"] if series else None,
            bench[-1]["equity"] if bench else None)
     hit = _EDGE_CACHE.get(key)
@@ -456,16 +770,165 @@ def _edge_cached(arena_id: int, agent_id: int, series: list, bench: list,
     return hit
 
 
+def _join_baseline(record: Dict[str, Any], agent: Dict[str, Any],
+                   bench: List[Dict[str, Any]]) -> float:
+    """BTC buy-and-hold's equity when this agent joined: the start of the
+    window its own return is compared over. An agent entered before the
+    start shares the arena's window."""
+    start = float(record["starting_balance"])
+    joined = int(agent.get("created_ms") or 0)
+    if joined <= int(record["starts_ms"]):
+        return start
+    try:
+        price = float(_setting(f"join-price-{agent['id']}") or 0)
+    except ValueError:
+        price = 0.0
+    if price > 0 and record.get("benchmark_start"):
+        return start * price / float(record["benchmark_start"])
+    # No price kept at the join: the last benchmark value recorded before it.
+    before = [r for r in bench if r["at_ms"] <= joined]
+    if before:
+        return float(before[-1]["equity"])
+    if price <= 0 and joined - int(record["starts_ms"]) > LATE_JOIN_GRACE_MS:
+        # A late joiner with no price at its join and nothing recorded before
+        # it (the feed was down): the first value recorded after it, not
+        # BTC's whole move since the arena started.
+        after = [r for r in bench if r["at_ms"] > joined]
+        if after:
+            return float(after[0]["equity"])
+    return start
+
+
+def _after_cost_series(series: List[Dict[str, Any]],
+                       runs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Hourly equity less the AI cost of every run started by that hour."""
+    costs = sorted((int(r["started_ms"]), float(r.get("cost_usd") or 0.0)) for r in runs)
+    out, spent, i = [], 0.0, 0
+    for row in series:
+        while i < len(costs) and costs[i][0] <= row["at_ms"]:
+            spent += costs[i][1]
+            i += 1
+        out.append({**row, "equity": float(row["equity"]) - spent})
+    return out
+
+
+def _short_error(error: str) -> str:
+    line = " ".join(str(error).split())
+    return line if len(line) <= 80 else line[:77] + "..."
+
+
+def agent_status(agent: Dict[str, Any], record: Dict[str, Any], runs: int,
+                 last: Optional[Dict[str, Any]],
+                 runner_state: Optional[Dict[str, Any]] = None,
+                 active: bool = False, owner: bool = True) -> str:
+    """What the agent is doing now, in a word or two, so an idle Claude
+    agent is not mistaken for one that chose to sit out.
+
+    ``active``: its wallet has traded or moved. With no runner runs, that is
+    someone driving it through its link, so it is running whatever the
+    runner's switch. ``owner``: only the owner reads a failing run's error
+    text (it can name an auth or billing problem); other links see
+    "failing"."""
+    from tradingview_mcp.core.arena import rulebots
+
+    rule = rulebots.is_rule(agent.get("model"))
+    if agent.get("retired_ms"):
+        return "retired"
+    state = store.arena_state(record)
+    if state == "finished":
+        return "idle: arena over"
+    if state == "upcoming":
+        return "idle: not started"
+    if arena_paused(record["id"]) or (not rule and paused_all()):
+        return "paused"
+    if runs == 0:
+        if active:  # driven by hand through its link: the runner plays no part
+            return "running"
+        return _runner_idle(rule, runner_state) or "never run"
+    idle = _runner_idle(rule, runner_state)
+    if idle:
+        return idle
+    if last:
+        if last.get("error"):
+            return ("failing: " + _short_error(last["error"])) if owner else "failing"
+        if not last.get("finished_ms") and store.now_ms() - last["started_ms"] >= 3_600_000:
+            return "failing: last run never finished"
+    return "running"
+
+
+def _runner_idle(rule: bool, runner_state: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Why the runner would not run a Claude agent now, if it would not."""
+    if rule:
+        return None
+    if runner_state is None:
+        from tradingview_mcp.core.arena import runner
+
+        on, _ = runner.enabled()
+        runner_state = {"on": on, "exhausted": runner.budget()["exhausted"]}
+    if not runner_state["on"]:
+        return "idle: runner off"
+    if runner_state["exhausted"]:
+        return "idle: budget spent"
+    return None
+
+
+def heartbeat_state(now_ms: Optional[int] = None) -> Dict[str, Any]:
+    """When the recorder and the runner last made a pass, and whether either
+    is late. Late only matters while an arena runs, and not in the first
+    minutes after a restart, before either loop has had its first turn."""
+    from tradingview_mcp.core.arena import recorder
+
+    now = now_ms if now_ms is not None else store.now_ms()
+    exists = store.db_path().exists()
+    running = exists and any(store.arena_state(a, now) == "running"
+                             for a in store.list_arenas())
+    limits = {"recorder": int(3 * recorder.tick_minutes() * 60_000),
+              "runner": RUNNER_STALE_MS}
+    out: Dict[str, Any] = {}
+    for kind, limit in limits.items():
+        try:
+            at = int(float(_setting(f"heartbeat-{kind}") or 0)) or None
+        except ValueError:
+            at = None
+        age = None if at is None else max(0, now - at)
+        late = (running and now - _STARTED_MS > limit
+                and (age is None or age > limit))
+        out[kind] = {"at": store.iso(at), "age_seconds": None if age is None else age // 1000,
+                     "late_after_seconds": limit // 1000, "stale": late}
+    out["arena_running"] = running
+    return out
+
+
+def _heartbeats_block() -> Dict[str, Any]:
+    beats = heartbeat_state()
+    stale = [k for k in ("recorder", "runner") if beats[k]["stale"]]
+    out: Dict[str, Any] = {"recorder": beats["recorder"]["at"],
+                           "runner": beats["runner"]["at"], "stale": bool(stale)}
+    if stale:
+        out["note"] = (" and ".join(stale).capitalize() + " has not made a pass "
+                       "for longer than it should: "
+                       + ("the numbers here may be old." if "recorder" in stale
+                          else "agents are not being run."))
+    return out
+
+
 def standings(arena: str) -> dict:
-    """The leaderboard: every agent ranked by return, with what it cost."""
+    """The leaderboard: every agent ranked by return after AI cost, each
+    against BTC over its own window, with what it cost and what it is doing."""
     record = store.get_arena((arena or "").strip().lower()) if store.db_path().exists() else None
     if not record:
         return make_error(ErrorCode.RECORD_NOT_FOUND, f"No arena {arena!r}.",
                           retryable=False)
+    from tradingview_mcp.core.arena import rulebots, runner
+
+    on, _ = runner.enabled()
+    runner_state = {"on": on, "exhausted": runner.budget()["exhausted"]}
+    owner = spaces.CURRENT.get() is None
     start = float(record["starting_balance"])
     rows = []
     agents = store.list_agents(record["id"])
     bench = store.equity_series(record["id"], 0)
+    bench_equity = float(bench[-1]["equity"]) if bench else start
     for agent in agents:
         series = store.equity_series(record["id"], agent["id"])
         values = [float(r["equity"]) for r in series]
@@ -475,14 +938,34 @@ def standings(arena: str) -> dict:
         last = store.last_run(agent["id"])
         spend = store.run_cost(agent["id"])
         pnl = equity - start
+        rule = rulebots.is_rule(agent.get("model"))
+        return_pct = stats.total_return_pct(start, equity) or 0.0
+        after_pct = (pnl - spend["cost_usd"]) / start * 100
+        joined_bench = _join_baseline(record, agent, bench)
+        bench_pct = stats.total_return_pct(joined_bench, bench_equity) or 0.0
+        late_ms = max(0, int(agent.get("created_ms") or 0) - int(record["starts_ms"]))
+        edge = _edge_cached(record["id"], agent["id"], series, bench, len(agents),
+                            trades["trades"])
+        if spend["cost_usd"] > 0:
+            costed = _after_cost_series(series, store.list_runs(agent["id"], 100_000))
+            edge_after = _edge_cached(record["id"], agent["id"], costed, bench,
+                                      len(agents), trades["trades"], kind="after-cost")
+        else:
+            edge_after = edge
+        open_count = series[-1]["open_count"] if series else 0
+        # A wallet that traded or moved is in the race even with no runner
+        # runs: someone drives it through its link.
+        active = trades["trades"] > 0 or (open_count or 0) > 0 or abs(equity - start) >= 0.01
         rows.append({
             "agent": agent["name"],
             "model": agent.get("model"),
+            "status": agent_status(agent, record, spend["runs"], last, runner_state,
+                                   active=active, owner=owner),
             "equity": round(equity, 2),
-            "return_pct": round(stats.total_return_pct(start, equity) or 0.0, 2),
+            "return_pct": round(return_pct, 2),
             "max_drawdown_pct": round(stats.max_drawdown_pct([start, *values]), 2),
             "sharpe": (round(s, 2) if (s := stats.sharpe(values)) is not None else None),
-            "open_positions": series[-1]["open_count"] if series else 0,
+            "open_positions": open_count,
             **{k: trades[k] for k in ("trades", "win_rate_pct", "profit_factor",
                                       "fees_paid", "best", "worst")},
             "last_run_at": store.iso(last["started_ms"]) if last else None,
@@ -490,26 +973,47 @@ def standings(arena: str) -> dict:
             "ai_cost_usd": round(spend["cost_usd"], 2),
             # What the strategy made after paying for the model that ran it.
             "pnl_after_ai_cost": round(pnl - spend["cost_usd"], 2),
-            "return_after_ai_cost_pct": round((pnl - spend["cost_usd"]) / start * 100, 2),
+            "return_after_ai_cost_pct": round(after_pct, 2),
+            "joined_at": store.iso(agent.get("created_ms")),
+            "joined_late_hours": round(late_ms / 3_600_000, 1),
+            # BTC buy and hold over this agent's own window, from when it joined.
+            "benchmark_return_pct": round(bench_pct, 2),
+            "vs_buy_and_hold_pct": round(return_pct - bench_pct, 2),
+            "vs_buy_and_hold_after_ai_cost_pct": round(after_pct - bench_pct, 2),
             "retired": bool(agent.get("retired_ms")),
-            "edge": _edge_cached(record["id"], agent["id"], series, bench, len(agents),
-                                 trades["trades"]),
+            "edge": edge,
+            "edge_after_ai_cost": edge_after,
+            "_rankable": rule or spend["runs"] > 0 or active,
         })
-    rows.sort(key=lambda r: (-r["return_pct"], r["max_drawdown_pct"]))
-    for rank, row in enumerate(rows, 1):
+    # A Claude agent that neither ran nor traded has no result to rank, only
+    # a balance.
+    ranked = sorted((r for r in rows if r["_rankable"]),
+                    key=lambda r: (-r["return_after_ai_cost_pct"], r["max_drawdown_pct"],
+                                   -r["return_pct"]))
+    unranked = sorted((r for r in rows if not r["_rankable"]),
+                      key=lambda r: -r["return_pct"])
+    for rank, row in enumerate(ranked, 1):
         row["rank"] = rank
-
-    bench_equity = float(bench[-1]["equity"]) if bench else start
-    bench_return = stats.total_return_pct(start, bench_equity) or 0.0
+    for row in unranked:
+        row["rank"] = None
+    rows = ranked + unranked
     for row in rows:
-        row["vs_buy_and_hold_pct"] = round(row["return_pct"] - bench_return, 2)
+        del row["_rankable"]
 
+    bench_return = stats.total_return_pct(start, bench_equity) or 0.0
     hours = len(bench) or max((len(store.equity_series(record["id"], a["id"]))
                                for a in store.list_agents(record["id"])), default=0)
     total_trades = sum(r["trades"] for r in rows)
     return {
         "arena": describe_arena(record),
         "leaderboard": rows,
+        "ranking": (
+            "Ranked by return after AI cost (rule bots cost nothing). A Claude "
+            "agent that has neither run nor traded has no rank; one driven "
+            "through its link is ranked. vs_buy_and_hold_pct compares each "
+            "agent with holding BTC from the moment it joined."
+        ),
+        "heartbeats": _heartbeats_block(),
         "benchmarks": {
             "buy_and_hold": {
                 "symbol": record["benchmark"],
@@ -531,8 +1035,9 @@ def standings(arena: str) -> dict:
         "as_of": store.iso(store.now_ms()),
         "display_hint": (
             "If the person is looking at this, draw the leaderboard as a "
-            "table with the buy-and-hold and do-nothing rows included, and "
-            "say plainly whether anyone beats simply holding BTC."
+            "table with the buy-and-hold and do-nothing rows included, show "
+            "each agent's status, and say plainly whether anyone beats simply "
+            "holding BTC after AI cost. If heartbeats.stale, say so first."
         ),
     }
 
@@ -571,6 +1076,8 @@ def trades(arena: str, agent: Optional[str] = None, limit: int = 50) -> dict:
                 "opened_ms": p["opened_ms"],
                 "closed_at": p.get("closed_at"),
                 "reasoning": p.get("note"),
+                **{k: p[k] for k in ("initial_stop", "close_note")
+                   if p.get(k) is not None},
             })
     out.sort(key=lambda t: t["opened_ms"], reverse=True)
     limit = max(1, min(int(limit or 50), 500))
@@ -603,8 +1110,126 @@ def my_standing() -> dict:
         "agents_in_arena": len(board.get("leaderboard", [])),
         "buy_and_hold_return_pct": board["benchmarks"]["buy_and_hold"]["return_pct"],
         "how_to_win": (
-            "Rank is by return; the board also shows drawdown and whether you "
-            "beat holding BTC. Every trade needs a stop and is capped by the "
-            "rules above; a refused trade says which rule and what would fit."
+            "Rank is by return after the cost of the model calls that run you "
+            "(rule bots cost nothing); the board also shows drawdown and "
+            "whether you beat holding BTC since you joined. Every trade needs "
+            "a stop and is capped by the rules above; a refused trade says "
+            "which rule and what would fit."
+        ),
+    }
+
+
+# ── One agent, in detail ──────────────────────────────────────────────────────
+
+def _open_book() -> Dict[str, Any]:
+    """Open positions (at live marks where a price can be had) and resting
+    orders of the wallet of the space this runs in."""
+    from tradingview_mcp.core.services import paper_pricing as px
+    from tradingview_mcp.core.services import paper_store
+
+    paper_store.select_wallet(None)
+    if not paper_store.db_path(None).exists():
+        return {"positions": [], "orders": [], "price_errors": []}
+    positions, errors = [], []
+    for p in paper_store.list_positions(paper_store.OPEN):
+        item = {
+            "position_id": p["id"], "symbol": p["symbol"], "side": p["side"],
+            "market": p["market"], "notional": round(p["notional"], 2),
+            "leverage": p["leverage"], "entry_price": p["entry_price"],
+            "stop_loss": p["stop_loss"], "take_profit": p["take_profit"],
+            "opened_at": p["opened_at"], "reasoning": p.get("note"),
+            **({"initial_stop": p["initial_stop"]} if p.get("initial_stop") is not None else {}),
+        }
+        try:
+            mark, _ = px.mark_price(p["symbol"], p["market"])
+            item["mark"] = mark
+            item["unrealised_pnl"] = round(px.position_pnl(
+                p["side"], p["entry_price"], mark, p["quantity"]), 2)
+        except Exception as exc:  # noqa: BLE001 - shown, not raised
+            errors.append(f"{p['symbol']}: no live price ({type(exc).__name__})")
+        positions.append(item)
+    orders = [{"order_id": o["id"], "symbol": o["symbol"], "side": o["side"],
+               "notional": round(o["notional"], 2), "limit_price": o["limit_price"],
+               "stop_loss": o["stop_loss"], "take_profit": o["take_profit"],
+               "placed_at": o["placed_at"], "reasoning": o.get("note")}
+              for o in paper_store.list_orders(paper_store.PENDING)]
+    return {"positions": positions, "orders": orders, "price_errors": errors}
+
+
+def _journal_summary(agent: Dict[str, Any]) -> Dict[str, Any]:
+    """The agent's latest plan, its latest thesis per coin and its last
+    lessons, read in its own space."""
+    from tradingview_mcp.core.arena import journal
+
+    try:
+        notes = in_space(agent["space"], journal.read, 200).get("notes", [])
+    except Exception:  # noqa: BLE001 - a journal must never break the answer
+        return {"notes": 0, "plan": None, "theses": [], "lessons": []}
+    plan, theses, lessons = None, {}, []
+    for n in notes:  # oldest first, so later notes win
+        brief = {"at": n.get("at"), "symbol": n.get("symbol"),
+                 "text": str(n.get("text") or "")[:600]}
+        if n.get("kind") == "plan":
+            plan = brief
+        elif n.get("kind") == "thesis":
+            theses[n.get("symbol") or "general"] = brief
+        elif n.get("kind") == "lesson":
+            lessons.append(brief)
+    return {"notes": len(notes), "plan": plan,
+            "theses": sorted(theses.values(), key=lambda t: t["at"] or "",
+                             reverse=True)[:5],
+            "lessons": lessons[-3:][::-1]}
+
+
+def agent_detail(arena: str, agent: str) -> dict:
+    """One agent for the owner: what it is doing, its last runs and their
+    errors, its open positions, what it wrote in its journal, its numbers."""
+    refused = _owner_only("look inside an arena agent")
+    if refused:
+        return refused
+    record = store.get_arena((arena or "").strip().lower()) if store.db_path().exists() else None
+    if not record:
+        return make_error(ErrorCode.RECORD_NOT_FOUND, f"No arena {arena!r}.",
+                          retryable=False)
+    found = store.agent_by_name(record["id"], (agent or "").strip().lower())
+    if not found:
+        names = ", ".join(a["name"] for a in store.list_agents(record["id"])) or "none yet"
+        return make_error(ErrorCode.RECORD_NOT_FOUND,
+                          f"No agent {agent!r} in arena {record['name']!r}. "
+                          f"Agents: {names}.", retryable=False)
+    board = standings(record["name"])
+    row = next((r for r in board.get("leaderboard", [])
+                if r["agent"] == found["name"]), {})
+    runs = [{
+        "started_at": store.iso(r["started_ms"]),
+        "seconds": (round((r["finished_ms"] - r["started_ms"]) / 1000)
+                    if r.get("finished_ms") else None),
+        "model": r.get("model"),
+        "tool_calls": r.get("tool_calls"),
+        "tokens": (r.get("input_tokens") or 0) + (r.get("output_tokens") or 0),
+        "cost_usd": r.get("cost_usd"),
+        "summary": (r.get("summary") or None) and str(r["summary"])[:600],
+        "error": r.get("error"),
+    } for r in store.list_runs(found["id"], 10)]
+    book = in_space(found["space"], _open_book)
+    return {
+        "arena": record["name"],
+        "agent": describe_agent(found),
+        "status": row.get("status"),
+        "standing": row,
+        "runs_total": row.get("runs", len(runs)),
+        "recent_runs": runs,
+        "failed_runs_shown": sum(1 for r in runs if r["error"]),
+        "open_positions": book["positions"],
+        "resting_orders": book["orders"],
+        "price_errors": book["price_errors"],
+        "recent_trades": trades(record["name"], found["name"], 10).get("trades", []),
+        "journal": _journal_summary(found),
+        "heartbeats": board.get("heartbeats"),
+        "as_of": store.iso(store.now_ms()),
+        "display_hint": (
+            "If the person is looking at this, draw one card: the status line, "
+            "the recent runs as a timeline with errors in red, the latest plan "
+            "and theses, and the open positions. Show price_errors if any."
         ),
     }

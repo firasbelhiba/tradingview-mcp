@@ -39,6 +39,8 @@ _STATEFUL_TOOLS = {
     "arena_retire_agent": "stops an agent opening trades (owner only)",
     "journal_write": "appends a note to this link's own journal",
     "arena_run_agent": "runs an agent once, which may trade its paper wallet (owner only)",
+    "arena_pause": "writes a pause switch the agent runner honours (owner only)",
+    "arena_resume": "clears a pause switch (owner only)",
 }
 
 

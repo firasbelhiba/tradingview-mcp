@@ -5,7 +5,8 @@ Two tools that answer questions the other 72 cannot:
 
   * ``get_started`` looks at the real state of this installation — is there a
     wallet, are there alerts, is the Marketaux key set, does the data layer
-    answer — and returns an ordered list of next steps. Not a feature tour: a
+    answer, and for the owner is an arena running and can its Claude agents
+    run — and returns an ordered list of next steps. Not a feature tour: a
     feature list is what a README is for, and whoever needs this is precisely
     the person who did not read one.
   * ``alert_schedule_recipe`` closes the gap that makes alerts disappointing.
@@ -20,7 +21,7 @@ missing.
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 _MARKETAUX_TOOLS = ("market_sentiment", "financial_news", "combined_analysis")
 
@@ -68,12 +69,87 @@ def _data_layer_state() -> Dict[str, Any]:
         return {"working": False, "reason": str(exc)[:120]}
 
 
+def _arena_state() -> Optional[Dict[str, Any]]:
+    """For the owner only: arenas, agents, whether Claude agents can run,
+    and the dashboard address. None on a friend's or an agent's link."""
+    from tradingview_mcp.core import spaces
+
+    if spaces.CURRENT.get() is not None:
+        return None
+    from tradingview_mcp.core.arena import rulebots, runner, service, store
+
+    on, why = runner.enabled()
+    state: Dict[str, Any] = {"arenas": 0, "running": [], "agents_running": 0,
+                             "claude_agents_running": 0,
+                             "agent_runner": {"on": on, "reason": None if on else why}}
+    if not store.db_path().exists():
+        return state
+    arenas = store.list_arenas()
+    running = [a for a in arenas if store.arena_state(a) == "running"]
+    agents = [ag for a in running
+              for ag in store.list_agents(a["id"], include_retired=False)]
+    state.update({
+        "arenas": len(arenas),
+        "running": [a["name"] for a in running],
+        "agents_running": len(agents),
+        "claude_agents_running": sum(1 for ag in agents
+                                     if not rulebots.is_rule(ag.get("model"))),
+    })
+    if arenas:
+        state.update(service.dashboard_link())
+    return state
+
+
+def _arena_steps(arena: Dict[str, Any]) -> List[Dict[str, str]]:
+    steps: List[Dict[str, str]] = []
+    if not arena["arenas"]:
+        steps.append({
+            "step": "Optional: start an AI trading arena",
+            "why": "Claude agents and free rule bots each trade their own paper "
+                   "wallet under the same rules, and the server scores them "
+                   "every hour against simply holding BTC, after AI cost.",
+            "do": "Ask for the arena templates, create an arena with "
+                  "arena_create (starts_in_minutes leaves time to add every "
+                  "agent before the start), then add agents with "
+                  "arena_add_agent: a template for a Claude agent, or model "
+                  "rule:ema-trend for a free rule bot."
+                  + ("" if arena["agent_runner"]["on"] else
+                     " Claude agents run only once TRADINGVIEW_MCP_AGENTS=on and "
+                     "ANTHROPIC_API_KEY are set on the server; rule bots need "
+                     "neither."),
+        })
+        return steps
+    if arena["running"]:
+        where = arena.get("dashboard_url") or (
+            "the server's base address followed by dashboard_path")
+        steps.append({
+            "step": "Watch the arena",
+            "why": f"{', '.join(arena['running'])} running with "
+                   f"{arena['agents_running']} agent(s).",
+            "do": f"Open the dashboard ({where}) or ask who is winning.",
+        })
+    if arena["claude_agents_running"] and not arena["agent_runner"]["on"]:
+        steps.append({
+            "step": "Claude agents are switched off",
+            "why": f"{arena['claude_agents_running']} Claude agent(s) are entered "
+                   f"but never run ({arena['agent_runner']['reason']}); rule "
+                   "bots still trade.",
+            "do": "On the server set TRADINGVIEW_MCP_AGENTS=on and "
+                  "ANTHROPIC_API_KEY, then restart it. Or retire them.",
+        })
+    return steps
+
+
 def get_started() -> dict:
     """What to do next, based on what this installation actually has."""
     wallet = _wallet_state()
     alerts = _alert_state()
     data = _data_layer_state()
     marketaux = bool(os.environ.get("MARKETAUX_API_TOKEN"))
+    try:
+        arena = _arena_state()
+    except Exception:  # noqa: BLE001 - an unreadable arena never blocks onboarding
+        arena = None
 
     steps: List[Dict[str, str]] = []
 
@@ -129,6 +205,9 @@ def get_started() -> dict:
                   "scheduled task.",
         })
 
+    if arena is not None:
+        steps.extend(_arena_steps(arena))
+
     if not marketaux:
         steps.append({
             "step": "Optional: news sentiment needs a free key",
@@ -139,20 +218,27 @@ def get_started() -> dict:
                   "MARKETAUX_API_TOKEN, or ignore this and use fear_greed.",
         })
 
+    state: Dict[str, Any] = {
+        "paper_wallet": wallet,
+        "alerts": alerts,
+        "market_data": data,
+        "marketaux_key_set": marketaux,
+    }
+    try_asking = [
+        "what's the market doing?",
+        "where is the crowd most exposed right now?",
+        "give me a trade plan for BTC on the 4h",
+        "how is my paper wallet?",
+    ]
+    if arena is not None:
+        state["arena"] = arena
+        try_asking.append("who is winning the arena?" if arena["arenas"] else
+                          "start an arena with two Claude agents and the free "
+                          "rule bots")
     return {
-        "state": {
-            "paper_wallet": wallet,
-            "alerts": alerts,
-            "market_data": data,
-            "marketaux_key_set": marketaux,
-        },
+        "state": state,
         "next_steps": steps,
-        "try_asking": [
-            "what's the market doing?",
-            "where is the crowd most exposed right now?",
-            "give me a trade plan for BTC on the 4h",
-            "how is my paper wallet?",
-        ],
+        "try_asking": try_asking,
         "note": (
             "Every tool here is read-only against the market: nothing places "
             "an order, and the wallet is a simulation."

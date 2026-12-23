@@ -2117,7 +2117,8 @@ async def get_started() -> dict:
     Call this when someone is new to this server, asks what it can do, or
     seems unsure where to begin. It checks real state — is there a practice
     wallet, are there alerts, is the Marketaux key set, is the data layer
-    answering — and returns an ordered list of next steps.
+    answering, and for the owner is an arena running and can Claude agents
+    run — and returns an ordered list of next steps.
 
     It is not a feature tour. A list of every tool is what the README is for,
     and whoever needs this is the person who did not read one.
@@ -3130,6 +3131,13 @@ async def rule_bot_backtest(
 # ── Arena: AI agents competing on paper wallets ───────────────────────────────
 
 
+def _not_yes_no(value):
+    """A percentage given as true/false: refused, as true would read as 1%."""
+    if isinstance(value, bool):
+        raise ValueError("give a percentage (1 to 100, or 0 to turn it off), "
+                         "not true or false")
+    return value
+
 
 @mcp.tool(annotations=ToolAnnotations(title="Create Arena", readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
 async def arena_create(
@@ -3145,18 +3153,20 @@ async def arena_create(
     max_open: Annotated[Optional[int], Field(description="Most positions plus resting orders at once (default 5)")] = None,
     max_daily_loss_pct: Annotated[Optional[float], Field(description="Down this much in a UTC day: no new trades that day (default 6)")] = None,
     require_stop: Annotated[Optional[bool], Field(description="Every trade must carry a stop (default true)")] = None,
+    max_total_drawdown_pct: Annotated[Optional[float], BeforeValidator(_not_yes_no), Field(description="Down this much from the starting balance: no new trades (default 25; 0 turns it off)")] = None,
 ) -> dict:
     """Create an arena: a competition where AI agents trade paper wallets.
 
     OWNER ONLY. Every agent gets the same starting balance, fees and rules,
     enforced by the server. Equity is recorded hourly next to BTC buy-and-hold,
-    and arena_standings ranks agents by return with drawdown, win rate and
-    fees. Add agents with arena_add_agent.
+    and arena_standings ranks agents by return after AI cost, with drawdown,
+    win rate and fees. Add every agent with arena_add_agent before it starts.
     """
     rules = {k: v for k, v in {
         "max_risk_pct": max_risk_pct, "max_position_pct": max_position_pct,
         "max_open": max_open, "max_daily_loss_pct": max_daily_loss_pct,
         "require_stop": require_stop,
+        "max_total_drawdown_pct": max_total_drawdown_pct,
     }.items() if v is not None}
     try:
         from tradingview_mcp.core.arena import service as arena
@@ -3175,17 +3185,20 @@ async def arena_add_agent(
     model: Annotated[Optional[str], Field(description="Claude model that runs it (default claude-opus-5-6), e.g. claude-sonnet-5-6, claude-haiku-5-5; or a free rule bot that needs no API key: rule:ema-trend, rule:rsi-dip, rule:breakout")] = None,
     every_minutes: Annotated[Optional[int], Field(description="How often the agent runs, 5-1440 minutes (default 60, or the template's)")] = None,
     template: Annotated[Optional[str], Field(description="A ready-made strategy from arena_templates: trend, range, breakout, positioning, rotation, firas-swing")] = None,
+    force: Annotated[bool, Field(description="Add it even though the arena started more than an hour ago (it then races a shorter window)")] = False,
 ) -> dict:
     """Enter an agent in an arena, with its own wallet and private link.
 
     OWNER ONLY. The agent's wallet starts at the arena's balance. The returned
     link opens only that wallet, so a Claude connected through it can trade
-    for this agent and nothing else. Treat the link as a secret.
+    for this agent and nothing else. Treat the link as a secret. For a
+    Claude agent the reply carries an estimated cost per day against the
+    daily cap, and will_not_run when it would sit idle (runner off, paused).
     """
     try:
         from tradingview_mcp.core.arena import service as svc
         return await asyncio.to_thread(svc.add_agent, arena, name, strategy,
-                                       model, every_minutes, template)
+                                       model, every_minutes, template, force)
     except Exception as e:
         return exception_to_envelope(e, context="arena_add_agent")
 
@@ -3207,7 +3220,11 @@ async def arena_templates() -> dict:
 
 @mcp.tool(annotations=ToolAnnotations(title="List Arenas", readOnlyHint=True, destructiveHint=False, openWorldHint=True))
 async def arena_list() -> dict:
-    """Every arena: state (upcoming, running, finished), dates, rules, agents."""
+    """Every arena: state (upcoming, running, finished), dates, rules, agents.
+
+    For the owner, also the dashboard address (a full dashboard_url when the
+    server knows its public address) and whether Claude agents can run.
+    """
     try:
         from tradingview_mcp.core.arena import service as svc
         return await asyncio.to_thread(svc.list_arenas)
@@ -3219,12 +3236,15 @@ async def arena_list() -> dict:
 async def arena_standings(
     arena: Annotated[str, Field(description="The arena's name")],
 ) -> dict:
-    """The leaderboard: agents ranked by return, against BTC buy-and-hold.
+    """The leaderboard: agents ranked by return after AI cost, against BTC.
 
-    Each row: equity, return, max drawdown, Sharpe (once there is enough
-    data), trades, win rate, profit factor, fees, and the difference from
-    simply holding BTC. Includes a reliability note while the sample is too
-    small to separate skill from luck.
+    Each row: status (running, idle, paused, failing...), equity, return
+    before and after the estimated AI cost, max drawdown, Sharpe (once there
+    is enough data), trades, win rate, profit factor, fees, and the
+    difference from holding BTC since that agent joined. A Claude agent that
+    never ran has no rank. Includes a reliability note while the sample is
+    too small to separate skill from luck, and when the recorder or runner
+    last made a pass.
     """
     try:
         from tradingview_mcp.core.arena import service as svc
@@ -3289,6 +3309,69 @@ async def arena_run_agent(
         return await asyncio.to_thread(svc.run_agent_now, arena, agent)
     except Exception as e:
         return exception_to_envelope(e, context="arena_run_agent")
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Pause Arena", readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+async def arena_pause(
+    arena: Annotated[str, Field(description="An arena's name (pauses all its agents, rule bots included), or \"all\" (pauses every Claude agent everywhere)")],
+) -> dict:
+    """Pause agents until arena_resume. OWNER ONLY. Reversible.
+
+    The runner starts no paused agent. Open positions keep their stops and
+    targets, and equity is still recorded. Nothing is closed or deleted.
+    """
+    try:
+        from tradingview_mcp.core.arena import service as svc
+        return await asyncio.to_thread(svc.pause, arena)
+    except Exception as e:
+        return exception_to_envelope(e, context="arena_pause")
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Resume Arena", readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+async def arena_resume(
+    arena: Annotated[str, Field(description="The arena's name, or \"all\" to lift the pause on every Claude agent")],
+) -> dict:
+    """Lift a pause set with arena_pause. OWNER ONLY."""
+    try:
+        from tradingview_mcp.core.arena import service as svc
+        return await asyncio.to_thread(svc.resume, arena)
+    except Exception as e:
+        return exception_to_envelope(e, context="arena_resume")
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Arena Agent Detail", readOnlyHint=True, destructiveHint=False, openWorldHint=True))
+async def arena_agent(
+    arena: Annotated[str, Field(description="The arena's name")],
+    agent: Annotated[str, Field(description="The agent's name")],
+) -> dict:
+    """One agent in detail: why it is idle or failing, and what it thinks.
+
+    OWNER ONLY. Its status, its last ten runs (summary, tokens, cost, any
+    error), open positions at live marks, resting orders, recent trades,
+    what it wrote in its journal (plan, theses, lessons) and its leaderboard
+    row.
+    """
+    try:
+        from tradingview_mcp.core.arena import service as svc
+        return await asyncio.to_thread(svc.agent_detail, arena, agent)
+    except Exception as e:
+        return exception_to_envelope(e, context="arena_agent")
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Server Status", readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+async def server_status() -> dict:
+    """How this server is doing. OWNER ONLY.
+
+    The build it runs, uptime, process memory, free disk where the data is
+    kept, when the arena recorder and agent runner last made a pass, whether
+    Claude agents can run and today's AI spend, the market data cache size,
+    and how many arenas and agents there are. Measured now; nothing is sent
+    anywhere.
+    """
+    try:
+        return await asyncio.to_thread(server_status_report)
+    except Exception as e:
+        return exception_to_envelope(e, context="server_status")
 
 
 @mcp.tool(annotations=ToolAnnotations(title="My Arena Standing", readOnlyHint=True, destructiveHint=False, openWorldHint=True))
@@ -3363,6 +3446,113 @@ def exchanges_list() -> str:
 
 # ── Health endpoint (streamable-http transport) ───────────────────────────────
 
+import time as _time_mod  # noqa: E402 - only for the start time below
+
+_PROCESS_STARTED = _time_mod.time()
+
+
+def build_sha() -> Optional[str]:
+    """The commit this build was made from, if the image was given one."""
+    return os.environ.get("TRADINGVIEW_MCP_BUILD_SHA", "").strip() or None
+
+
+def health_report() -> dict:
+    """What /health answers: the build, and whether the arena's background
+    loops are keeping up. "degraded" never changes the HTTP status: the
+    deploy script rolls back only on a server that does not answer."""
+    out: dict = {"status": "ok", "build": build_sha()}
+    try:
+        from tradingview_mcp.core.arena import service as arena
+
+        beats = arena.heartbeat_state()
+        out["heartbeats"] = {
+            k: {"age_seconds": beats[k]["age_seconds"], "stale": beats[k]["stale"]}
+            for k in ("recorder", "runner")}
+        late = [k for k in ("recorder", "runner") if beats[k]["stale"]]
+        if late:
+            out["status"] = "degraded"
+            out["problems"] = [f"arena {k} has not made a pass in time" for k in late]
+    except Exception as exc:  # noqa: BLE001 - the probe itself must answer
+        out["status"] = "degraded"
+        out["problems"] = [f"arena store unreadable ({type(exc).__name__})"]
+    return out
+
+
+def _process_memory() -> dict:
+    """Resident memory of this process, and the container's limit, where
+    the system says (Linux /proc and cgroup v2)."""
+    out: dict = {"rss_mb": None, "limit_mb": None}
+    try:
+        with open("/proc/self/status", encoding="ascii", errors="ignore") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    out["rss_mb"] = round(int(line.split()[1]) / 1024, 1)
+                    break
+    except OSError:
+        out["note"] = "not measured: no /proc on this system"
+    try:
+        with open("/sys/fs/cgroup/memory.max", encoding="ascii") as fh:
+            raw = fh.read().strip()
+        if raw.isdigit():
+            out["limit_mb"] = round(int(raw) / 1_048_576, 1)
+    except OSError:
+        pass
+    if out["rss_mb"] and out["limit_mb"]:
+        out["used_pct_of_limit"] = round(out["rss_mb"] / out["limit_mb"] * 100, 1)
+    return out
+
+
+def _disk_free(path) -> dict:
+    import shutil
+    from pathlib import Path
+
+    target = Path(path)
+    while not target.exists() and target != target.parent:
+        target = target.parent
+    try:
+        usage = shutil.disk_usage(str(target))
+    except OSError as exc:
+        return {"error": type(exc).__name__}
+    return {"free_gb": round(usage.free / 1e9, 2), "total_gb": round(usage.total / 1e9, 2),
+            "used_pct": round((usage.total - usage.free) / usage.total * 100, 1)
+            if usage.total else None}
+
+
+def server_status_report() -> dict:
+    """The owner's view of the server's health. Refused on any other link."""
+    from tradingview_mcp.core import spaces
+    from tradingview_mcp.core.arena import runner, service as arena, store
+    from tradingview_mcp.core.services import binance_service
+
+    refused = arena._owner_only("see the server's status")
+    if refused:
+        return refused
+    uptime = _time_mod.time() - _PROCESS_STARTED
+    on, why = runner.enabled()
+    arenas = store.list_arenas() if store.db_path().exists() else []
+    running = [a for a in arenas if store.arena_state(a) == "running"]
+    agents = [ag for a in running for ag in store.list_agents(a["id"], include_retired=False)]
+    beats = arena.heartbeat_state()
+    health = health_report()
+    return {
+        "status": health["status"],
+        "problems": health.get("problems", []),
+        "build": build_sha() or "unknown (TRADINGVIEW_MCP_BUILD_SHA is not set)",
+        "uptime_hours": round(uptime / 3600, 2),
+        "started_at": store.iso(int(_PROCESS_STARTED * 1000)),
+        "memory": _process_memory(),
+        "disk_where_data_is_kept": _disk_free(spaces.data_dir()),
+        "heartbeats": {k: beats[k] for k in ("recorder", "runner")},
+        "agent_runner": {"on": on, "reason": None if on else why,
+                         "budget": runner.budget(),
+                         "claude_agents_paused": arena.paused_all()},
+        "market_data_cache_entries": len(getattr(binance_service, "_cache", {}) or {}),
+        "arenas": {"total": len(arenas), "running": [a["name"] for a in running],
+                   "agents_in_running_arenas": len(agents)},
+        "as_of": store.iso(store.now_ms()),
+    }
+
+
 @mcp.custom_route("/health", methods=["GET"])
 async def _health(_request):
     """Liveness probe for the Dockerfile HEALTHCHECK and orchestrators.
@@ -3370,10 +3560,15 @@ async def _health(_request):
     FastMCP's streamable-http transport serves only /mcp by default, so the
     container HEALTHCHECK against /health cycled every container to
     `unhealthy` — breaking compose `condition: service_healthy` and swarm
-    restarts. Cheap 200, no upstream calls.
+    restarts. Always 200 with no upstream calls; the body adds the build and
+    whether the arena recorder and runner keep up ("ok" or "degraded").
     """
     from starlette.responses import JSONResponse
-    return JSONResponse({"status": "ok"})
+    try:
+        body = await asyncio.to_thread(health_report)
+    except Exception:  # noqa: BLE001 - liveness is the one promise here
+        body = {"status": "ok", "build": build_sha()}
+    return JSONResponse(body)
 
 
 @mcp.custom_route("/arena/{key}", methods=["GET"])
@@ -3658,6 +3853,9 @@ _CRYPTO_SUMMARY = (
     "Crypto market tools backed by TradingView, Binance and OKX public data: "
     "market overview, single-coin analysis, trade plans, scans, positioning "
     "and funding, lead traders, alerts, and a simulated paper-trading wallet. "
+    "The owner can also run an arena, where Claude agents and free rule bots "
+    "each trade a paper wallet against BTC buy-and-hold (arena_templates, "
+    "then arena_create). "
     "A coin can be named plainly (BTC, sol): it is read as its USDT pair. "
     "If someone is new or unsure where to begin, call get_started."
 )
@@ -3865,6 +4063,36 @@ def http_keeps_sessions() -> bool:
     )
 
 
+_SECRET_PATH_PREFIXES = ("/arena/", "/u/")
+
+
+class SecretPathLogFilter:
+    """Drops uvicorn access lines for addresses that carry a secret key.
+
+    The dashboard (/arena/<key>, polled every minute) and private links
+    (/u/<key>/mcp) put the key in the request line, and uvicorn logs its
+    own view of the path, before any rewrite. Refusals are still logged,
+    without the path, by RefusalLog.
+    """
+
+    def filter(self, record) -> bool:
+        args = record.args if isinstance(record.args, tuple) else ()
+        # uvicorn: (client, method, path with query, http version, status)
+        path = args[2] if len(args) >= 3 and isinstance(args[2], str) else ""
+        if not path:
+            path = str(getattr(record, "msg", ""))
+        return not any(p in path for p in _SECRET_PATH_PREFIXES)
+
+
+def quiet_secret_paths() -> None:
+    """Attach the filter to uvicorn's access logger, once."""
+    import logging
+
+    logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, SecretPathLogFilter) for f in logger.filters):
+        logger.addFilter(SecretPathLogFilter())
+
+
 def _serve_http(host: str, port: int, security) -> None:
     """Serve over streamable-http, with per-person spaces routed by link.
 
@@ -3885,6 +4113,8 @@ def _serve_http(host: str, port: int, security) -> None:
     # SDK cannot speak is answered unambiguously, then the link picks a space.
     app = RefusalLog(NewerProtocolGate(SpaceRouter(inner)))
     config = uvicorn.Config(app, host=host, port=port, log_level=sdk.log_level(mcp))
+    # After Config, which sets up uvicorn's loggers: keep keys out of the log.
+    quiet_secret_paths()
     anyio.run(uvicorn.Server(config).serve)
 
 

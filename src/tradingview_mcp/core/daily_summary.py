@@ -263,7 +263,8 @@ def _agent_line(r: Dict[str, Any]) -> str:
     """One standings row on one line. Fields other than rank, agent, return
     and trades are read only when the standings carry them."""
     ret = r.get("return_pct")
-    line = f"{r.get('rank', '?')}. {r.get('agent', '?')}"
+    rank = r.get("rank")
+    line = (f"{rank}." if rank else "–") + f" {r.get('agent', '?')}"
     if ret is not None:
         line += f" {ret:+.2f}%"
     after = r.get("return_after_ai_cost_pct")
