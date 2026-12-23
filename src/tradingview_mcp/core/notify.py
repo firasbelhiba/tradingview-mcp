@@ -41,6 +41,15 @@ line (5% and 10% by default), and one when an arena rule (the daily loss,
 or the total drawdown floor) blocks its new trades, each at most once per
 level per UTC day. All of it goes through the outbox like everything else.
 
+**Commands.** Between passes the watcher reads the owner's chat (getUpdates,
+a short long-poll, with the offset saved in the outbox) and answers
+read-only commands: /standings [arena], /wallet [name], /status, /summary,
+/mute [hours], /unmute, /help. Only the owner's chat is answered; any other
+chat is ignored without a reply (and remembered for ``chats``). After a
+restart, commands older than a few minutes are skipped, never replayed. No
+command trades, resets, pauses an agent or shows a link or a key. Replies
+are not held by mute or quiet hours: they answer what was just asked.
+
 Off unless ``TRADINGVIEW_MCP_TELEGRAM_TOKEN`` is set. Settings:
 
   TRADINGVIEW_MCP_TELEGRAM_TOKEN    the bot's token, from @BotFather
@@ -51,6 +60,7 @@ Off unless ``TRADINGVIEW_MCP_TELEGRAM_TOKEN`` is set. Settings:
   TRADINGVIEW_MCP_QUIET_HOURS       e.g. "23:00-07:00", in the morning
                                     summary's time zone; nothing is sent
                                     then. ``notify quiet`` overrides it.
+  TRADINGVIEW_MCP_TELEGRAM_COMMANDS "off" stops reading the owner's chat
   TRADINGVIEW_MCP_DRAWDOWN_ALERTS   drawdown alert lines in %, default "5,10";
                                     "off" for none (rule blocks still alert)
 
@@ -85,7 +95,7 @@ import threading
 import time
 from datetime import datetime, time as dtime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from tradingview_mcp.core import spaces
 
@@ -231,6 +241,13 @@ def _connect() -> sqlite3.Connection:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS settings ("
                 " key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+            )
+            # Who wrote to the bot, kept by the command reader: once it
+            # confirms updates, ``chats`` can no longer see them live.
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS chats ("
+                " chat TEXT PRIMARY KEY, type TEXT, name TEXT, username TEXT,"
+                " said TEXT, seen_at TEXT NOT NULL)"
             )
             conn.commit()
             _initialised.add(key)
@@ -476,18 +493,20 @@ class SendFailed(Exception):
         self.retry_after = retry_after
 
 
-def _call(method: str, bot_token: str, payload: Optional[dict] = None) -> Any:
+def _call(method: str, bot_token: str, payload: Optional[dict] = None,
+          timeout: float = 15) -> Any:
     """One Telegram Bot API call. Returns its ``result``; raises SendFailed
     with Telegram's status and description, never the URL (it holds the
-    token) and never another exception (its text could hold the URL)."""
+    token) and never another exception (its text could hold the URL).
+    ``timeout``: seconds to wait for the answer (a long-poll needs more)."""
     import requests
 
     url = f"{_API}/bot{bot_token}/{method}"
     try:
         if payload is None:
-            response = requests.get(url, timeout=15)
+            response = requests.get(url, timeout=timeout)
         else:
-            response = requests.post(url, json=payload, timeout=15)
+            response = requests.post(url, json=payload, timeout=timeout)
     except requests.RequestException as exc:
         # "from None": a traceback of the original would print the URL.
         raise SendFailed(f"could not reach Telegram ({type(exc).__name__})") from None
@@ -1017,6 +1036,282 @@ def drawdown_check(now_ms: Optional[int] = None) -> int:
     return queued
 
 
+# ── Commands from the owner's chat ────────────────────────────────────────────
+# Read between watcher passes (``_idle_until``), in the watcher's own thread.
+# Each getUpdates call long-polls for at most _POLL_TIMEOUT_S, so a command
+# is answered within seconds and the next pass is never held up for long.
+
+_POLL_TIMEOUT_S = 20
+_POLL_BACKOFF_S = 30.0          # after a failed poll (network, 409, bad token)
+_FIRST_POLL_MAX_AGE_S = 300     # after a restart: older commands are skipped
+_MAX_COMMAND_AGE_S = 1800       # never answer a command older than this
+_MAX_REPLIES_PER_POLL = 5
+_MUTE_DEFAULT_H = 8.0
+_MUTE_MAX_H = 7 * 24.0
+_OFFSET_KEY = "telegram_update_offset"
+_KEEP_CHATS = 50
+_poll_state: Dict[str, Any] = {"live": False, "error": None}
+
+_HELP = (
+    "Commands (read-only: nothing here trades or changes an agent):\n"
+    "/standings [arena]: the arena leaderboard\n"
+    "/wallet [name]: your paper wallet, or one by name\n"
+    "/status: server health (recorder, runner, budget, pauses)\n"
+    "/summary: the morning summary, now\n"
+    "/mute [hours]: silence alerts (8 h if no number; 30m and 2d work too)\n"
+    "/unmute: send alerts again\n"
+    "/help: this list"
+)
+
+
+def commands_on() -> bool:
+    """Whether the watcher reads the owner's chat: a token and an owner chat,
+    unless TRADINGVIEW_MCP_TELEGRAM_COMMANDS is off."""
+    raw = os.environ.get("TRADINGVIEW_MCP_TELEGRAM_COMMANDS", "").strip().lower()
+    if raw in ("off", "no", "0", "false"):
+        return False
+    return bool(token() and chat_for(None))
+
+
+def _chat_entry(message: Dict[str, Any]) -> Optional[Dict[str, str]]:
+    chat = message.get("chat") or {}
+    if "id" not in chat:
+        return None
+    return {
+        "chat": str(chat["id"]),
+        "type": chat.get("type") or "",
+        "name": " ".join(p for p in (chat.get("first_name"), chat.get("last_name"))
+                         if p) or chat.get("title") or "",
+        "username": chat.get("username") or "",
+        "said": (message.get("text") or "")[:40],
+    }
+
+
+def _remember_chat(message: Dict[str, Any]) -> None:
+    """Note who wrote, for ``notify chats``: the reader confirms updates, so
+    Telegram no longer hands them to anyone else."""
+    entry = _chat_entry(message)
+    if entry is None:
+        return
+    with _connect() as conn:
+        conn.execute(
+            "INSERT INTO chats (chat, type, name, username, said, seen_at)"
+            " VALUES (:chat, :type, :name, :username, :said, :seen_at)"
+            " ON CONFLICT(chat) DO UPDATE SET type = excluded.type,"
+            " name = excluded.name, username = excluded.username,"
+            " said = excluded.said, seen_at = excluded.seen_at",
+            {**entry, "seen_at": _now()})
+        conn.execute("DELETE FROM chats WHERE chat NOT IN (SELECT chat FROM chats"
+                     " ORDER BY seen_at DESC LIMIT ?)", (_KEEP_CHATS,))
+
+
+def _stored_chats() -> List[Dict[str, str]]:
+    if not outbox_path().exists():
+        return []
+    with _connect() as conn:
+        rows = conn.execute("SELECT chat, type, name, username, said FROM chats"
+                            " ORDER BY seen_at").fetchall()
+    return [{k: (r[k] or "") for k in r.keys()} for r in rows]
+
+
+def _mute_hours(arg: Optional[str]) -> Optional[float]:
+    """Hours for /mute: none given is 8; "2" is hours; 30m, 2h, 2d work.
+    None for anything else, or for zero."""
+    if arg is None:
+        return _MUTE_DEFAULT_H
+    raw = arg.strip().lower()
+    try:
+        hours = float(raw)
+    except ValueError:
+        match = _DURATION.match(raw)
+        if not match:
+            return None
+        hours = float(match.group(1)) * {"m": 1 / 60, "h": 1.0, "d": 24.0}[match.group(2)]
+    if hours <= 0:
+        return None
+    return min(hours, _MUTE_MAX_H)
+
+
+def _cmd_standings(args: List[str]) -> str:
+    from tradingview_mcp.core import daily_summary
+
+    return daily_summary.arena_text(args[0] if args else None)
+
+
+def _cmd_wallet(args: List[str]) -> str:
+    from tradingview_mcp.core import daily_summary
+
+    return daily_summary.wallet_text(args[0] if args else None)
+
+
+def _cmd_status(args: List[str]) -> str:
+    from tradingview_mcp.core import daily_summary
+
+    return daily_summary.status_text()
+
+
+def _cmd_summary(args: List[str]):
+    from tradingview_mcp.core import daily_summary
+
+    # A preview does not move tomorrow's "since yesterday" baseline; once
+    # sent, it counts as today's summary like ``notify summary`` does.
+    text = daily_summary.build(remember=False)
+    return text, lambda: daily_summary.note_sent_by_hand(text)
+
+
+def _cmd_mute(args: List[str]) -> str:
+    hours = _mute_hours(args[0] if args else None)
+    if hours is None:
+        return "Use /mute (8 hours), /mute 2 (hours), /mute 30m or /mute 2d."
+    until = datetime.now(timezone.utc) + timedelta(hours=hours)
+    mute(until)
+    zone = _zone()
+    return (f"🔕 Muted until {until.astimezone(zone):%a %H:%M} "
+            f"({getattr(zone, 'key', None) or 'UTC'}). Alerts wait; those over "
+            "6 hours old are then dropped. /unmute to resume.")
+
+
+def _cmd_unmute(args: List[str]):
+    unmute()
+    return "🔔 Unmuted. Waiting messages go out now.", flush
+
+
+def _cmd_help(args: List[str]) -> str:
+    return _HELP
+
+
+_BOT_COMMANDS: Dict[str, Callable[[List[str]], Any]] = {
+    "standings": _cmd_standings, "wallet": _cmd_wallet, "status": _cmd_status,
+    "summary": _cmd_summary, "mute": _cmd_mute, "unmute": _cmd_unmute,
+    "help": _cmd_help, "start": _cmd_help,
+}
+
+
+def answer(text: str) -> Tuple[str, Optional[Callable[[], Any]]]:
+    """The reply to one command from the owner, and what to do once it is
+    sent (or None). Never raises: a failure is the reply."""
+    words = text.split()
+    command = re.sub(r"[^a-z0-9_]", "", words[0][1:].split("@", 1)[0].lower())[:32]
+    handler = _BOT_COMMANDS.get(command)
+    if handler is None:
+        return f"Unknown command /{command}. /help lists what I answer.", None
+    try:
+        out = handler(words[1:3])
+    except Exception as exc:  # noqa: BLE001
+        _note(f"/{command} failed: {type(exc).__name__}: {str(exc)[:120]}")
+        return (f"Could not answer /{command} just now ({type(exc).__name__}). "
+                "Try again in a few minutes."), None
+    reply, after = out if isinstance(out, tuple) else (out, None)
+    return _fit(str(reply)), after
+
+
+def poll_commands(timeout: float = 0, now: Optional[float] = None) -> int:
+    """One getUpdates call: answer the owner's commands, note who else wrote,
+    answer nobody else. Returns how many replies went out. Raises SendFailed
+    when Telegram refuses the call (a 409 means another reader is polling)."""
+    bot = token()
+    owner = chat_for(None)
+    if not commands_on() or not bot or not owner:
+        return 0
+
+    def run() -> int:
+        spaces.CURRENT.set(None)
+        return _poll(bot, owner, timeout, now)
+
+    return contextvars.Context().run(run)
+
+
+def _poll(bot: str, owner: str, timeout: float, now: Optional[float]) -> int:
+    try:
+        if float(_get("retry_at") or 0) > (time.time() if now is None else now):
+            return 0   # Telegram asked to wait: the commands keep till then
+    except ValueError:
+        pass
+    wait = max(0, int(timeout))
+    payload: Dict[str, Any] = {"timeout": wait, "allowed_updates": ["message"]}
+    offset = _get(_OFFSET_KEY)
+    if offset and offset.isdigit():
+        payload["offset"] = int(offset)
+    updates = _call("getUpdates", bot, payload, timeout=wait + 15) or []
+    clock = time.time() if now is None else now
+    # The first poll after a start skips what waited while the server was
+    # down; later ones only what is far too old to still be a question.
+    max_age = _MAX_COMMAND_AGE_S if _poll_state["live"] else _FIRST_POLL_MAX_AGE_S
+    _poll_state["live"] = True
+    ids = [u["update_id"] for u in updates
+           if isinstance(u, dict) and isinstance(u.get("update_id"), int)]
+    if ids:
+        # Confirmed before anything is answered: a command is never replayed,
+        # even if answering it fails or the server stops halfway.
+        _put(_OFFSET_KEY, str(max(ids) + 1))
+    asks: List[str] = []
+    for update in updates:
+        message = update.get("message") if isinstance(update, dict) else None
+        if not isinstance(message, dict):
+            continue
+        try:
+            _remember_chat(message)
+        except Exception:  # noqa: BLE001 - only for the ``chats`` command
+            pass
+        if str((message.get("chat") or {}).get("id")) != str(owner):
+            continue   # not the owner: no answer, not even a refusal
+        text = message.get("text")
+        if not isinstance(text, str) or not text.startswith("/"):
+            continue
+        try:
+            sent_at = float(message.get("date") or 0)
+        except (TypeError, ValueError):
+            sent_at = 0.0
+        if clock - sent_at > max_age:
+            continue
+        asks.append(text.strip())
+    replies = 0
+    for text in asks[:_MAX_REPLIES_PER_POLL]:
+        reply, after = answer(text)
+        if replies:
+            _wait(_SEND_GAP_S)
+        try:
+            send_message(owner, reply, bot)
+        except SendFailed as exc:
+            if exc.retry_after is not None:
+                _put("retry_at", str(time.time() + max(1.0, exc.retry_after)))
+            _note(f"could not answer a command: {exc.reason}")
+            break
+        replies += 1
+        if after is not None:
+            try:
+                after()
+            except Exception as exc:  # noqa: BLE001
+                _note(f"after a command: {type(exc).__name__}: {str(exc)[:120]}")
+    return replies
+
+
+def _idle_until(deadline: float, clock: Callable[[], float] = time.monotonic,
+                sleep: Callable[[float], None] = time.sleep) -> None:
+    """Wait until ``deadline`` (a ``clock`` time), answering the owner's
+    commands meanwhile. Without commands it simply sleeps."""
+    while True:
+        left = deadline - clock()
+        if left <= 0:
+            return
+        if not commands_on():
+            sleep(left)
+            return
+        started = clock()
+        try:
+            poll_commands(timeout=min(_POLL_TIMEOUT_S, max(1, int(left))))
+            _poll_state["error"] = None
+            if clock() - started < 1.0:
+                sleep(min(1.0, max(0.0, deadline - clock())))
+        except Exception as exc:  # noqa: BLE001 - the watcher must survive
+            reason = exc.reason if isinstance(exc, SendFailed) else type(exc).__name__
+            if reason != _poll_state["error"]:
+                # Once per kind of failure, not once every 30 seconds.
+                _note(f"reading commands failed: {reason}")
+                _poll_state["error"] = reason
+            sleep(min(_POLL_BACKOFF_S, max(0.0, deadline - clock())))
+
+
 # ── The watcher ───────────────────────────────────────────────────────────────
 
 def listening_spaces() -> List[Optional[str]]:
@@ -1095,42 +1390,43 @@ def start_watcher(first_delay: float = 30.0) -> Optional[threading.Thread]:
         return _watcher
 
     def loop() -> None:
-        time.sleep(first_delay)
+        # Between passes it reads the owner's commands; no thread of its own.
+        _idle_until(time.monotonic() + first_delay)
         while True:
             started = time.monotonic()
             try:
                 watch_once()
             except Exception as exc:  # noqa: BLE001 - the loop must survive
                 _note(f"pass failed: {type(exc).__name__}: {str(exc)[:120]}")
-            elapsed = time.monotonic() - started
-            time.sleep(max(5.0, minutes * 60 - elapsed))
+            _idle_until(max(time.monotonic() + 5.0, started + minutes * 60))
 
     _watcher = threading.Thread(target=loop, name="telegram-watcher", daemon=True)
     _watcher.start()
     who = len(listening_spaces())
-    _note(f"watcher on: every {minutes:g} min, {who} chat(s) listening")
+    _note(f"watcher on: every {minutes:g} min, {who} chat(s) listening"
+          + (", reading the owner's commands" if commands_on() else ""))
     return _watcher
 
 
 # ── Command line ──────────────────────────────────────────────────────────────
 
 def _recent_chats(bot_token: str) -> List[Dict[str, Any]]:
-    """Who has written to the bot lately. Raises SendFailed on a refusal."""
-    seen: Dict[str, Dict[str, Any]] = {}
-    for update in _call("getUpdates", bot_token) or []:
+    """Who has written to the bot lately: what Telegram still holds, plus
+    what the command reader noted (it confirms updates, so Telegram stops
+    handing them out). Raises SendFailed on a refusal, unless it is only
+    another reader polling at the same moment and some chats are known."""
+    seen: Dict[str, Dict[str, Any]] = {c["chat"]: c for c in _stored_chats()}
+    try:
+        updates = _call("getUpdates", bot_token) or []
+    except SendFailed as exc:
+        if exc.permanent or not seen:
+            raise
+        updates = []
+    for update in updates:
         message = update.get("message") or update.get("edited_message") or {}
-        chat = message.get("chat") or {}
-        if "id" in chat:
-            seen[str(chat["id"])] = {
-                "chat": str(chat["id"]),
-                "type": chat.get("type") or "",
-                "name": " ".join(
-                    p for p in (chat.get("first_name"), chat.get("last_name"))
-                    if p
-                ) or chat.get("title") or "",
-                "username": chat.get("username") or "",
-                "said": (message.get("text") or "")[:40],
-            }
+        entry = _chat_entry(message)
+        if entry is not None:
+            seen[entry["chat"]] = entry
     return list(seen.values())
 
 
@@ -1164,7 +1460,8 @@ _USAGE = """usage: python -m tradingview_mcp.core.notify COMMAND
   quiet HH:MM-HH:MM|off [NAME]
                    no messages in that window each day (summary time zone)
   summary [NAME] [--dry]
-                   send the morning summary now (--dry: only print it)"""
+                   send the morning summary now (--dry: only print it)
+In Telegram, the owner's chat can send /help for the read-only commands."""
 
 _COMMANDS = ("check", "setup", "chats", "link", "unlink", "test", "status",
              "mute", "unmute", "quiet", "summary")

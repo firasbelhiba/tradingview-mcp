@@ -33,6 +33,10 @@ the recorder and the runner keep time, whether Claude agents are on or
 paused, and yesterday's AI spend against the daily cap. Costs are estimates
 from token counts; equity is what the recorder measured.
 
+The same blocks answer the Telegram commands (``notify.answer``):
+``arena_text`` for /standings, ``wallet_text`` for /wallet, ``status_text``
+for /status.
+
 Everything here reads; nothing places, closes or changes a trade.
 """
 from __future__ import annotations
@@ -521,6 +525,144 @@ def _assemble(title: str, sections: List[List[str]],
         mark = f"… {dropped} more section(s) cut: ask Claude for the full summary."
     parts = [title, *kept] + ([mark] if dropped else []) + [_FOOTER]
     return notify._fit("\n\n".join(parts), limit)
+
+
+# ── Answers to Telegram commands ──────────────────────────────────────────────
+# The owner's chat only (``notify`` checks the chat). Read-only: nothing
+# here places, closes, resets or pauses anything, and no link or key is shown.
+
+def _as_of() -> str:
+    tz = zone()
+    local = datetime.now(timezone.utc).astimezone(tz)
+    return f"{local:%H:%M} {getattr(tz, 'key', None) or 'UTC'}"
+
+
+def arena_text(name: Optional[str] = None) -> str:
+    """/standings: every running arena (and any that ended in the last day),
+    or the one named, with the health line."""
+    from tradingview_mcp.core.arena import store
+
+    if not store.db_path().exists():
+        return "No arena yet."
+    wanted = None
+    if name:
+        wanted = name.strip().lower()
+        known = [a["name"] for a in store.list_arenas()]
+        if wanted not in known:
+            return (f"No arena called {name[:20]!r}."
+                    + (f" Arenas: {', '.join(known[:10])}." if known else ""))
+    blocks = _arena_blocks(wanted)
+    if not blocks:
+        return "No arena is running. /standings NAME shows a past one."
+    try:
+        health = _health_line()
+    except Exception as exc:  # noqa: BLE001
+        health = f"🩺 Arena health unavailable: {type(exc).__name__}"
+    if health:
+        blocks.append([health])
+    return _assemble(f"⚔️ Standings · as of {_as_of()}", blocks)
+
+
+def wallet_text(name: Optional[str] = None) -> str:
+    """/wallet: every paper wallet of the owner's, or the one named, with
+    open trades at live prices, orders and the change since the last
+    summary."""
+    from tradingview_mcp.core.services import paper_store
+
+    names = paper_store.list_wallet_names()
+    if not names:
+        return "💼 No paper wallet yet."
+    if name:
+        wanted = name.strip().lower()
+        if wanted not in names:
+            return (f"No wallet called {name[:20]!r}. "
+                    f"Wallets: {', '.join(names[:10])}.")
+        names = [wanted]
+    sections: List[List[str]] = []
+    try:
+        for wallet in names[:_MAX_ROWS]:
+            lines, _ = _wallet_block(wallet)
+            if lines:
+                sections.append(lines)
+    finally:
+        paper_store.select_wallet(None)
+    if len(names) > _MAX_ROWS:
+        sections.append([f"+{len(names) - _MAX_ROWS} more wallets: /wallet NAME"])
+    if not sections:
+        return "Could not read the wallet just now. Try again in a few minutes."
+    title = "💼 Paper wallet" + ("s" if len(names) > 1 else "")
+    return _assemble(f"{title} · as of {_as_of()}", sections)
+
+
+def _telegram_line() -> str:
+    state = notify._delivery_state()
+    parts = [state["delivery"] if state.get("delivery") else "delivering"]
+    if state.get("failing_since"):
+        parts[0] += f" since {state['failing_since']}"
+    muted = state.get("muted_until")
+    if muted:
+        if muted == "until unmuted":
+            parts.append("muted until /unmute")
+        else:
+            try:
+                ends = datetime.fromisoformat(muted).astimezone(zone())
+                parts.append(f"muted until {ends:%a %H:%M}")
+            except ValueError:
+                parts.append(f"muted until {muted}")
+    if state.get("quiet_hours"):
+        parts.append(f"quiet hours {state['quiet_hours']}")
+    if state.get("unsent"):
+        parts.append(f"{state['unsent']} waiting")
+    return "Telegram: " + " · ".join(parts)
+
+
+def status_text() -> str:
+    """/status: whether the recorder and the runner keep time, the arenas
+    running or paused, whether Claude agents can run, today's AI spend
+    against the cap (estimated), and Telegram delivery."""
+    from tradingview_mcp.core.arena import runner, service, store
+
+    now = store.now_ms()
+    lines = [f"🩺 Status · as of {_as_of()}"]
+    if store.db_path().exists():
+        beats = service.heartbeat_state(now)
+        for kind, label in (("recorder", "Recorder"), ("runner", "Runner")):
+            info = beats.get(kind) or {}
+            age = info.get("age_seconds")
+            when = "no pass yet" if age is None else f"last pass {notify._span(age)} ago"
+            lines.append(f"{label}: {'⚠️ late' if info.get('stale') else 'ok'}, {when}")
+        arenas = store.list_arenas()
+        running = [a for a in arenas if store.arena_state(a, now) == "running"]
+        if running:
+            counts = {a["name"]: len(store.list_agents(a["id"], include_retired=False))
+                      for a in running}
+            lines.append("Arenas running: " + ", ".join(
+                f"{name} ({n} agent{'' if n == 1 else 's'})" for name, n in counts.items()))
+        else:
+            lines.append("No arena running.")
+        paused = [a["name"] for a in arenas if service.arena_paused(a["id"])]
+        if paused:
+            lines.append("Paused arenas: " + ", ".join(paused))
+    else:
+        lines.append("No arena yet.")
+    on, why = runner.enabled()
+    lines.append("Claude agents: " + ("on" if on else f"off ({why})")
+                 + (" · paused everywhere" if service.paused_all() else ""))
+    spend = runner.budget(now)
+    cap = spend.get("daily_cap_usd")
+    lines.append(f"AI spend today: ${spend['spent_today_usd']:,.2f}"
+                 + (f" of ${cap:,.2f}" if cap is not None else ", no cap")
+                 + " (estimated)")
+    lines.append(_telegram_line())
+    try:
+        from tradingview_mcp.core.services import binance_service
+
+        wait = binance_service.blocked_for()
+        if wait > 0:
+            lines.append(f"Binance: calls paused for {int(wait)} s more (rate limit)")
+    except Exception:  # noqa: BLE001
+        pass
+    return notify._fit("\n".join(lines))
 
 
 def note_sent_by_hand(text: str, now: Optional[datetime] = None) -> bool:
