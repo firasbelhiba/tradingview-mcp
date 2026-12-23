@@ -45,7 +45,7 @@ AGENT_TOOLS: Tuple[str, ...] = (
     "arena_my_standing", "journal_read", "journal_write",
     "paper_wallet_status", "paper_trade_history", "paper_order_list",
     "paper_trade_open", "paper_trade_close", "paper_trade_modify",
-    "paper_order_place", "paper_order_cancel", "position_size", "trade_context",
+    "paper_order_place", "paper_order_cancel", "position_size", "trade_context", "rule_bot_backtest",
     "market_regime", "order_book", "positioning", "funding_screener",
     "bitcoin_market_pulse", "market_breadth", "relative_strength",
     "fear_greed", "coin_analysis", "crypto_trade_plan",

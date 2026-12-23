@@ -118,3 +118,41 @@ def test_unknown_rule_bots_are_refused_and_listed():
 
 
 rulebots._real_run = rulebots.run
+
+
+# ── Backtest ──────────────────────────────────────────────────────────────────
+
+def _dated(closes, spread=0.5):
+    out = _candles(closes, spread)
+    for i, c in enumerate(out):
+        c["date"] = f"bar{i}"
+    return out
+
+
+def test_a_steady_uptrend_is_ridden_and_fees_are_paid():
+    closes = [50 + i * 0.25 for i in range(500)]
+    r = rulebots.simulate("rule:ema-trend", _dated(closes))
+    assert r["return_pct"] > 0 and r["trades"] >= 1
+    assert r["buy_and_hold_pct"] > r["return_pct"], "1% risk sizing holds less than all-in"
+    no_fee = rulebots.simulate("rule:ema-trend", _dated(closes), fee_pct=0.0)
+    assert no_fee["return_pct"] > r["return_pct"]
+
+
+def test_a_gap_through_the_stop_fills_at_the_open():
+    closes = [50 + i * 0.25 for i in range(300)]
+    candles = _dated(closes)
+    crash = {"open": 20.0, "high": 20.5, "low": 19.5, "close": 20.0, "date": "crash"}
+    r = rulebots.simulate("rule:ema-trend", candles + [crash])
+    last = r["last_trades"][-1]
+    assert last["why"] == "stop" and last["exit"] == 20.0
+
+
+def test_backtest_validates_and_explains(monkeypatch):
+    from tradingview_mcp.core.services import binance_service as bn
+
+    closes = [100 - i * 0.05 + math.sin(i / 3) for i in range(1500)]
+    monkeypatch.setattr(bn, "fetch_candles", lambda s, tf, n: (_dated(closes[:n]), "test"))
+    out = rulebots.backtest("btc", 60)
+    assert out["symbol"] == "BTCUSDT" and len(out["results"]) == 3
+    assert all("read" in r for r in out["results"])
+    assert "error" in rulebots.backtest("btc", 60, "rule:nope")

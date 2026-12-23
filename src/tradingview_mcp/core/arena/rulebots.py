@@ -178,3 +178,134 @@ def run(agent: Dict[str, Any], arena: Dict[str, Any],
         return {"summary": summary, "tool_calls": calls, "error": None}
     except Exception as exc:  # noqa: BLE001 - recorded on the run
         return {"summary": None, "tool_calls": calls, "error": str(exc)[:400]}
+
+
+# ── Backtest ──────────────────────────────────────────────────────────────────
+
+_WINDOW = 300  # the live bot sees 300 bars; so does each backtest decision
+_BARS_PER_DAY = {"1h": 24, "4h": 6}
+
+
+def simulate(name: str, candles: List[Dict[str, float]], starting: float = 10_000.0,
+             fee_pct: float = 0.05, risk_pct: float = RISK_PCT,
+             max_position_pct: float = 50.0, warmup: int = 210) -> Dict[str, Any]:
+    """Replay a rule bot bar by bar. Decide on bar i's close, fill at bar
+    i+1's open; a stop fills at the stop, or at the open if price gapped
+    through it. Fees on both sides. No funding or slippage beyond the gap."""
+    from tradingview_mcp.core.arena import stats
+
+    bot = BOTS[name]
+    cash = starting
+    pos: Optional[Dict[str, float]] = None
+    pending: Optional[Dict[str, Any]] = None
+    curve: List[float] = []
+    trades: List[Dict[str, Any]] = []
+    in_market = 0
+    fee = fee_pct / 100
+
+    def close_at(price: float, i: int, why: str) -> None:
+        nonlocal cash, pos
+        value = pos["qty"] * price
+        cash += value - value * fee
+        pnl = (price - pos["entry"]) * pos["qty"] - pos["fees"] - value * fee
+        trades.append({"entry_date": pos["date"], "exit_date": candles[i].get("date"),
+                       "entry": pos["entry"], "exit": price, "pnl": pnl, "why": why})
+        pos = None
+
+    for i in range(warmup, len(candles)):
+        bar = candles[i]
+        if pending is not None:  # act at this bar's open on last bar's decision
+            if pending["action"] == "long" and pos is None:
+                entry = bar["open"]
+                stop = entry - pending["distance"]
+                if 0 < stop < entry:
+                    equity = cash
+                    qty = equity * risk_pct / 100 / (entry - stop)
+                    qty = min(qty, equity * max_position_pct / 100 / entry)
+                    cost = qty * entry
+                    cash -= cost + cost * fee
+                    pos = {"qty": qty, "entry": entry, "stop": stop, "fees": cost * fee,
+                           "date": bar.get("date")}
+            elif pending["action"] == "exit" and pos is not None:
+                close_at(bar["open"], i, pending["reason"])
+            pending = None
+        if pos is not None and bar["low"] <= pos["stop"]:
+            close_at(min(bar["open"], pos["stop"]), i, "stop")
+        if pos is not None:
+            in_market += 1
+        window = candles[max(0, i - _WINDOW + 1):i + 1]
+        d = bot["decide"](window, pos is not None)
+        if d["action"] == "long" and pos is None:
+            pending = {"action": "long", "distance": bar["close"] - d["stop"]}
+        elif d["action"] == "exit" and pos is not None:
+            pending = {"action": "exit", "reason": d["reason"]}
+        elif d["action"] == "trail" and pos is not None and d.get("stop") \
+                and pos["stop"] < d["stop"] < bar["close"]:
+            pos["stop"] = d["stop"]
+        curve.append(cash + (pos["qty"] * bar["close"] if pos else 0.0))
+    if pos is not None:
+        close_at(candles[-1]["close"], len(candles) - 1, "end of test")
+        curve[-1] = cash
+
+    bars = len(candles) - warmup
+    first, last = candles[warmup]["open"], candles[-1]["close"]
+    ts = stats.trade_stats([{"realised_pnl": t["pnl"], "fees_paid": 0.0} for t in trades])
+    return {
+        "bot": name,
+        "from": candles[warmup].get("date"), "to": candles[-1].get("date"),
+        "bars": bars,
+        "return_pct": round((curve[-1] / starting - 1) * 100, 2) if curve else 0.0,
+        "buy_and_hold_pct": round((last / first - 1) * 100, 2),
+        "max_drawdown_pct": round(stats.max_drawdown_pct([starting, *curve]), 2),
+        "trades": len(trades),
+        "win_rate_pct": ts.get("win_rate_pct"),
+        "profit_factor": ts.get("profit_factor"),
+        "time_in_market_pct": round(in_market / bars * 100, 1) if bars else 0.0,
+        "last_trades": [{k: (round(v, 2) if isinstance(v, float) else v) for k, v in t.items()}
+                        for t in trades[-5:]],
+    }
+
+
+def backtest(symbol: str = "BTCUSDT", days: int = 90, bot: Optional[str] = None) -> Dict[str, Any]:
+    """Every rule bot (or one) over the last ``days`` on ``symbol``."""
+    from tradingview_mcp.core.errors import ErrorCode, make_error
+    from tradingview_mcp.core.services import binance_service as bn
+    from tradingview_mcp.core.services.paper_pricing import normalise_symbol
+
+    sym = normalise_symbol(symbol)
+    names = [bot] if bot else list(BOTS)
+    for n in names:
+        if n not in BOTS:
+            return make_error(ErrorCode.INVALID_PARAMETER,
+                              f"No rule bot {n!r}. Rule bots: {', '.join(BOTS)}.")
+    days = max(7, min(int(days or 90), 365))
+    results, notes, cache = [], [], {}
+    for n in names:
+        tf = BOTS[n]["timeframe"]
+        if tf not in cache:
+            want = min(days * _BARS_PER_DAY[tf] + 210, 1500)
+            cache[tf] = bn.fetch_candles(sym, tf, want)[0][:-1]
+        candles = cache[tf]
+        tested_days = (len(candles) - 210) / _BARS_PER_DAY[tf]
+        if tested_days < days - 1:
+            notes.append(f"{n}: only {tested_days:.0f} days of {tf} bars available")
+        if len(candles) < 260:
+            notes.append(f"{n}: not enough history")
+            continue
+        results.append(simulate(n, candles))
+    results.sort(key=lambda r: -r["return_pct"])
+    for r in results:
+        if r["buy_and_hold_pct"] < -10 and r["return_pct"] > r["buy_and_hold_pct"]:
+            r["read"] = ("beat holding mostly by being out of a falling market "
+                         f"({r['time_in_market_pct']}% of the time in); not proof of an edge")
+        elif r["return_pct"] > max(0.0, r["buy_and_hold_pct"]):
+            r["read"] = "made money and beat holding over this window"
+        else:
+            r["read"] = "did not beat holding over this window"
+    return {
+        "symbol": sym, "days": days, "results": results, "notes": notes or None,
+        "assumptions": "Long only, 1% risk per trade capped at 50% of equity, 0.05% fee "
+                       "per side, fills at the next bar's open, stops at the stop or "
+                       "the gap. No funding, no slippage beyond gaps. The past is one "
+                       "sample: a rule that won here can lose next month.",
+    }
