@@ -503,12 +503,16 @@ _DEFAULT_RISK_PCT = 1.0
 _OPEN_RISK_LIMIT_PCT = 6.0
 _BETA_BARS = 180          # 4h bars: 30 days
 _BETA_TTL_S = 3600.0
+# A failed read is retried soon: one Binance blip must not hide exposure
+# for an hour.
+_BETA_FAIL_TTL_S = 300.0
 _MACRO_WARN_H = 6
 _beta_cache: Dict[str, tuple] = {}
 
 
 def _beta_to_btc(symbol: str) -> Optional[float]:
-    """Slope of the coin's 4h returns on BTC's over 30 days, cached an hour.
+    """Slope of the coin's 4h returns on BTC's over 30 days, cached an hour
+    (an unknown beta only five minutes).
 
     BTC, ETH and SOL move as one trade most of the time (r near 0.9), so a
     position's BTC-equivalent size is its notional times this beta."""
@@ -517,7 +521,8 @@ def _beta_to_btc(symbol: str) -> Optional[float]:
     if symbol == "BTCUSDT":
         return 1.0
     hit = _beta_cache.get(symbol)
-    if hit and _time.time() - hit[0] < _BETA_TTL_S:
+    if hit and _time.time() - hit[0] < (_BETA_TTL_S if hit[1] is not None
+                                         else _BETA_FAIL_TTL_S):
         return hit[1]
     beta = None
     try:
@@ -583,9 +588,11 @@ def open_risk(equity: float, limit_pct: float = _OPEN_RISK_LIMIT_PCT) -> dict:
         if price > 0 and o.get("stop_loss"):
             sign = 1.0 if o["side"] == "long" else -1.0
             risk += max(0.0, (price - float(o["stop_loss"])) * sign * float(o["notional"]) / price)
+    exposure_pct = round(exposure / equity * 100, 1) if equity else None
     out: Dict[str, Any] = {
         "open_risk_pct": round(risk / equity * 100, 2) if equity else None,
-        "btc_beta_exposure_pct": round(exposure / equity * 100, 1) if equity else None,
+        # Unknown, not zero, when any position's beta could not be read.
+        "btc_beta_exposure_pct": None if beta_unknown else exposure_pct,
         "positions": len(positions),
         "resting_orders": len(orders),
         "limit_pct": limit_pct,
@@ -594,6 +601,11 @@ def open_risk(equity: float, limit_pct: float = _OPEN_RISK_LIMIT_PCT) -> dict:
         out["no_stop"] = no_stop
     if beta_unknown:
         out["beta_unknown"] = beta_unknown
+        out["btc_beta_exposure_known_pct"] = exposure_pct
+        out["beta_note"] = (f"BTC-beta exposure is unknown: {', '.join(beta_unknown)} "
+                            "could not be measured against BTC (too little Binance 4h "
+                            "history, or Binance unreachable). The known part covers "
+                            "the other positions only.")
     return out
 
 

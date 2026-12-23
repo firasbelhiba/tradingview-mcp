@@ -210,3 +210,91 @@ def test_the_squeeze_scan_agrees_with_positioning_on_baseline_funding(monkeypatc
     assert out["thresholds"]["funding_baseline_pct_per_8h"] == ps._FUNDING_BASELINE_PCT
     base = next(g for g in out["ranked"] if g["symbol"] == "BASE")
     assert "longs are paying funding to hold" not in base["factors"]
+
+
+# ── beta-exposure-unknown-reads-zero ──────────────────────────────────────────
+
+class _Store:
+    OPEN, PENDING = "open", "pending"
+
+    def __init__(self, positions):
+        self._positions = positions
+
+    def list_positions(self, status):
+        return self._positions
+
+    def list_orders(self, status):
+        return []
+
+
+def _wallet(monkeypatch, positions):
+    from tradingview_mcp.core.services import paper_pricing, paper_store
+    store = _Store(positions)
+    monkeypatch.setattr(paper_store, "list_positions", store.list_positions)
+    monkeypatch.setattr(paper_store, "list_orders", store.list_orders)
+    monkeypatch.setattr(paper_pricing, "mark_price",
+                        lambda s, m: (2000.0 if s.startswith("ETH") else 100.0,))
+
+
+def _pos(symbol, qty, stop):
+    return {"symbol": symbol, "market": "futures", "side": "long", "quantity": qty,
+            "entry_price": 2000.0 if symbol.startswith("ETH") else 100.0,
+            "stop_loss": stop}
+
+
+def test_unknown_beta_is_not_reported_as_zero_exposure(monkeypatch):
+    # The review's case: one ETH long, Binance unreachable. Exposure read
+    # 0.0, and position_size then added this trade to "no exposure".
+    _wallet(monkeypatch, [_pos("ETHUSDT", 1.0, 1900.0)])
+    monkeypatch.setattr(d, "_beta_to_btc", lambda s: None)
+    book = d.open_risk(10_000.0)
+    assert book["btc_beta_exposure_pct"] is None
+    assert book["beta_unknown"] == ["ETHUSDT"]
+    assert book["btc_beta_exposure_known_pct"] == 0.0
+    assert "unknown" in book["beta_note"]
+    assert book["open_risk_pct"] == pytest.approx(1.0)  # risk is still measured
+
+
+def test_a_partly_known_book_reports_the_known_part_apart(monkeypatch):
+    _wallet(monkeypatch, [_pos("ETHUSDT", 2.0, 1900.0), _pos("NEWUSDT", 10.0, 90.0)])
+    monkeypatch.setattr(d, "_beta_to_btc", lambda s: 0.9 if s == "ETHUSDT" else None)
+    book = d.open_risk(10_000.0)
+    assert book["btc_beta_exposure_pct"] is None
+    assert book["btc_beta_exposure_known_pct"] == pytest.approx(36.0)
+    assert book["beta_unknown"] == ["NEWUSDT"]
+
+
+def test_a_fully_known_book_has_no_unknown_fields(monkeypatch):
+    _wallet(monkeypatch, [_pos("ETHUSDT", 2.0, 1900.0)])
+    monkeypatch.setattr(d, "_beta_to_btc", lambda s: 0.9)
+    book = d.open_risk(10_000.0)
+    assert book["btc_beta_exposure_pct"] == pytest.approx(36.0)
+    assert "beta_unknown" not in book and "btc_beta_exposure_known_pct" not in book
+
+
+def _candles(n, step=4 * H, start=1_766_000_000_000, wiggle=1.0):
+    return [{"open_ms": start + i * step,
+             "close": 100.0 + wiggle * ((i * 7) % 11 - 5)} for i in range(n)]
+
+
+def test_a_failed_beta_is_retried_after_minutes_not_an_hour(monkeypatch):
+    calls = {"n": 0, "up": False}
+
+    def fetch(symbol, interval, bars):
+        calls["n"] += 1
+        if not calls["up"]:
+            raise bn.BinanceUnavailable("down")
+        return _candles(bars), "Binance"
+
+    clock = {"t": 1_000_000.0}
+    monkeypatch.setattr(bn, "fetch_candles", fetch)
+    monkeypatch.setattr(time, "time", lambda: clock["t"])
+    assert d._beta_to_btc("ETHUSDT") is None
+    clock["t"] += 60  # a minute later: still the cached failure
+    assert d._beta_to_btc("ETHUSDT") is None and calls["n"] == 1
+    calls["up"] = True
+    clock["t"] += d._BETA_FAIL_TTL_S  # past the short TTL: read again
+    assert d._beta_to_btc("ETHUSDT") == pytest.approx(1.0)
+    n = calls["n"]
+    clock["t"] += d._BETA_FAIL_TTL_S  # a known beta keeps for the hour
+    assert d._beta_to_btc("ETHUSDT") == pytest.approx(1.0) and calls["n"] == n

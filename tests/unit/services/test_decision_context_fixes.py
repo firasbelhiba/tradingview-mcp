@@ -316,14 +316,23 @@ def test_open_risk_and_beta_exposure_across_the_wallet(monkeypatch):
     book = d.open_risk(10_000.0)
     # ETH: 40 units x 5 = 200; SOL: 10 units x 10 = 100 -> 3% of 10,000.
     assert book["open_risk_pct"] == pytest.approx(3.0)
-    assert book["btc_beta_exposure_pct"] == pytest.approx(36.0)  # 4000 x 0.9; SOL beta unknown
+    # SOL's beta is unknown, so the total is too: not 36% as if SOL were 0.
+    assert book["btc_beta_exposure_pct"] is None
+    assert book["btc_beta_exposure_known_pct"] == pytest.approx(36.0)  # 4000 x 0.9
     assert book["beta_unknown"] == ["SOLUSDT"] and book["positions"] == 2
 
     out = d.position_size("BTC", 100.0, 95.0, risk_pct=1.0)
     p = out["portfolio"]
     assert p["after_this_trade_pct"] == pytest.approx(4.0)
-    assert p["after_this_trade_btc_beta_pct"] == pytest.approx(56.0)  # + 2000 x 1.0
+    assert "after_this_trade_btc_beta_pct" not in p
     assert "warning" not in out
+
+    # With every beta known: 4000 x 0.9 - 1000 x 1.2 = 24%, then + 2000 x 1.0.
+    monkeypatch.setattr(d, "_beta_to_btc",
+                        lambda s: {"BTCUSDT": 1.0, "ETHUSDT": 0.9, "SOLUSDT": 1.2}.get(s))
+    p = d.position_size("BTC", 100.0, 95.0, risk_pct=1.0)["portfolio"]
+    assert p["btc_beta_exposure_pct"] == pytest.approx(24.0)
+    assert p["after_this_trade_btc_beta_pct"] == pytest.approx(44.0)
 
 
 def test_sizing_warns_past_the_open_risk_limit(monkeypatch):
