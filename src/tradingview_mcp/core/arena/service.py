@@ -795,10 +795,17 @@ def _short_error(error: str) -> str:
 
 def agent_status(agent: Dict[str, Any], record: Dict[str, Any], runs: int,
                  last: Optional[Dict[str, Any]],
-                 runner_state: Optional[Dict[str, Any]] = None) -> str:
+                 runner_state: Optional[Dict[str, Any]] = None,
+                 active: bool = False, owner: bool = True) -> str:
     """What the agent is doing now, in a word or two, so an idle Claude
-    agent is not mistaken for one that chose to sit out."""
-    from tradingview_mcp.core.arena import rulebots, runner
+    agent is not mistaken for one that chose to sit out.
+
+    ``active``: its wallet has traded or moved. With no runner runs, that is
+    someone driving it through its link, so it is running whatever the
+    runner's switch. ``owner``: only the owner reads a failing run's error
+    text (it can name an auth or billing problem); other links see
+    "failing"."""
+    from tradingview_mcp.core.arena import rulebots
 
     rule = rulebots.is_rule(agent.get("model"))
     if agent.get("retired_ms"):
@@ -810,22 +817,35 @@ def agent_status(agent: Dict[str, Any], record: Dict[str, Any], runs: int,
         return "idle: not started"
     if arena_paused(record["id"]) or (not rule and paused_all()):
         return "paused"
-    if not rule:
-        if runner_state is None:
-            on, _ = runner.enabled()
-            runner_state = {"on": on, "exhausted": runner.budget()["exhausted"]}
-        if not runner_state["on"]:
-            return "idle: runner off"
-        if runner_state["exhausted"]:
-            return "idle: budget spent"
+    if runs == 0:
+        if active:  # driven by hand through its link: the runner plays no part
+            return "running"
+        return _runner_idle(rule, runner_state) or "never run"
+    idle = _runner_idle(rule, runner_state)
+    if idle:
+        return idle
     if last:
         if last.get("error"):
-            return "failing: " + _short_error(last["error"])
+            return ("failing: " + _short_error(last["error"])) if owner else "failing"
         if not last.get("finished_ms") and store.now_ms() - last["started_ms"] >= 3_600_000:
             return "failing: last run never finished"
-    if runs == 0:
-        return "never run"
     return "running"
+
+
+def _runner_idle(rule: bool, runner_state: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Why the runner would not run a Claude agent now, if it would not."""
+    if rule:
+        return None
+    if runner_state is None:
+        from tradingview_mcp.core.arena import runner
+
+        on, _ = runner.enabled()
+        runner_state = {"on": on, "exhausted": runner.budget()["exhausted"]}
+    if not runner_state["on"]:
+        return "idle: runner off"
+    if runner_state["exhausted"]:
+        return "idle: budget spent"
+    return None
 
 
 def heartbeat_state(now_ms: Optional[int] = None) -> Dict[str, Any]:
@@ -879,6 +899,7 @@ def standings(arena: str) -> dict:
 
     on, _ = runner.enabled()
     runner_state = {"on": on, "exhausted": runner.budget()["exhausted"]}
+    owner = spaces.CURRENT.get() is None
     start = float(record["starting_balance"])
     rows = []
     agents = store.list_agents(record["id"])
@@ -907,15 +928,20 @@ def standings(arena: str) -> dict:
                                       len(agents), trades["trades"], kind="after-cost")
         else:
             edge_after = edge
+        open_count = series[-1]["open_count"] if series else 0
+        # A wallet that traded or moved is in the race even with no runner
+        # runs: someone drives it through its link.
+        active = trades["trades"] > 0 or (open_count or 0) > 0 or abs(equity - start) >= 0.01
         rows.append({
             "agent": agent["name"],
             "model": agent.get("model"),
-            "status": agent_status(agent, record, spend["runs"], last, runner_state),
+            "status": agent_status(agent, record, spend["runs"], last, runner_state,
+                                   active=active, owner=owner),
             "equity": round(equity, 2),
             "return_pct": round(return_pct, 2),
             "max_drawdown_pct": round(stats.max_drawdown_pct([start, *values]), 2),
             "sharpe": (round(s, 2) if (s := stats.sharpe(values)) is not None else None),
-            "open_positions": series[-1]["open_count"] if series else 0,
+            "open_positions": open_count,
             **{k: trades[k] for k in ("trades", "win_rate_pct", "profit_factor",
                                       "fees_paid", "best", "worst")},
             "last_run_at": store.iso(last["started_ms"]) if last else None,
@@ -933,9 +959,10 @@ def standings(arena: str) -> dict:
             "retired": bool(agent.get("retired_ms")),
             "edge": edge,
             "edge_after_ai_cost": edge_after,
-            "_rankable": rule or spend["runs"] > 0,
+            "_rankable": rule or spend["runs"] > 0 or active,
         })
-    # A Claude agent that never ran has no result to rank, only a balance.
+    # A Claude agent that neither ran nor traded has no result to rank, only
+    # a balance.
     ranked = sorted((r for r in rows if r["_rankable"]),
                     key=lambda r: (-r["return_after_ai_cost_pct"], r["max_drawdown_pct"],
                                    -r["return_pct"]))
@@ -958,8 +985,9 @@ def standings(arena: str) -> dict:
         "leaderboard": rows,
         "ranking": (
             "Ranked by return after AI cost (rule bots cost nothing). A Claude "
-            "agent that has never run has no rank. vs_buy_and_hold_pct compares "
-            "each agent with holding BTC from the moment it joined."
+            "agent that has neither run nor traded has no rank; one driven "
+            "through its link is ranked. vs_buy_and_hold_pct compares each "
+            "agent with holding BTC from the moment it joined."
         ),
         "heartbeats": _heartbeats_block(),
         "benchmarks": {

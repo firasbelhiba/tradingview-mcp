@@ -246,8 +246,6 @@ def test_the_current_hour_is_rewritten_not_duplicated():
 def test_standings_rank_by_return_against_buy_and_hold():
     _arena(starting_balance=10_000)
     winner, loser = _agent(name="winner"), _agent(name="loser")
-    for a in (winner, loser):  # a Claude agent is ranked once it has run
-        store.finish_run(store.start_run(a["id"], "m"))
     arena = store.get_arena("war")
     now = store.now_ms()
     store.record_equity(arena["id"], 0, now, 10_500, price=105)

@@ -4,8 +4,9 @@ What matters:
   * an agent added to a running arena is compared with BTC from when it
     joined, not from the arena's start, and adding it late needs force;
   * the rank, the skill-or-luck read and the closing winner are after AI
-    cost, and a Claude agent that never ran has no rank;
-  * every row says what the agent is doing (idle, paused, failing...);
+    cost, and a Claude agent that neither ran nor traded has no rank;
+  * every row says what the agent is doing (idle, paused, failing...), and
+    only the owner reads a failing run's error;
   * the owner can pause and resume, reversibly, through the agreed settings;
   * the owner hears what a Claude agent will cost before it runs;
   * the recorder leaves a heartbeat, and a late one is called stale.
@@ -203,6 +204,46 @@ def test_the_rank_is_after_ai_cost_and_a_claude_agent_that_never_ran_has_none(mo
     assert "after AI cost" in board["ranking"]
 
 
+def test_a_claude_agent_driven_by_hand_that_trades_is_ranked_and_running(monkeypatch):
+    # The runner is off, so add_agent says to drive the agent through its
+    # link. Doing that gives no runner runs, but it is in the race.
+    _runner(monkeypatch, on=False)
+    arena = _arena(starting_balance=10_000)
+    hand = _agent(name="hand")
+    _agent(name="idle", model="rule:ema-trend", strategy=None)
+    opened = as_space(hand["space"], svc.open_trade, "BTCUSDT", "long", 3000.0,
+                      market="futures", leverage=1.0, stop_loss=95.0)
+    assert "error" not in opened, opened
+    PRICE["value"] = 120.0
+    closed = as_space(hand["space"], svc.close_trade, opened["opened"]["position_id"])
+    assert "error" not in closed, closed
+    recorder.record_arena(store.get_arena("war"))
+    board = service.standings("war")
+    h, i = _row(board, "hand"), _row(board, "idle")
+    assert h["trades"] == 1 and h["return_pct"] > 5 and h["runs"] == 0
+    assert h["rank"] == 1 and i["rank"] == 2
+    assert h["status"] == "running", "driven through its link, not idle"
+    assert board["leaderboard"][0]["agent"] == "hand"
+    mine = as_space(hand["space"], service.my_standing)["your_standing"]
+    assert mine["rank"] == 1
+    text = service.final_report(store.get_arena("war"))
+    assert "1. hand" in text and "– hand" not in text
+
+
+def test_a_hand_driven_agent_with_an_open_position_counts_as_active(monkeypatch):
+    _runner(monkeypatch, on=True, exhausted=True)  # the budget plays no part
+    arena = _arena(starting_balance=10_000)
+    hand = _agent(name="hand")
+    still = _agent(name="still")
+    now = store.now_ms()
+    store.record_equity(arena["id"], hand["id"], now, 10_000, open_count=1)
+    store.record_equity(arena["id"], still["id"], now, 10_000)
+    board = service.standings("war")
+    assert _row(board, "hand")["status"] == "running" and _row(board, "hand")["rank"] == 1
+    assert _row(board, "still")["status"] == "idle: budget spent"
+    assert _row(board, "still")["rank"] is None
+
+
 def _noisy_bench(hours, seed=1):
     rng = random.Random(seed)
     vals = [10_000.0]
@@ -295,6 +336,28 @@ def test_each_row_says_what_the_agent_is_doing(monkeypatch):
 
     service.stop_arena("war")
     assert status()["busy"] == "idle: arena over"
+
+
+def test_only_the_owner_reads_a_failing_runs_error(monkeypatch):
+    # standings has no owner check: a friend's link and every rival agent
+    # read it, and a run's error can name an auth or billing problem.
+    _runner(monkeypatch, on=True)
+    _arena()
+    broken = _agent(name="broken")
+    rival = _agent(name="rival")
+    _ran(broken, error="AuthenticationError: Error code: 401 - invalid x-api-key")
+    spaces.add("friend")
+
+    def status_seen_by(space):
+        board = as_space(space, service.standings, "war")
+        return _row(board, "broken")["status"]
+
+    assert status_seen_by(None).startswith("failing: AuthenticationError")
+    assert status_seen_by("friend") == "failing"
+    assert status_seen_by(rival["space"]) == "failing"
+    mine = as_space(broken["space"], service.my_standing)["your_standing"]
+    assert mine["status"] == "failing" and "401" not in json.dumps(mine)
+    assert service.agent_detail("war", "broken")["status"].startswith("failing: Auth")
 
 
 def test_a_run_that_never_finished_reads_as_failing(monkeypatch):
