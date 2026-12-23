@@ -468,6 +468,8 @@ _PAGE = r"""<!DOCTYPE html>
   .state.stale { background: rgba(255,92,92,.18); color: var(--down); }
   .alert { border-color: rgba(255,92,92,.5); color: var(--down); }
   .warn { color: var(--accent); }
+  .banner { margin: 16px 24px 0; padding: 10px 14px; border: 1px solid rgba(255,92,92,.5);
+            border-radius: 10px; color: var(--down); background: rgba(255,92,92,.08); }
   .asof { margin-left: auto; color: var(--muted); font-size: 12px; }
   main { padding: 20px 24px 40px; display: grid; gap: 20px;
          grid-template-columns: repeat(12, 1fr); }
@@ -529,6 +531,7 @@ _PAGE = r"""<!DOCTYPE html>
   <select id="pick" aria-label="Arena"></select>
   <span class="asof" id="asof"></span>
 </header>
+<div id="banner" class="banner" role="status" hidden></div>
 <main id="main"><div class="panel w12 empty">Loading…</div></main>
 <script>
 // Relative to this page: on a hosted server it sits under a secret path.
@@ -551,7 +554,11 @@ const when = iso => iso ? new Date(iso).toLocaleString(undefined,
 // Prices: as many decimals as the size needs, no trailing zeros, any locale.
 const price = n => n == null ? "–" : Number(n).toLocaleString(undefined,
   {maximumFractionDigits: Math.abs(n) >= 1000 ? 2 : Math.abs(n) >= 1 ? 4 : 8});
-const lev = n => n == null ? "–" : Number(n).toLocaleString(undefined, {maximumFractionDigits: 2}) + "x";
+// A plain number from the data, never raw text: at most two decimals.
+const num = n => n == null ? "–" : Number(n).toLocaleString(undefined, {maximumFractionDigits: 2});
+const lev = n => n == null ? "–" : num(n) + "x";
+const money = n => n == null ? "–" : "$" + fmt(n);
+const clock = t => new Date(t).toLocaleTimeString(undefined, {hour: "2-digit", minute: "2-digit"});
 const signed = (n, d = 2) => n == null ? "–" : (n > 0 ? "+" : "") + fmt(n, d);
 function dur(minutes) {
   if (minutes == null) return "–";
@@ -680,7 +687,7 @@ function board(d) {
     <td data-label="AI cost">${(r.model || "").startsWith("rule:") ? '<span class="tag">free</span>' : r.runs ? "$" + fmt(r.ai_cost_usd) : "–"}</td>
     <td data-label="After AI" class="${cls(r.return_after_ai_cost_pct)}">${r.runs ? pct(r.return_after_ai_cost_pct) : "–"}</td></tr>`).join("");
   const b = d.benchmarks || {}, bh = b.buy_and_hold || {};
-  return `<div class="scroll"><table class="board stack"><thead><tr><th>Agent</th><th>Return</th><th>vs hold BTC</th><th>Equity</th>
+  return `<div class="scroll" data-scroll="board"><table class="board stack"><thead><tr><th>Agent</th><th>Return</th><th>vs hold BTC</th><th>Equity</th>
     <th>Max DD</th><th>Trades</th><th>Win</th><th>PF</th><th>Fees</th><th>Sharpe</th><th>Open</th><th title="Estimated Claude API cost">AI cost</th><th title="Return after paying for the model">After AI</th></tr></thead>
     <tbody>${rows || '<tr><td colspan="13" class="empty">No agents yet.</td></tr>'}
     <tr class="bench"><td class="agent">BTC buy &amp; hold</td><td data-label="Return">${pct(bh.return_pct)}</td><td data-label="vs hold BTC">–</td>
@@ -690,13 +697,13 @@ function board(d) {
     </tbody></table></div>${d.reliability ? `<div class="note">⚠ ${esc(d.reliability)}</div>` : ""}`;
 }
 
-function pnlTable(byAgent, label, keyFmt) {
+function pnlTable(byAgent, label, keyFmt, key) {
   const names = Object.keys(byAgent);
   const periods = [...new Set(names.flatMap(n => byAgent[n].map(r => r.period_ms)))].sort();
   if (!periods.length) return '<div class="empty">Nothing recorded yet.</div>';
   const cell = (n, p) => { const r = byAgent[n].find(x => x.period_ms === p);
     return r ? `<td class="${cls(r.pnl)}">${r.pnl > 0 ? "+" : ""}${fmt(r.pnl)}</td>` : "<td>–</td>"; };
-  return `<div class="scroll"><table class="heat"><thead><tr><th>${label}</th>${names.map(n => `<th>${esc(n)}</th>`).join("")}</tr></thead>
+  return `<div class="scroll" data-scroll="pnl-${key}"><table class="heat"><thead><tr><th>${label}</th>${names.map(n => `<th>${esc(n)}</th>`).join("")}</tr></thead>
     <tbody>${periods.slice().reverse().map(p => `<tr><td>${keyFmt(p)}</td>${names.map(n => cell(n, p)).join("")}</tr>`).join("")}</tbody></table></div>`;
 }
 
@@ -720,7 +727,7 @@ function openPositions(d) {
   const priced = rows.filter(r => r.unrealised_pnl != null);
   const total = priced.reduce((s, r) => s + r.unrealised_pnl, 0);
   const unpriced = rows.length - priced.length;
-  return `<div class="scroll"><table class="stack"><thead><tr><th>Agent</th><th>Coin</th><th>Side</th><th>Size</th><th>Leverage</th>
+  return `<div class="scroll" data-scroll="positions"><table class="stack"><thead><tr><th>Agent</th><th>Coin</th><th>Side</th><th>Size</th><th>Leverage</th>
     <th>Entry</th><th>Mark</th><th>Unrealised</th><th title="Unrealised P&amp;L as a share of the margin posted">% of margin</th>
     ${hasR ? '<th title="Move so far in units of the first stop distance">R so far</th>' : ""}
     <th title="How far the price can move before the stop is hit (negative: already crossed)">To stop</th>
@@ -736,7 +743,7 @@ function trades(d) {
   const total = d.trades_total ?? d.trades.length, shown = d.trades.length;
   const more = Math.min(200, total - shown);
   const head = `<div class="note" style="margin:0 0 6px">Showing ${fmt(shown, 0)} of ${fmt(total, 0)} trades, newest first.${more > 0 ? ` <button type="button" class="more" data-more="${more}">Show ${fmt(more, 0)} more</button>` : ""}</div>`;
-  return head + '<div class="feed" id="trade-feed">' + d.trades.map(t => {
+  return head + '<div class="feed" data-scroll="trades">' + d.trades.map(t => {
     const res = t.status === "closed"
       ? `<span class="${cls(t.realised_pnl)}">${signed(t.realised_pnl)}</span> <span class="tag">${esc(t.close_reason)}</span> at ${price(t.exit_price)}`
       : '<span class="tag" style="color:#4ea1ff">open</span>';
@@ -756,13 +763,13 @@ function agents(d) {
     <div class="why">${esc(a.strategy)}</div>
     ${a.runs.length ? a.runs.map(r => `<div class="note">${when(r.started_at)} · ${r.seconds ?? "…"}s · ${r.tool_calls ?? 0} tools · ${fmt(r.tokens, 0)} tokens${r.cost_usd != null ? " · $" + fmt(r.cost_usd, 3) : ""}${r.error ? ` · <span class="down">${esc(r.error)}</span>` : ""}${r.summary ? `<div class="why">${esc(r.summary)}</div>` : ""}</div>`).join("")
       : '<div class="note">Not run yet.</div>'}
-    ${journalHtml(a.journal)}</div>`).join("") || '<div class="empty">No agents yet.</div>';
+    ${journalHtml(a.journal, a.name)}</div>`).join("") || '<div class="empty">No agents yet.</div>';
 }
 
-function journalHtml(j) {
+function journalHtml(j, name) {
   if (!j || (!j.plan && !j.theses.length && !j.lessons.length)) return "";
   const item = (label, n) => `<div class="note"><span class="tag">${esc(label)}</span> ${when(n.at)}<div class="why">${esc(n.text)}</div></div>`;
-  return `<details class="journal"><summary class="note">Journal</summary>
+  return `<details class="journal" data-key="journal-${esc(name)}"><summary class="note">Journal</summary>
     ${j.plan ? item("plan", j.plan) : ""}
     ${j.theses.map(t => item("thesis " + (t.symbol || ""), t)).join("")}
     ${j.lessons.map(l => item("lesson", l)).join("")}</details>`;
@@ -774,45 +781,86 @@ function pausedNote(p) {
   return p.all ? ' · <span class="warn">all Claude agents are paused; rule bots still run</span>' : "";
 }
 
-function render(d) {
+// The header line: when the newest value was recorded and when the page
+// last asked. Cheap, so it is redrawn even when nothing else changed.
+function stamp(d) {
+  const f = d.freshness || {};
+  document.getElementById("asof").textContent = "Newest value " +
+    (f.newest_value_at ? when(f.newest_value_at) + " (" + ago(d.as_of, f.newest_value_at) + " ago)" : "none yet") +
+    " · checked " + when(d.as_of) + " · refreshes every minute";
+}
+
+let arenasShown = null;
+function picker(d) {
   const pick = document.getElementById("pick");
-  pick.innerHTML = d.arenas.map(a => `<option value="${esc(a.name)}">${esc(a.title || a.name)}</option>`).join("");
+  const key = JSON.stringify(d.arenas);
+  // Rebuilt only when the list changes, and never under the user's hand.
+  if (key !== arenasShown && document.activeElement !== pick) {
+    pick.innerHTML = d.arenas.map(a => `<option value="${esc(a.name)}">${esc(a.title || a.name)}</option>`).join("");
+    arenasShown = key;
+  }
+  if (d.arena) pick.value = d.arena.name;
+}
+
+function render(d) {
+  picker(d);
   if (!d.arena) {
     document.getElementById("main").innerHTML = '<div class="panel w12 empty">No arena yet. Ask Claude to create one with arena_create.</div>';
     return;
   }
-  pick.value = d.arena.name; chosen = d.arena.name;
+  chosen = d.arena.name;
   document.getElementById("title").innerHTML = esc(d.arena.title || d.arena.name) + `<small>${esc(d.arena.currency)} ${fmt(d.starting_balance, 0)} each</small>`;
-  const st = document.getElementById("state"); st.textContent = d.arena.state; st.className = "state " + d.arena.state;
+  const st = document.getElementById("state"); st.textContent = d.arena.state; st.className = "state " + esc(d.arena.state);
   const f = d.freshness || {};
   const stale = document.getElementById("stale");
   stale.hidden = !f.stale; stale.title = (f.reasons || []).join("; ");
-  document.getElementById("asof").textContent = "Newest value " +
-    (f.newest_value_at ? when(f.newest_value_at) + " (" + ago(d.as_of, f.newest_value_at) + " ago)" : "none yet") +
-    " · checked " + when(d.as_of) + " · refreshes every minute";
+  stamp(d);
   const lead = d.leaderboard[0], bh = (d.benchmarks || {}).buy_and_hold || {};
   const end = d.arena.ends_at ? new Date(d.arena.ends_at) : null;
-  const left = end ? Math.max(0, (end - Date.now()) / 3.6e6) : null;
-  const R = d.arena.rules;
+  const left = end ? Math.max(0, (end - new Date(d.as_of)) / 3.6e6) : null;
+  const R = d.arena.rules || {};
   const freshNote = f.stale
     ? `<div class="panel w12 alert"><b>Data stale:</b> ${esc((f.reasons || []).join("; "))}. The numbers below are the last ones recorded.</div>`
     : (f.lagging || []).length
     ? `<div class="panel w12 note warn" style="margin:0">No new value for over 2 h: ${esc(f.lagging.join(", "))}. Their numbers below are the last ones recorded.</div>`
     : "";
+  const spend = d.runner && d.runner.on
+    ? "Claude agents on · AI spend today " + money(d.runner.spent_today_usd) +
+      (d.runner.daily_cap_usd != null ? " of " + money(d.runner.daily_cap_usd) : "") + " (estimated from tokens)" +
+      (d.runner.exhausted ? ' · <span class="down">daily budget reached: runs paused until 00:00 UTC</span>' : "")
+    : d.runner ? `Claude agents are off (${esc(d.runner.reason)}); rule bots still run` : "";
   document.getElementById("main").innerHTML = freshNote + `
     <div class="panel card w3"><div class="label">Leader</div><div class="value">${lead ? esc(lead.agent) + ` <span class="${cls(lead.return_pct)}" style="font-size:16px">${pct(lead.return_pct)}</span>` : "–"}</div></div>
     <div class="panel card w3"><div class="label">BTC buy &amp; hold</div><div class="value ${cls(bh.return_pct)}">${pct(bh.return_pct)}</div></div>
     <div class="panel card w3"><div class="label">${d.arena.state === "upcoming" ? "Starts" : "Time left"}</div><div class="value">${d.arena.state === "upcoming" ? when(d.arena.starts_at) : left == null ? "no end" : left > 48 ? fmt(left / 24, 1) + " days" : fmt(left, 1) + " h"}</div></div>
-    <div class="panel card w3"><div class="label">Rules</div><div class="note" style="margin-top:6px">stop required: ${R.require_stop ? "yes" : "no"} · risk ≤ ${R.max_risk_pct}% · size ≤ ${R.max_position_pct}% · ≤ ${R.max_open} open · day loss stop ${R.max_daily_loss_pct}% · lev ≤ ${d.arena.max_leverage}x · fee ${d.arena.fee_pct_per_side}%</div></div>
-    <div class="panel w12 note" style="margin:0">${d.runner ? (d.runner.on ? `Claude agents on · AI spend today $${fmt(d.runner.spent_today_usd)}${d.runner.daily_cap_usd != null ? " of $" + fmt(d.runner.daily_cap_usd) : ""}${d.runner.exhausted ? ' · <span class="down">daily budget reached: runs paused until 00:00 UTC</span>' : ""}` : `Claude agents are off (${esc(d.runner.reason)}); rule bots still run`) : ""}${pausedNote(d.paused)}</div>
+    <div class="panel card w3"><div class="label">Rules</div><div class="note" style="margin-top:6px">stop required: ${R.require_stop ? "yes" : "no"} · risk ≤ ${num(R.max_risk_pct)}% · size ≤ ${num(R.max_position_pct)}% · ≤ ${num(R.max_open)} open · day loss stop ${num(R.max_daily_loss_pct)}%${R.max_total_drawdown_pct != null ? ` · total loss stop ${num(R.max_total_drawdown_pct)}%` : ""} · lev ≤ ${lev(d.arena.max_leverage)} · fee ${num(d.arena.fee_pct_per_side)}%</div></div>
+    <div class="panel w12 note" style="margin:0">${spend}${pausedNote(d.paused)}</div>
     <div class="panel w12"><h2>Equity by hour</h2>${chart(d)}</div>
     <div class="panel w12"><h2>Drawdown from peak</h2>${ddChart(d)}</div>
     <div class="panel w12"><h2>Leaderboard</h2>${board(d)}</div>
     <div class="panel w12"><h2>Open positions</h2>${openPositions(d)}</div>
-    <div class="panel w6"><h2>P&amp;L by day</h2>${pnlTable(d.daily_pnl, "Day (UTC)", p => new Date(p).toLocaleDateString(undefined, {month: "short", day: "numeric", timeZone: "UTC"}))}</div>
-    <div class="panel w6"><h2>P&amp;L by hour, last 24</h2>${pnlTable(d.hourly_pnl, "Hour", p => new Date(p).toLocaleTimeString(undefined, {hour: "2-digit", minute: "2-digit"}))}</div>
+    <div class="panel w6"><h2>P&amp;L by day</h2>${pnlTable(d.daily_pnl, "Day (UTC)", p => new Date(p).toLocaleDateString(undefined, {month: "short", day: "numeric", timeZone: "UTC"}), "day")}</div>
+    <div class="panel w6"><h2>P&amp;L by hour, last 24</h2>${pnlTable(d.hourly_pnl, "Hour", p => new Date(p).toLocaleTimeString(undefined, {hour: "2-digit", minute: "2-digit"}), "hour")}</div>
     <div class="panel w8"><h2>Trades</h2>${trades(d)}</div>
-    <div class="panel w4"><h2>Agents</h2><div class="feed">${agents(d)}</div></div>`;
+    <div class="panel w4"><h2>Agents</h2><div class="feed" data-scroll="agents">${agents(d)}</div></div>`;
+}
+
+// What redrawing would otherwise throw away: which journals are open, how
+// far each scrolling box and the page are scrolled.
+function saveView() {
+  const open = new Set([...document.querySelectorAll("details[data-key]")].filter(e => e.open).map(e => e.dataset.key));
+  const scroll = {};
+  for (const e of document.querySelectorAll("[data-scroll]")) scroll[e.dataset.scroll] = [e.scrollTop, e.scrollLeft];
+  return {open, scroll, y: window.scrollY};
+}
+
+function restoreView(v) {
+  for (const e of document.querySelectorAll("details[data-key]")) if (v.open.has(e.dataset.key)) e.open = true;
+  for (const e of document.querySelectorAll("[data-scroll]")) {
+    const at = v.scroll[e.dataset.scroll];
+    if (at) { e.scrollTop = at[0]; e.scrollLeft = at[1]; }
+  }
+  window.scrollTo(0, v.y);
 }
 
 // The page's own address carries the arena and how many trades to show,
@@ -825,27 +873,75 @@ function query() {
   return s ? "?" + s : "";
 }
 
+let shownKey = null, drawn = false, failingSince = null;
+
+// Everything but as_of (the server's clock, new on every request): when
+// that is all that changed, the page keeps what is on screen.
+function dataKey(d) {
+  const {as_of, ...rest} = d;
+  return JSON.stringify(rest);
+}
+
+function failed(why) {
+  failingSince = failingSince || new Date();
+  const retry = '<button type="button" data-retry>Retry now</button>';
+  if (!drawn) {
+    document.getElementById("main").innerHTML = `<div class="panel w12 alert"><b>The dashboard could not load:</b> ${esc(why)}.
+      <div class="note">It tries again every minute. ${retry}</div></div>`;
+    return;
+  }
+  const banner = document.getElementById("banner");
+  banner.hidden = false;
+  banner.innerHTML = `<b>Not refreshing:</b> ${esc(why)}, since ${esc(clock(failingSince))}. The numbers below are the last ones loaded. ${retry}`;
+}
+
 async function load() {
+  let d;
   try {
     const r = await fetch(DATA_URL + query(), {cache: "no-store"});
-    if (!r.ok) throw new Error(r.status);
-    render(await r.json());
+    if (!r.ok) throw new Error("the server answered " + r.status);
+    d = await r.json();
   } catch (e) {
-    document.getElementById("asof").textContent = "Could not refresh (" + e.message + "); retrying";
+    return failed("could not get the data (" + e.message + ")");
+  }
+  try {
+    const key = dataKey(d);
+    if (key !== shownKey) {
+      const view = drawn ? saveView() : null;
+      render(d);
+      if (view) restoreView(view);
+      shownKey = key;
+    } else {
+      stamp(d);
+    }
+    drawn = true; failingSince = null;
+    document.getElementById("banner").hidden = true;
+  } catch (e) {
+    shownKey = null;
+    failed("could not draw the page (" + e.message + ")");
   }
 }
+
+let timer = null;
+// No refresh while the tab is hidden; one at once when it shows again.
+function schedule() {
+  clearInterval(timer);
+  timer = document.hidden ? null : setInterval(load, 60000);
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); schedule(); });
 document.getElementById("pick").addEventListener("change", e => {
   chosen = e.target.value; tradesWanted = TRADES_DEFAULT;
   history.replaceState(null, "", location.pathname + query()); load();
 });
-document.getElementById("main").addEventListener("click", e => {
+document.addEventListener("click", e => {
+  if (e.target.closest("[data-retry]")) { load(); return; }
   const more = e.target.closest("[data-more]");
   if (!more) return;
   tradesWanted = Math.min(TRADES_MAX, tradesWanted + Number(more.dataset.more));
   more.disabled = true; more.textContent = "Loading…";
   history.replaceState(null, "", location.pathname + query()); load();
 });
-load(); setInterval(load, 60000);
+load(); schedule();
 </script>
 </body>
 </html>

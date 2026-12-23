@@ -562,3 +562,155 @@ def test_standings_without_the_new_fields_still_work(monkeypatch):
     json.dumps(d, allow_nan=False)
     assert [r["agent"] for r in d["leaderboard"]] == ["alpha", "beta"]
     assert 'r.status || (r.retired ? "retired" : "")' in dashboard.page()
+
+
+
+# ── The page itself, run in node against real data ───────────────────────────
+
+_HARNESS = r"""
+const fs = require("fs");
+const responses = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const els = {};
+const el = id => els[id] || (els[id] = {id, innerHTML: "", textContent: "", hidden: id === "banner" || id === "stale",
+  title: "", className: "", value: "", addEventListener() {}});
+const listeners = {};
+globalThis.document = {getElementById: el, hidden: false, activeElement: null,
+  addEventListener(type, fn) { listeners[type] = fn; }, querySelectorAll() { return []; }};
+globalThis.window = globalThis; globalThis.scrollY = 0; globalThis.scrollTo = () => {};
+globalThis.location = {pathname: "/arena/k", search: ""};
+globalThis.history = {replaceState() {}};
+let calls = 0, timers = 0;
+globalThis.fetch = async url => {
+  const r = responses[Math.min(calls++, responses.length - 1)];
+  if (r.fail) throw new Error(r.fail);
+  return {ok: r.status === 200, status: r.status, json: async () => r.body};
+};
+globalThis.setInterval = () => ++timers; globalThis.clearInterval = () => {};
+const tick = () => new Promise(r => setTimeout(r, 0));
+const snap = () => ({main: el("main").innerHTML, banner: el("banner").hidden ? null : el("banner").innerHTML,
+                     asof: el("asof").textContent, stale: !el("stale").hidden, timers});
+const out = [];
+/*PAGE*/
+(async () => {
+  await tick(); out.push(snap());
+  for (let i = 1; i < responses.length; i++) {
+    els.main.innerHTML = "UNTOUCHED";
+    await load(); out.push(snap());
+  }
+  document.hidden = true; listeners.visibilitychange(); out.push(snap());
+  console.log(JSON.stringify(out));
+})();
+"""
+
+
+def _run_page(tmp_path, responses):
+    script = re.search(r"<script>(.*)</script>", dashboard.page(), re.S).group(1)
+    (tmp_path / "responses.json").write_text(json.dumps(responses), encoding="utf-8")
+    (tmp_path / "run.js").write_text(_HARNESS.replace("/*PAGE*/", script), encoding="utf-8")
+    done = subprocess.run(["node", str(tmp_path / "run.js"), str(tmp_path / "responses.json")],
+                          capture_output=True, text=True, encoding="utf-8")
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+def _busy_war(monkeypatch):
+    arena = _war()
+    _more_trades(arena, ["ETHUSDT"])
+    _marks_at(monkeypatch, {"BTCUSDT": 104.0})  # ETH has no price
+    alpha = store.agent_by_name(arena["id"], "alpha")
+    service.in_space(alpha["space"], journal.write, "<img src=x onerror=alert(1)> plan", "plan")
+    return arena
+
+
+needs_node = pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+
+
+@needs_node
+def test_the_page_draws_real_data_without_gaps(tmp_path, monkeypatch):
+    _busy_war(monkeypatch)
+    d = dashboard.data("war", trades=1)
+    [first, hidden] = _run_page(tmp_path, [{"status": 200, "body": d}])
+    html = first["main"]
+    for part in ("Leaderboard", "Open positions", "Drawdown from peak", "no price",
+                 "Showing 1 of 2 trades", "Show 1 more", "Trades"):
+        assert part in html, part
+    assert "undefined" not in html and "NaN" not in html
+    assert "<img src=x" not in html and "&lt;img src=x" in html, "agent text is escaped"
+    assert first["banner"] is None and "Newest value" in first["asof"]
+    assert first["timers"] == 1 and hidden["timers"] == 1, "no new timer while hidden"
+
+
+@needs_node
+def test_the_page_skips_redrawing_when_only_the_clock_changed(tmp_path, monkeypatch):
+    _busy_war(monkeypatch)
+    d = dashboard.data("war")
+    later = {**d, "as_of": "2030-01-01T00:00:00+00:00"}
+    changed = {**d, "trades_total": d["trades_total"] + 1}
+    [_, same, redrawn, _] = _run_page(tmp_path, [{"status": 200, "body": d},
+                                                 {"status": 200, "body": later},
+                                                 {"status": 200, "body": changed}])
+    assert same["main"] == "UNTOUCHED", "nothing changed but the clock: no redraw"
+    assert "2030" in same["asof"] or "checked" in same["asof"]
+    assert redrawn["main"] != "UNTOUCHED"
+
+
+@needs_node
+def test_a_failed_first_load_says_so_with_a_retry(tmp_path):
+    [first, _] = _run_page(tmp_path, [{"status": 500, "body": None}])
+    assert "could not load" in first["main"] and "Retry now" in first["main"]
+    assert "500" in first["main"] and "Loading" not in first["main"]
+
+
+@needs_node
+def test_a_failed_refresh_keeps_the_last_data_and_says_since_when(tmp_path, monkeypatch):
+    _busy_war(monkeypatch)
+    d = dashboard.data("war")
+    [ok, broken, back, _] = _run_page(tmp_path, [{"status": 200, "body": d},
+                                                 {"fail": "network down"},
+                                                 {"status": 200, "body": d}])
+    assert "Leaderboard" in ok["main"]
+    assert broken["main"] == "UNTOUCHED", "the last good numbers stay"
+    assert "Not refreshing" in broken["banner"] and "network down" in broken["banner"]
+    assert "Retry now" in broken["banner"]
+    assert back["banner"] is None
+
+
+@needs_node
+def test_a_drawing_error_is_shown_not_swallowed(tmp_path, monkeypatch):
+    _busy_war(monkeypatch)
+    d = dashboard.data("war")
+    d["leaderboard"] = None  # a field the page cannot draw
+    [first, _] = _run_page(tmp_path, [{"status": 200, "body": d}])
+    assert "could not draw the page" in first["main"]
+
+
+@needs_node
+def test_the_stale_badge_lights_up(tmp_path, monkeypatch):
+    _busy_war(monkeypatch)
+    d = dashboard.data("war")
+    d["freshness"] = {**d["freshness"], "stale": True,
+                      "reasons": ["the newest value is 3 h old"]}
+    [first, _] = _run_page(tmp_path, [{"status": 200, "body": d}])
+    assert first["stale"] is True and "Data stale" in first["main"]
+    assert "3 h old" in first["main"]
+
+
+@needs_node
+def test_a_long_arena_with_many_agents_draws(tmp_path, monkeypatch):
+    service.create_arena("war", starting_balance=10_000, days=None)
+    arena = store.get_arena("war")
+    h = 3_600_000
+    first = (store.now_ms() // h - 8_760) * h
+    rows = []
+    for k in range(15):
+        service.add_agent("war", f"a{k}", "trend")
+        agent = store.agent_by_name(arena["id"], f"a{k}")
+        rows += [(arena["id"], agent["id"], first + i * h, first + i * h, 10_000.0 + k + i % 97)
+                 for i in range(8_761)]
+    with store._connect() as conn:
+        conn.executemany("INSERT INTO equity (arena_id, agent_id, hour_ms, at_ms, equity) "
+                         "VALUES (?, ?, ?, ?, ?)", rows)
+    d = dashboard.data("war")
+    assert all(len(v) <= dashboard.MAX_POINTS + 2 for v in d["series"].values())
+    [page, _] = _run_page(tmp_path, [{"status": 200, "body": d}])
+    assert "<svg" in page["main"] and "could not" not in page["main"]
