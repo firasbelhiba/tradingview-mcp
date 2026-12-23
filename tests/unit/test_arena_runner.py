@@ -50,7 +50,8 @@ def _resp(stop, *blocks, tokens=(1000, 100)):
 
 
 class FakeClaude:
-    """Plays back responses and keeps every request it was sent."""
+    """Plays back responses (the last one again once the others are used)
+    and keeps every request it was sent."""
 
     def __init__(self, *responses):
         self.responses = list(responses)
@@ -59,7 +60,7 @@ class FakeClaude:
 
     def _create(self, **params):
         self.requests.append(params)
-        return self.responses.pop(0)
+        return self.responses.pop(0) if len(self.responses) > 1 else self.responses[0]
 
 
 def _arena_and_agent(model=None):
@@ -144,6 +145,9 @@ def test_an_early_stop_runs_no_pending_calls_and_is_recorded():
     out = runner.run_agent(agent, arena, client=fake)
     assert out["error"] == "stopped: max_tokens"
     assert _in(agent["space"], lambda: paper_store.list_positions(paper_store.OPEN)) == []
+    # One more turn to wrap up; the cut-off reply is not sent back.
+    assert len(fake.requests) == 2
+    assert [m["role"] for m in fake.requests[1]["messages"]] == ["user", "system"]
 
 
 def test_a_crash_is_recorded_not_raised():
@@ -175,8 +179,9 @@ def test_request_shape_fallbacks_caching_and_effort(monkeypatch):
     assert req["model"] == "claude-opus-5-6"
     assert req["fallbacks"] == "default" and req["betas"] == [runner._FALLBACK_BETA]
     assert req["cache_control"] == {"type": "ephemeral"}
-    assert req["output_config"] == {"effort": "high"}
-    assert "thinking" not in req and "tool_choice" not in req
+    assert req["tools"][-1]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert req["output_config"] == {"effort": "high"} and req["max_tokens"] == 32_000
+    assert req["thinking"] == {"type": "adaptive"} and "tool_choice" not in req
     assert "Trend following on BTC 4h." in req["system"]
     assert "UTC" in req["messages"][0]["content"], "the time is in the turn"
     assert "UTC" not in req["system"], "the system prompt stays cacheable"
@@ -217,22 +222,24 @@ def test_run_now_is_owner_only_and_needs_the_switch():
 
 
 def test_the_schedule_respects_interval_retirement_and_daily_cap(monkeypatch):
+    day = (store.now_ms() // 86_400_000 + 1) * 86_400_000
+    now = day + (13 * 60 + 31) * 60_000  # 13:31 UTC
+    monkeypatch.setattr(store, "now_ms", lambda: now)
     agent, arena = _arena_and_agent()
-    now = store.now_ms()
     assert [a["name"] for a, _ in runner.due_agents(now)] == ["bot"]
 
     run = store.start_run(agent["id"], "m")
     store.finish_run(run)
-    assert runner.due_agents(now + 59 * 60_000) == [], "every 60 minutes"
-    assert len(runner.due_agents(now + 61 * 60_000)) == 1
+    minute = 60_000
+    assert runner.due_agents(day + (14 * 60 + 1) * minute) == [], "waits for the 14:00 close"
+    assert len(runner.due_agents(day + (14 * 60 + 3) * minute)) == 1, "just after it"
 
     monkeypatch.setenv("TRADINGVIEW_MCP_AGENT_DAILY_RUNS", "1")
-    assert runner.due_agents(now + 61 * 60_000) == [] or \
-        (now + 61 * 60_000) // 86_400_000 != now // 86_400_000
+    assert runner.due_agents(day + (14 * 60 + 3) * minute) == []
 
     monkeypatch.delenv("TRADINGVIEW_MCP_AGENT_DAILY_RUNS")
     service.retire_agent("war", "bot")
-    assert runner.due_agents(now + 61 * 60_000) == []
+    assert runner.due_agents(day + (14 * 60 + 3) * minute) == []
 
 
 def test_an_unfinished_run_blocks_a_second_one_until_it_looks_crashed():
@@ -241,8 +248,9 @@ def test_an_unfinished_run_blocks_a_second_one_until_it_looks_crashed():
     agent = store.agent_by_name(store.get_arena("war")["id"], "fast")
     store.start_run(agent["id"], "m")  # started, never finished
     now = store.now_ms()
-    assert runner.due_agents(now + 30 * 60_000) == [], "still running"
-    assert len(runner.due_agents(now + 61 * 60_000)) == 1, "crashed: try again"
+    window = runner._orphan_window_ms()  # the run time limit and one slow call
+    assert runner.due_agents(now + window - 60_000) == [], "still running"
+    assert len(runner.due_agents(now + window + 60_000)) == 1, "cut off: try again"
 
 
 # ── Cost ──────────────────────────────────────────────────────────────────────
