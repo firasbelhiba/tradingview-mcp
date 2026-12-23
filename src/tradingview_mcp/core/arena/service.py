@@ -113,6 +113,27 @@ def create_arena(name: str, starting_balance: float = 10_000.0,
     refused = _owner_only("create an arena")
     if refused:
         return refused
+    s = _arena_settings(name, starting_balance, days, starts_in_minutes,
+                        fee_pct, max_leverage, rules)
+    if "error" in s:
+        return s
+    starts_ms = store.now_ms() + int(s["starts_in_minutes"] * 60_000)
+    ends_ms = None if s["days"] is None else starts_ms + int(s["days"] * 86_400_000)
+    arena = store.add_arena(s["name"], title, starts_ms, ends_ms, s["starting_balance"],
+                            s["fee_pct"], s["max_leverage"], s["rules"])
+    return {
+        "created": describe_arena(arena),
+        **dashboard_link(),
+        "next": "Add agents with arena_add_agent; each gets its own wallet "
+                "and private link.",
+    }
+
+
+def _arena_settings(name: str, starting_balance: Any, days: Any,
+                    starts_in_minutes: Any, fee_pct: Any, max_leverage: Any,
+                    rules: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """An arena's settings checked and normalised, or the refusal (a dict
+    with "error"). Writes nothing, so a caller can check before creating."""
     name = (name or "").strip().lower()
     if not store.NAME_RE.match(name):
         return make_error(
@@ -174,17 +195,9 @@ def create_arena(name: str, starting_balance: float = 10_000.0,
             merged[key] = value or None  # 0 turns it off
             continue
         merged[key] = bool(value) if key == "require_stop" else float(value)
-
-    starts_ms = store.now_ms() + int(starts_in_minutes * 60_000)
-    ends_ms = None if days is None else starts_ms + int(days * 86_400_000)
-    arena = store.add_arena(name, title, starts_ms, ends_ms, starting_balance,
-                            fee_pct, max_leverage, merged)
-    return {
-        "created": describe_arena(arena),
-        **dashboard_link(),
-        "next": "Add agents with arena_add_agent; each gets its own wallet "
-                "and private link.",
-    }
+    return {"name": name, "starting_balance": starting_balance, "days": days,
+            "starts_in_minutes": starts_in_minutes, "fee_pct": fee_pct,
+            "max_leverage": max_leverage, "rules": merged}
 
 
 def dashboard_link() -> Dict[str, str]:
@@ -441,10 +454,27 @@ def _runs_per_day(every_minutes: int) -> float:
     return min(1440 / max(5, int(every_minutes or 60)), float(cap))
 
 
+def _claude_usd_per_day(price) -> float:
+    """Estimated USD a day of every active Claude agent in every arena that
+    is not over; ``price(model)`` gives (USD per run, runs measured)."""
+    from tradingview_mcp.core.arena import rulebots
+
+    total = 0.0
+    if store.db_path().exists():
+        for arena in store.list_arenas():
+            if store.arena_state(arena) == "finished":
+                continue
+            for agent in store.list_agents(arena["id"], include_retired=False):
+                m = agent.get("model") or _DEFAULT_MODEL
+                if not rulebots.is_rule(m):
+                    total += price(m)[0] * _runs_per_day(agent["every_minutes"])
+    return total
+
+
 def cost_estimate(model: str, every_minutes: int) -> Dict[str, Any]:
     """What a Claude agent would cost a day, and whether every Claude agent
     together fits the shared daily cap. An estimate, labelled as one."""
-    from tradingview_mcp.core.arena import rulebots, runner
+    from tradingview_mcp.core.arena import runner
 
     prices: Dict[str, Tuple[float, int]] = {}
 
@@ -455,15 +485,7 @@ def cost_estimate(model: str, every_minutes: int) -> Dict[str, Any]:
 
     per_run, measured = price(model)
     per_day = per_run * _runs_per_day(every_minutes)
-    total = 0.0
-    if store.db_path().exists():
-        for arena in store.list_arenas():
-            if store.arena_state(arena) == "finished":
-                continue
-            for agent in store.list_agents(arena["id"], include_retired=False):
-                m = agent.get("model") or _DEFAULT_MODEL
-                if not rulebots.is_rule(m):
-                    total += price(m)[0] * _runs_per_day(agent["every_minutes"])
+    total = _claude_usd_per_day(price)
     cap = runner.daily_budget_usd()
     fits = cap is None or total <= cap
     out: Dict[str, Any] = {
@@ -487,6 +509,294 @@ def cost_estimate(model: str, every_minutes: int) -> Dict[str, Any]:
             "(every_minutes) or on a cheaper model (claude-sonnet-5-6, "
             "claude-haiku-5-5).")
     return out
+
+
+# ── One-call setup ────────────────────────────────────────────────────────────
+
+# When no roster is given: three templates on Opus and one on Sonnet, the
+# Sonnet one on the same template as an Opus one so the two models can be
+# compared like for like. All decide on 4h candles, which keeps the four
+# under the default $10 daily cap by the list-price estimate.
+QUICKSTART_ROSTER: Tuple[Dict[str, str], ...] = (
+    {"template": "trend", "model": "claude-opus-5-6", "effort": "medium"},
+    {"template": "breakout", "model": "claude-opus-5-6", "effort": "medium"},
+    {"template": "rotation", "model": "claude-opus-5-6", "effort": "medium"},
+    {"template": "trend", "model": "claude-sonnet-5-6", "effort": "medium"},
+)
+QUICKSTART_MAX_AGENTS = 12
+_ENTRY_KEYS = ("name", "template", "model", "effort", "strategy", "every_minutes")
+
+
+def _rule_bot_names() -> List[Tuple[str, str]]:
+    """(model, agent name) for each rule bot, e.g. rule-ema-trend."""
+    from tradingview_mcp.core.arena import rulebots
+
+    return [(model, ("rule-" + model.split(":", 1)[1])[:15]) for model in rulebots.BOTS]
+
+
+def _default_agent_name(template: Optional[str], model: str, taken: set) -> str:
+    """"<template>-<model family>", e.g. trend-opus, cut to fit 15
+    characters, numbered when taken."""
+    parts = model.split("-")
+    family = parts[1] if len(parts) > 1 and parts[0] == "claude" else parts[0]
+    family = _name_chars(family)[:6] or "claude"
+    head = _name_chars(template or "custom")[:8].rstrip("-") or "custom"
+    base = f"{head}-{family}"
+    if base not in taken:
+        return base
+    n = 2
+    while f"{base[:12].rstrip('-')}-{n}" in taken:
+        n += 1
+    return f"{base[:12].rstrip('-')}-{n}"
+
+
+def _name_chars(text: str) -> str:
+    """Lowercase letters, digits and hyphens only."""
+    import re
+
+    return re.sub(r"[^a-z0-9-]", "", str(text).lower())
+
+
+def _check_roster(agents: Optional[List[Any]], include_rule_bots: bool
+                  ) -> Tuple[Optional[dict], List[Dict[str, Any]]]:
+    """Every Claude agent of a quickstart checked before anything is made:
+    (refusal, entries). Entries are normalised, names filled in."""
+    from tradingview_mcp.core.arena import rulebots, runner, templates
+
+    def bad(message: str, **extra: Any) -> Tuple[dict, List[Dict[str, Any]]]:
+        return (make_error(ErrorCode.INVALID_PARAMETER,
+                           message + " Nothing was created.", retryable=False,
+                           **extra), [])
+
+    raw_list = [dict(e) for e in QUICKSTART_ROSTER] if agents is None else agents
+    if not isinstance(raw_list, (list, tuple)):
+        return bad("agents must be a list of {name, template, model, effort}.")
+    if not raw_list and not include_rule_bots:
+        return bad("No agents and no rule bots: there would be nobody to race.")
+    if len(raw_list) > QUICKSTART_MAX_AGENTS:
+        return bad(f"At most {QUICKSTART_MAX_AGENTS} Claude agents in one quickstart "
+                   f"({len(raw_list)} given).")
+    taken = {n for _, n in _rule_bot_names()} if include_rule_bots else set()
+    entries: List[Dict[str, Any]] = []
+    for i, raw in enumerate(raw_list, 1):
+        where = f"Agent {i}"
+        if not isinstance(raw, dict):
+            return bad(f"{where} must be an object like "
+                       "{\"template\": \"trend\", \"model\": \"claude-opus-5-6\"}.")
+        unknown = sorted(set(raw) - set(_ENTRY_KEYS))
+        if unknown:
+            return bad(f"{where} has unknown fields {', '.join(unknown)}. Fields: "
+                       + ", ".join(_ENTRY_KEYS) + ".", agent=i)
+        template = str(raw.get("template") or "").strip().lower() or None
+        strategy = str(raw.get("strategy") or "").strip() or None
+        if template and not templates.get(template):
+            return bad(f"{where}: no template {template!r}. Templates: "
+                       + ", ".join(templates.TEMPLATES) + ".", agent=i)
+        if not template and not strategy:
+            return bad(f"{where} needs a template (see arena_templates) or a strategy.",
+                       agent=i)
+        model = str(raw.get("model") or _DEFAULT_MODEL).strip()
+        if rulebots.is_rule(model):
+            return bad(f"{where}: rule bots are added with include_rule_bots; list "
+                       "only Claude agents here.", agent=i)
+        problem = runner.model_problem(model)
+        if problem:
+            return bad(f"{where}: {problem}", agent=i)
+        effort = raw.get("effort")
+        if _effort_problem(effort):
+            return bad(f"{where}: no effort level {effort!r}. Levels: "
+                       + ", ".join(runner.EFFORTS) + ", or omit it for the server "
+                       "default.", agent=i)
+        effort = str(effort).strip().lower() if effort is not None else None
+        every = raw.get("every_minutes")
+        if every is None:
+            every = int(templates.get(template)["every_minutes"]) if template else 60
+        try:
+            if isinstance(every, bool):
+                raise TypeError("a yes/no is not a number of minutes")
+            every = max(5, min(int(every), 1440))
+        except (TypeError, ValueError):
+            return bad(f"{where}: every_minutes must be a whole number, 5 to 1440.",
+                       agent=i)
+        name = raw.get("name")
+        if name is not None:
+            name = str(name).strip().lower()
+            if not store.NAME_RE.match(name):
+                return bad(f"{where}: an agent name is 1-15 characters: lowercase "
+                           "letters, digits and hyphens, e.g. 'trend-opus'.", agent=i)
+            if name in taken:
+                return bad(f"{where}: the name {name!r} is used twice"
+                           + (" (rule bots are named rule-...)."
+                              if name.startswith("rule-") else "."), agent=i)
+            taken.add(name)
+        entries.append({"name": name, "template": template, "strategy": strategy,
+                        "model": model, "effort": effort, "every_minutes": every})
+    for entry in entries:  # after every given name is known
+        if entry["name"] is None:
+            entry["name"] = _default_agent_name(entry["template"], entry["model"], taken)
+            taken.add(entry["name"])
+    return None, entries
+
+
+def _undo_arena(record: Dict[str, Any]) -> None:
+    """Take back an arena whose setup failed part way: close its agents'
+    links and delete its rows."""
+    for agent in store.list_agents(record["id"]):
+        try:
+            spaces.remove(agent["space"])
+        except Exception:  # noqa: BLE001 - the rows go regardless
+            pass
+    store.delete_arena(record["id"])
+
+
+def quickstart(name: str, days: Optional[float] = 7.0,
+               starting_balance: float = 10_000.0,
+               agents: Optional[List[Any]] = None, include_rule_bots: bool = True,
+               starts_in_minutes: float = 10.0,
+               max_total_drawdown_pct: Optional[float] = DEFAULT_TOTAL_DRAWDOWN_PCT,
+               title: Optional[str] = None) -> dict:
+    """Set up a whole AI trading war in one call: the arena with a delayed
+    start, every Claude agent listed and fresh copies of the rule bots, all
+    entered before the start so everyone races the same window against the
+    same BTC benchmark. Checks everything first and creates nothing when any
+    part is wrong. Returns the dashboard link, each agent's link and the
+    projected spend per day against the daily cap (an estimate)."""
+    refused = _owner_only("start an arena")
+    if refused:
+        return refused
+    from tradingview_mcp.core.arena import runner
+
+    try:
+        starts_in_minutes = float(10.0 if starts_in_minutes is None else starts_in_minutes)
+    except (TypeError, ValueError):
+        starts_in_minutes = -1.0
+    if not 1 <= starts_in_minutes <= 10_080:
+        return make_error(ErrorCode.INVALID_PARAMETER,
+                          "starts_in_minutes must be 1 to 10,080 (a week): every "
+                          "agent is entered before the start. Nothing was created.",
+                          retryable=False)
+    rules = {"max_total_drawdown_pct": (DEFAULT_TOTAL_DRAWDOWN_PCT
+                                        if max_total_drawdown_pct is None
+                                        else max_total_drawdown_pct)}
+    settings = _arena_settings(name, starting_balance, days, starts_in_minutes,
+                               0.05, 5.0, rules)
+    if "error" in settings:
+        settings["error"]["message"] += " Nothing was created."
+        return settings
+    include_rule_bots = bool(include_rule_bots)
+    problem, entries = _check_roster(agents, include_rule_bots)
+    if problem:
+        return problem
+
+    # The projection, before anything is made: the arenas already running
+    # plus this roster, at list prices.
+    prices: Dict[str, Tuple[float, int]] = {}
+
+    def price(m: str) -> Tuple[float, int]:
+        if m not in prices:
+            prices[m] = _run_price(m)
+        return prices[m]
+
+    others = _claude_usd_per_day(price)
+    per_agent = {e["name"]: price(e["model"])[0] * _runs_per_day(e["every_minutes"])
+                 for e in entries}
+    this_arena = sum(per_agent.values())
+    cap = runner.daily_budget_usd()
+    total = others + this_arena
+    fits = cap is None or total <= cap
+    measured = sorted({e["model"] for e in entries if price(e["model"])[1]})
+
+    created = create_arena(settings["name"], settings["starting_balance"], settings["days"],
+                           settings["starts_in_minutes"], title=title, rules=rules)
+    if "error" in created:
+        return created
+    record = store.get_arena(settings["name"])
+    added: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+    bots: List[Tuple[str, Dict[str, Any]]] = []
+    try:
+        for e in entries:
+            out = add_agent(record["name"], e["name"], e["strategy"], e["model"],
+                            e["every_minutes"], e["template"], False, e["effort"])
+            if "error" in out:
+                raise RuntimeError(f"{e['name']}: {out['error'].get('message')}")
+            added.append((e, out))
+        if include_rule_bots:
+            for model, bot_name in _rule_bot_names():
+                out = add_agent(record["name"], bot_name, None, model)
+                if "error" in out:
+                    raise RuntimeError(f"{bot_name}: {out['error'].get('message')}")
+                bots.append((model, out))
+    except Exception as exc:  # noqa: BLE001 - undone, then reported
+        _undo_arena(record)
+        return make_error(ErrorCode.INTERNAL_ERROR,
+                          f"Setting up the arena failed ({exc}). It was undone: "
+                          "nothing was created.", retryable=True)
+
+    final = store.get_arena(record["id"])
+    claude_rows = []
+    for e, out in added:
+        row = {**{k: out["agent"][k] for k in ("name", "model", "template", "effort",
+                                               "runs_every_minutes")},
+               "usd_per_day_estimate": round(per_agent[e["name"]], 2)}
+        for key in ("agent_link", "link_suffix"):
+            if key in out:
+                row[key] = out[key]
+        claude_rows.append(row)
+    bot_rows = [{"name": out["agent"]["name"], "model": model,
+                 "runs_every_minutes": out["agent"]["runs_every_minutes"],
+                 "usd_per_day_estimate": 0.0} for model, out in bots]
+
+    warnings: List[str] = []
+    if not fits:
+        warnings.append(
+            f"Over the daily cap: together the Claude agents would spend about "
+            f"${total:.2f} a day (this arena ${this_arena:.2f}, others "
+            f"${others:.2f}) against a ${cap:.2f} cap. Runs are paced, so some "
+            "turns are skipped, and once the cap is reached every Claude agent "
+            "waits until 00:00 UTC. Fewer agents, longer intervals or cheaper "
+            "models fit more in.")
+    on, why = runner.enabled()
+    if entries and not on:
+        warnings.append(
+            f"The agent runner is off ({why}): the Claude agents will not run. "
+            "On the server, set TRADINGVIEW_MCP_AGENTS=on and ANTHROPIC_API_KEY, "
+            "then restart it. Rule bots run anyway. To drive a Claude agent from "
+            "your own Claude plan meanwhile, use arena_agent_recipe.")
+    elif entries and paused_all():
+        warnings.append("Claude agents are paused everywhere: arena_resume with "
+                        "arena='all' lets them run.")
+    base = public_url()
+    return {
+        "created": describe_arena(final),
+        **dashboard_link(),
+        "claude_agents": claude_rows,
+        "rule_bots": bot_rows,
+        "links_note": (
+            "Each agent link opens only that agent's wallet: treat it as a "
+            "secret. "
+            + ("agent_link is the full address." if base else
+               "Append link_suffix to the server's base address (in place of /mcp).")),
+        "cost": {
+            "this_arena_usd_per_day": round(this_arena, 2),
+            "other_arenas_usd_per_day": round(others, 2),
+            "all_claude_agents_usd_per_day": round(total, 2),
+            "daily_cap_usd": cap,
+            "fits_daily_cap": fits,
+            "basis": (
+                "Estimate at list prices, not a bill. "
+                + (f"Average of past runs for {', '.join(measured)}; " if measured else "")
+                + "models with fewer than 3 past runs use an assumed run of about "
+                  "ten model calls. Higher effort usually costs more than that. "
+                  "Rule bots cost nothing."),
+        },
+        "runner": {"on": on, "reason": None if on else why,
+                   "claude_agents_paused": paused_all()},
+        "warnings": warnings,
+        "next": ("Every agent joined before the start, so all share one window and "
+                 "one BTC benchmark. Watch it on the dashboard, or with "
+                 "arena_standings once it starts."),
+        "as_of": store.iso(store.now_ms()),
+    }
 
 
 def stop_arena(arena: str) -> dict:

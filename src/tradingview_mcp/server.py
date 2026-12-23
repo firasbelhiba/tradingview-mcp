@@ -3393,6 +3393,39 @@ async def arena_agent(
         return exception_to_envelope(e, context="arena_agent")
 
 
+@mcp.tool(annotations=ToolAnnotations(title="Quick-Start Arena War", readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
+async def arena_quickstart(
+    name: Annotated[str, Field(description="Short id for the new arena, 1-15 lowercase letters, digits or hyphens, e.g. \"jan-war\"")],
+    days: Annotated[Optional[float], Field(description="How long it runs; omit or 0 for no end")] = 7.0,
+    starting_balance: Annotated[float, Field(description="Each agent's starting balance in USDT")] = 10000.0,
+    agents: Annotated[Optional[List[dict]], Field(description="The Claude agents, each {\"template\": one of trend, range, breakout, positioning, rotation, firas-swing; \"model\": e.g. claude-opus-5-6, claude-sonnet-5-6, claude-haiku-5-5; \"effort\": low, medium, high, xhigh or max; \"name\": optional, default <template>-<model family>}. Optional too: \"strategy\" (added to the template, or used alone) and \"every_minutes\". Omit for the default roster: trend, breakout and rotation on claude-opus-5-6 plus trend on claude-sonnet-5-6, all at medium effort. Up to 12")] = None,
+    include_rule_bots: Annotated[bool, Field(description="Also enter fresh copies of the three free rule bots (rule-ema-trend, rule-rsi-dip, rule-breakout) as baselines")] = True,
+    starts_in_minutes: Annotated[float, Field(description="Delay before trading opens, 1-10080; every agent is entered before it")] = 10.0,
+    max_total_drawdown_pct: Annotated[Optional[float], BeforeValidator(_not_yes_no), Field(description="Down this much from the starting balance: no new trades (default 25; 0 turns it off)")] = 25.0,
+    title: Annotated[Optional[str], Field(description="Display title for the dashboard")] = None,
+) -> dict:
+    """Start an AI trading war in one call: an arena, its Claude agents and free rule bots.
+
+    OWNER ONLY. Creates the arena with a delayed start, enters every Claude
+    agent listed and fresh copies of the three rule bots before the start,
+    so all race the same window against BTC buy-and-hold. Checks every
+    template, model and effort first and creates nothing if any is wrong.
+    Default roster when agents is omitted: trend, breakout and rotation on
+    claude-opus-5-6 plus trend on claude-sonnet-5-6, all at medium effort
+    (all decide on 4h candles, chosen to fit the default $10 daily cap).
+    Returns the dashboard link, each agent's private link, the projected
+    $/day against the daily cap (an estimate at list prices) and warnings
+    when it is over the cap or the agent runner is off.
+    """
+    try:
+        from tradingview_mcp.core.arena import service as svc
+        return await asyncio.to_thread(
+            svc.quickstart, name, days, starting_balance, agents, include_rule_bots,
+            starts_in_minutes, max_total_drawdown_pct, title)
+    except Exception as e:
+        return exception_to_envelope(e, context="arena_quickstart")
+
+
 @mcp.tool(annotations=ToolAnnotations(title="Server Status", readOnlyHint=True, destructiveHint=False, openWorldHint=False))
 async def server_status() -> dict:
     """How this server is doing. OWNER ONLY.

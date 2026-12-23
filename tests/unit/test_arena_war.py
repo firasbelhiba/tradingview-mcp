@@ -193,3 +193,173 @@ def test_an_older_database_gains_the_columns_with_nulls(tmp_path):
     assert old["template"] is None and old["effort"] is None
     shown = service.describe_agent(old)
     assert shown["effort"] == "medium" and shown["effort_source"] == "server default"
+
+
+# ── One-call setup ────────────────────────────────────────────────────────────
+
+def _no_arena_left():
+    assert store.get_arena("war") is None
+    assert not any(e.get("name", "").startswith("ar-")
+                   for e in spaces.read_registry()["spaces"].values())
+
+
+def test_quickstart_enters_the_default_roster_and_rule_bots_before_the_start():
+    out = service.quickstart("war")
+    assert "error" not in out, out
+    arena = store.get_arena("war")
+    assert out["created"]["state"] == "upcoming"
+    assert [a["name"] for a in out["claude_agents"]] == [
+        "trend-opus", "breakout-opus", "rotation-opus", "trend-sonnet"]
+    assert [a["model"] for a in out["claude_agents"]] == [
+        "claude-opus-5-6"] * 3 + ["claude-sonnet-5-6"]
+    assert all(a["effort"] == "medium" for a in out["claude_agents"])
+    assert [a["template"] for a in out["claude_agents"]] == [
+        "trend", "breakout", "rotation", "trend"]
+    assert [b["name"] for b in out["rule_bots"]] == [
+        "rule-ema-trend", "rule-rsi-dip", "rule-breakout"]
+    everyone = store.list_agents(arena["id"])
+    assert len(everyone) == 7
+    assert all(a["created_ms"] < arena["starts_ms"] for a in everyone), "nobody joins late"
+    assert all(_agent(a["name"])["effort"] == "medium" for a in out["claude_agents"])
+    wallet = _as(_agent("trend-opus")["space"], paper_store.get_wallet)
+    assert wallet["cash"] == 10_000
+    assert out["dashboard_path"].startswith("/arena/")
+    assert all(a["link_suffix"].startswith("/u/") and "agent_link" not in a
+               for a in out["claude_agents"])
+    cost = out["cost"]
+    assert 0 < cost["this_arena_usd_per_day"] <= 10 and cost["fits_daily_cap"] is True
+    assert cost["daily_cap_usd"] == 10.0 and "Estimate" in cost["basis"]
+    assert all(b["usd_per_day_estimate"] == 0.0 for b in out["rule_bots"])
+    assert any("runner is off" in w for w in out["warnings"])
+    assert out["runner"]["on"] is False
+
+
+def test_quickstart_gives_full_links_when_the_server_knows_its_address(monkeypatch):
+    monkeypatch.setenv("TRADINGVIEW_MCP_PUBLIC_URL", "https://mcp.example.com/mcp")
+    out = service.quickstart("war", agents=[{"template": "range"}], include_rule_bots=False)
+    assert out["dashboard_url"].startswith("https://mcp.example.com/arena/")
+    row = out["claude_agents"][0]
+    assert row["agent_link"] == "https://mcp.example.com" + row["link_suffix"]
+    assert out["rule_bots"] == []
+
+
+def test_quickstart_takes_a_roster_and_names_each_agent():
+    out = service.quickstart("war", days=3, starting_balance=2500, include_rule_bots=False,
+                             starts_in_minutes=30, max_total_drawdown_pct=0, agents=[
+                                 {"template": "range", "model": "claude-haiku-5-5",
+                                  "effort": "low"},
+                                 {"template": "range", "model": "claude-haiku-5-5"},
+                                 {"name": "mine", "strategy": "Only BTC longs on dips.",
+                                  "every_minutes": 120},
+                                 {"template": "firas-swing", "model": "claude-sonnet-5-6",
+                                  "effort": "XHIGH", "strategy": "Also watch ETH."}])
+    assert "error" not in out, out
+    names = [a["name"] for a in out["claude_agents"]]
+    assert names == ["range-haiku", "range-haiku-2", "mine", "firas-sw-sonnet"]
+    assert _agent("range-haiku")["effort"] == "low"
+    assert _agent("range-haiku-2")["effort"] is None, "omitted: the server default"
+    assert _agent("mine")["every_minutes"] == 120 and _agent("mine")["template"] is None
+    swing = _agent("firas-sw-sonnet")
+    assert swing["effort"] == "xhigh" and swing["strategy"].endswith("Also: Also watch ETH.")
+    arena = store.get_arena("war")
+    assert arena["starting_balance"] == 2500
+    assert arena["rules"]["max_total_drawdown_pct"] is None, "0 turns it off"
+    assert arena["starts_ms"] - store.now_ms() > 25 * 60_000
+
+
+@pytest.mark.parametrize("entry, words", [
+    ({"template": "scalper"}, "no template 'scalper'"),
+    ({"template": "trend", "model": "gpt-9"}, "not one this runner works with"),
+    ({"template": "trend", "effort": "turbo"}, "no effort level 'turbo'"),
+    ({"template": "trend", "colour": "red"}, "unknown fields colour"),
+    ({"template": "trend", "model": "rule:ema-trend"}, "include_rule_bots"),
+    ({"model": "claude-opus-5-6"}, "needs a template"),
+    ({"template": "trend", "name": "Bad Name"}, "1-15 characters"),
+    ({"template": "trend", "name": "rule-rsi-dip"}, "used twice"),
+    ({"template": "trend", "every_minutes": "often"}, "every_minutes"),
+    ("trend", "must be an object"),
+])
+def test_quickstart_creates_nothing_when_an_entry_is_wrong(entry, words):
+    out = service.quickstart("war", agents=[{"template": "trend"}, entry])
+    assert out["error"]["code"] == "INVALID_PARAMETER", out
+    assert words in out["error"]["message"] and "Nothing was created" in out["error"]["message"]
+    _no_arena_left()
+
+
+def test_quickstart_refuses_a_name_used_twice_and_bad_arena_settings():
+    out = service.quickstart("war", agents=[{"template": "trend", "name": "a"},
+                                            {"template": "range", "name": "a"}])
+    assert "used twice" in out["error"]["message"]
+    for kwargs in ({"starts_in_minutes": 0}, {"days": 999}, {"starting_balance": 5},
+                   {"max_total_drawdown_pct": 300}):
+        out = service.quickstart("war", **kwargs)
+        assert out["error"]["code"] == "INVALID_PARAMETER", kwargs
+        assert "Nothing was created" in out["error"]["message"]
+    assert "error" in service.quickstart("Bad Name")
+    assert "error" in service.quickstart("war", agents=[], include_rule_bots=False)
+    assert "error" in service.quickstart("war", agents=[{"template": "trend"}] * 13)
+    _no_arena_left()
+    service.create_arena("war")
+    assert "already exists" in service.quickstart("war")["error"]["message"]
+
+
+def test_quickstart_warns_over_the_cap_and_counts_the_other_arenas(monkeypatch):
+    service.create_arena("old")
+    service.add_agent("old", "busy", "x", every_minutes=60)
+    monkeypatch.setenv("TRADINGVIEW_MCP_AGENT_DAILY_USD", "2")
+    out = service.quickstart("war", include_rule_bots=False)
+    cost = out["cost"]
+    assert cost["other_arenas_usd_per_day"] > 0
+    assert cost["all_claude_agents_usd_per_day"] == pytest.approx(
+        cost["this_arena_usd_per_day"] + cost["other_arenas_usd_per_day"], abs=0.02)
+    assert cost["fits_daily_cap"] is False
+    assert any(w.startswith("Over the daily cap") for w in out["warnings"])
+    assert len(out["claude_agents"]) == 4, "a warning, not a refusal"
+
+
+def test_quickstart_does_not_warn_about_a_runner_that_is_on(monkeypatch):
+    monkeypatch.setattr(runner, "enabled", lambda: (True, "on"))
+    out = service.quickstart("war")
+    assert out["runner"]["on"] is True
+    assert not any("runner is off" in w for w in out["warnings"])
+    only_bots = service.quickstart("bots", agents=[])
+    assert [b["name"] for b in only_bots["rule_bots"]][0] == "rule-ema-trend"
+    assert only_bots["claude_agents"] == [] and only_bots["cost"]["this_arena_usd_per_day"] == 0
+
+
+def test_a_quickstart_that_fails_part_way_is_undone(monkeypatch):
+    real = service.add_agent
+    calls = {"n": 0}
+
+    def flaky(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 3:
+            raise OSError("disk full")
+        return real(*args, **kwargs)
+    monkeypatch.setattr(service, "add_agent", flaky)
+    out = service.quickstart("war")
+    assert out["error"]["code"] == "INTERNAL_ERROR"
+    assert "undone" in out["error"]["message"] and "disk full" in out["error"]["message"]
+    _no_arena_left()
+    monkeypatch.setattr(service, "add_agent", real)
+    assert "error" not in service.quickstart("war"), "the name is free again"
+
+
+def test_only_the_owner_can_quickstart():
+    spaces.add("friend")
+    out = _as("friend", service.quickstart, "war")
+    assert out["error"]["code"] == "INVALID_PARAMETER" and "owner" in out["error"]["message"]
+    _no_arena_left()
+
+
+def test_the_quickstart_tool_takes_a_list_of_agents():
+    import asyncio
+
+    from tradingview_mcp import sdk, server
+
+    out = asyncio.run(server.mcp.call_tool("arena_quickstart", {
+        "name": "viaapi", "include_rule_bots": False,
+        "agents": [{"template": "trend", "model": "claude-sonnet-5-6", "effort": "high"}]}))
+    body = json.loads(sdk.result_text(out))
+    assert body["claude_agents"][0]["name"] == "trend-sonnet"
+    assert body["claude_agents"][0]["effort"] == "high"
