@@ -8,6 +8,13 @@ import pytest
 from tradingview_mcp.core.services import crypto_analysis_service as svc
 
 
+@pytest.fixture(autouse=True)
+def _no_binance_plan_context(monkeypatch):
+    # The trade plan reads Binance candles when it can; these tests pin the
+    # TradingView path and stay offline. test_trade_plan_sides covers Binance.
+    monkeypatch.setattr(svc, "_binance_plan_context", lambda symbol, timeframe: None)
+
+
 # ── Symbol conversion ─────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("pair,expected", [

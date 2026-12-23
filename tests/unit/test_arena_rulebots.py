@@ -25,6 +25,9 @@ def _isolated(tmp_path, monkeypatch):
         monkeypatch.setattr(mod, "mark_price", lambda s, m: (PRICE["v"], "test"))
         monkeypatch.setattr(mod, "bars_since", lambda s, since, m, now_ms=None: ([], "1m"))
         monkeypatch.setattr(mod, "funding_cost", lambda *a, **k: (0.0, 0))
+    # position_size reads the 4h ATR from Binance for its stop check.
+    from tradingview_mcp.core.services import decision_service
+    monkeypatch.setattr(decision_service, "_atr_4h", lambda s: None)
     yield
     for mod in (paper_store, store, journal):
         mod._initialised.clear()

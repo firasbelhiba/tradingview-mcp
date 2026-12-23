@@ -178,11 +178,14 @@ def test_open_interest_unwinding(monkeypatch):
     (-10.0, -2.0, "long_liquidation"),
 ])
 def test_oi_price_quadrant(monkeypatch, oi_delta, price_change, expected):
+    # The read pairs OI and price over the same 24h; with no value column
+    # the 24h ticker change is the price side.
     start = 100000.0
+    day = 24 * 3_600_000
     _feeds(
         monkeypatch,
-        oi_hist=[{"sumOpenInterest": str(start)},
-                 {"sumOpenInterest": str(start * (1 + oi_delta / 100))}],
+        oi_hist=[{"sumOpenInterest": str(start), "timestamp": day},
+                 {"sumOpenInterest": str(start * (1 + oi_delta / 100)), "timestamp": 2 * day}],
         price_change=price_change,
     )
     out = svc.analyze_positioning("BTCUSDT")

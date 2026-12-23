@@ -419,12 +419,74 @@ def analyze_crypto_fibonacci(
 
 # ── 2. Trade plan ─────────────────────────────────────────────────────────────
 
+_PLAN_SIDES = ("auto", "long", "short")
+
+
+def _binance_plan_context(symbol: str, timeframe: str) -> Optional[dict]:
+    """What Binance's own candles say for a plan, or None off Binance.
+
+    From closed bars only: the Wilder ATR on the plan timeframe (the same
+    figure market_regime and trade_context report), the last closed bar's
+    volume against the 10 before it, the 1d direction, and the
+    higher-timeframe levels (prior day and week, swing pivots).
+    """
+    from tradingview_mcp.core.services import decision_service as ds
+
+    interval = bn.kline_interval_for(timeframe)  # "1D" -> "1d"
+    if not interval:
+        return None
+    sym = binance_symbol_for(symbol)
+    keep: Dict[str, List[dict]] = {}
+    rows: Dict[str, dict] = {}
+    for tf in dict.fromkeys([interval, "4h", "1d"]):
+        try:
+            rows[tf] = ds._regime_one(sym, tf, keep)
+        except Exception:  # noqa: BLE001 - not on Binance, or unreachable
+            continue
+    closed = (keep.get(interval) or [])[:-1]
+    if len(closed) < 15:
+        return None
+    out: Dict[str, Any] = {"symbol": sym}
+    highs, lows, closes = _ohlc(closed)
+    atr = calc_atr(highs, lows, closes, 14)[-1]
+    if atr:
+        out["atr"] = atr
+    vols = [c.get("volume") or 0.0 for c in closed[-11:]]
+    if len(vols) == 11 and sum(vols[:-1]) > 0:
+        out["volume_ratio"] = vols[-1] / (sum(vols[:-1]) / 10)
+    day = rows.get("1d") or {}
+    if day.get("direction"):
+        out["direction_1d"] = day["direction"]
+    atr4 = (rows.get("4h") or {}).get("atr")
+    levels = ds.htf_levels(keep.get("1d"), keep.get("4h"), atr4)
+    if levels:
+        out["levels"] = [x["price"] for x in levels.get("nearby") or []]
+    return out
+
+
+def _auto_side(direction_1d: Optional[str], close: float,
+               ema50: Optional[float], ema200: Optional[float]) -> tuple:
+    """``(side, reason)`` for side="auto": the 1d direction, else the
+    TradingView EMAs, else long."""
+    if direction_1d and direction_1d != "mixed":
+        side = "short" if "down" in direction_1d else "long"
+        return side, (f"1d direction {direction_1d} on Binance "
+                      "(+DI/-DI, EMA50 slope, price vs EMA200)")
+    if ema50 and ema200 and close:
+        if close < ema50 < ema200:
+            return "short", "price below EMA50, EMA50 below EMA200 (TradingView)"
+        if close > ema50 > ema200:
+            return "long", "price above EMA50, EMA50 above EMA200 (TradingView)"
+    return "long", "no clear direction: long by default; pass side='short' for the other side"
+
+
 def generate_crypto_trade_plan(
     symbol: str,
-    exchange: str = "KUCOIN",
+    exchange: str = "BINANCE",
     timeframe: str = "4h",
     account_size: Optional[float] = None,
     risk_pct: float = 1.0,
+    side: str = "auto",
 ) -> dict:
     """Entry / stop / targets for a crypto pair, with optional position sizing.
 
@@ -434,16 +496,26 @@ def generate_crypto_trade_plan(
     from the distance to the primary scenario's stop and ``risk_pct`` of the
     account — not from a fixed fraction, so a wide stop buys less.
 
+    On Binance the ATR, the volume reading, the 1d direction and extra
+    levels come from Binance closed candles; elsewhere from TradingView.
+
     Args:
         symbol:       Pair symbol, e.g. ``BTCUSDT``.
-        exchange:     Crypto exchange, e.g. ``KUCOIN``.
+        exchange:     Crypto exchange, e.g. ``BINANCE``.
         timeframe:    Interval to plan on (``4h`` suits swing trades).
         account_size: Account value in quote currency. Omit to skip sizing.
         risk_pct:     Percent of the account risked on the trade (0 < x <= 100).
+        side:         ``long``, ``short`` or ``auto`` (from the 1d direction).
     """
     full = _full_symbol(symbol, exchange)
     screener = _screener_for(exchange)
 
+    side = (side or "auto").strip().lower()
+    if side not in _PLAN_SIDES:
+        return make_error(
+            ErrorCode.INVALID_PARAMETER,
+            f"side must be one of {', '.join(_PLAN_SIDES)}, got {side!r}",
+        )
     if not 0 < risk_pct <= 100:
         return make_error(
             ErrorCode.INVALID_PARAMETER,
@@ -464,16 +536,37 @@ def generate_crypto_trade_plan(
         return make_error(ErrorCode.SYMBOL_NOT_FOUND, f"No data found for {full}", symbol=full)
 
     ind = dict(analysis[full].indicators)
-    if ind.get("ATR") is None:
-        atr_value = fetch_atr_for_ticker(full, screener, timeframe)
-        if atr_value is not None:
-            ind["ATR"] = atr_value
+    venue: Dict[str, Any] = {}
+    # Binance candles only for a Binance plan: another venue's pivots with
+    # Binance's ATR would mix two books.
+    if (exchange or "").strip().upper() == "BINANCE":
+        try:
+            venue = _binance_plan_context(full, timeframe) or {}
+        except Exception:  # noqa: BLE001 - the TradingView plan stands alone
+            venue = {}
+    if venue.get("atr"):
+        # One ATR across the tools: market_regime and trade_context read
+        # Binance closed bars with Wilder smoothing, so the plan does too.
+        ind["ATR"] = venue["atr"]
+        atr_source = f"Binance {timeframe} closed bars, Wilder 14"
+    else:
+        atr_source = "TradingView screener"
+        if ind.get("ATR") is None:
+            atr_value = fetch_atr_for_ticker(full, screener, timeframe)
+            if atr_value is not None:
+                ind["ATR"] = atr_value
 
     close = ind.get("close")
     if not close:
         return make_error(ErrorCode.NO_DATA, f"No price data for {full}", symbol=full)
 
-    setup = compute_trade_setup(ind)
+    if side == "auto":
+        side, side_reason = _auto_side(venue.get("direction_1d"), close,
+                                       ind.get("EMA50"), ind.get("EMA200"))
+    else:
+        side_reason = "as asked"
+
+    setup = compute_trade_setup(ind, side=side, extra_levels=venue.get("levels"))
     if not setup:
         return make_error(
             ErrorCode.NO_DATA,
@@ -526,10 +619,17 @@ def generate_crypto_trade_plan(
     if rsi is not None:
         trend_bits.append(f"RSI {rsi:.0f}")
 
+    if venue.get("volume_ratio") is not None:
+        vol_ratio, vol_bar = venue["volume_ratio"], f"last closed {timeframe} bar (Binance)"
+    else:
+        vol_ratio, vol_bar = rel_vol, "current bar, may be forming (TradingView)"
+
     return {
         "symbol": full,
         "timeframe": timeframe,
         "price": close,
+        "side": side,
+        "side_reason": side_reason,
         "trade_setup": setup,
         "position_sizing": sizing,
         "context": {
@@ -538,9 +638,14 @@ def generate_crypto_trade_plan(
             "ema50": ema50,
             "ema200": ema200,
             "atr": ind.get("ATR"),
-            "volume_ratio": round(rel_vol, 2) if rel_vol is not None else None,
+            "atr_source": atr_source,
+            "volume_ratio": round(vol_ratio, 2) if vol_ratio is not None else None,
+            "volume_bar": vol_bar,
             "recommendation": ind.get("Recommend.All"),
         },
+        "levels_from": ("TradingView pivots, EMAs and Bollinger bands"
+                        + (", plus Binance swing pivots and prior day/week highs and lows"
+                           if venue.get("levels") else "")),
         "trend_summary": ", ".join(trend_bits) if trend_bits else None,
         # Discovery where it is actually useful. Someone holding an entry, a
         # stop and a target is exactly the person who should know the wallet

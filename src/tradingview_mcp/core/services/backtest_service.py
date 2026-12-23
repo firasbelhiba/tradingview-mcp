@@ -21,6 +21,7 @@ import urllib.request
 from datetime import datetime, timezone
 from typing import Optional
 
+from tradingview_mcp.core.errors import ErrorCode, make_error
 from tradingview_mcp.core.services.indicators_calc import (
     calc_rsi, calc_bollinger, calc_macd, calc_ema, calc_sma, calc_atr,
     calc_supertrend, calc_donchian,
@@ -38,6 +39,8 @@ _VALID_INTERVALS = {"1d", "1h"}
 # 4.5h, EGP risk-free ~25%) should pass periods_per_year / risk_free_rate
 # explicitly — these are US-market defaults.
 _ANNUALIZATION = {"1d": 252, "1h": int(252 * 6.5)}
+# Crypto trades every hour of every day.
+_CRYPTO_ANNUALIZATION = {"1d": 365, "1h": 24 * 365}
 _DEFAULT_RISK_FREE = 0.04  # annual, decimal
 
 _STRATEGY_LABELS = {
@@ -111,6 +114,144 @@ def _fetch_ohlcv(symbol: str, period: str, interval: str = "1d") -> list[dict]:
             "volume": v or 0,
         })
     return candles
+
+
+# ─── Instrument resolution ────────────────────────────────────────────────────
+# Symbols used to go straight into the Yahoo URL: "ETH" backtested a fund
+# trading near $24, "BTC" a stock-market calendar of 63 days in three months,
+# and "BTCUSDT" a 404 returned as a bare string. A coin's name now means the
+# coin, as it does everywhere else on the server, read from Binance.
+
+_CRYPTO_QUOTES = ("USDT", "USDC", "FDUSD", "BUSD")
+_STOCK_PREFIXES = {"NYSE", "NASDAQ", "AMEX", "NYSEARCA", "ARCA"}
+_PERIOD_DAYS = {"1mo": 30, "3mo": 91, "6mo": 182, "1y": 365, "2y": 730}
+_SYMBOL_HINT = ("Coins: BTC, eth or SOLUSDT. Stocks: a Yahoo ticker such as AAPL, "
+                "THYAO.IS or ^GSPC; NYSE:T for a stock that shares a coin's name.")
+
+
+def _crypto_instrument(pair: str) -> dict:
+    base = pair
+    for q in _CRYPTO_QUOTES:
+        if pair.endswith(q) and len(pair) > len(q):
+            base = pair[: -len(q)]
+            break
+    out = {"kind": "crypto", "pair": pair, "base": base, "label": f"{pair} (crypto)"}
+    from tradingview_mcp.core.services.coinlist import _coinlist_index
+
+    index = _coinlist_index()
+    for ex in ("NYSE", "NASDAQ"):
+        if base in index.get(ex, ()):
+            out["note"] = (f"{base} is also a US stock ticker; this is the coin. "
+                           f"For the stock use {ex}:{base}.")
+            break
+    return out
+
+
+def resolve_instrument(symbol: str) -> dict:
+    """What a backtest symbol means: a coin, or a Yahoo ticker.
+
+    A crypto venue prefix, a stablecoin quote (BTCUSDT, BTC-USD) or a plain
+    name a crypto venue lists (BTC, eth) is a coin. Where a plain name is
+    both a Binance coin and a US stock (BTC, ETH and T are funds or stocks
+    on Yahoo), the coin wins and a note says how to get the stock. A stock
+    exchange prefix (NYSE:T) forces the stock; Yahoo forms with ".", "^" or
+    "=" pass through untouched.
+    """
+    from tradingview_mcp.core.services.coinlist import _coinlist_index
+    from tradingview_mcp.core.utils.validators import EXCHANGE_SCREENER, crypto_pair
+
+    raw = (symbol or "").strip().upper()
+    if ":" in raw:
+        prefix, ticker = raw.split(":", 1)
+        if EXCHANGE_SCREENER.get(prefix.lower()) == "crypto":
+            return _crypto_instrument(crypto_pair(ticker, "BINANCE"))
+        if prefix in _STOCK_PREFIXES:
+            return {"kind": "yahoo", "ticker": ticker, "label": f"{ticker} (Yahoo ticker)"}
+        return {"kind": "yahoo", "ticker": raw, "label": f"{raw} (Yahoo ticker)"}
+    if not any(ch in raw for ch in ".^="):
+        # SOL/USDT and btc_usdt are spellings of SOL-USDT and BTC-USDT.
+        raw = raw.replace("/", "-").replace("_", "-")
+    plain = {"kind": "yahoo", "ticker": raw, "label": f"{raw} (Yahoo ticker)"}
+    if not raw or any(ch in raw for ch in ".^="):
+        return plain
+    if "-" in raw:
+        base, _, quote = raw.partition("-")
+        if quote in ("USD",) + _CRYPTO_QUOTES and base.isalnum():
+            pair = crypto_pair(base, "BINANCE", known_only=True)
+            if pair != base:
+                return _crypto_instrument(pair)
+            if quote in _CRYPTO_QUOTES:
+                # A stablecoin quote is a coin, listed or not, as with SOLUSDT.
+                return _crypto_instrument(base + quote)
+        return plain
+    if raw.endswith(_CRYPTO_QUOTES) and len(raw) > 4:
+        return _crypto_instrument(raw)
+    pair = crypto_pair(raw, "BINANCE", known_only=True)
+    if pair == raw:
+        return plain
+    index = _coinlist_index()
+    if pair in index.get("BINANCE", ()):
+        return _crypto_instrument(pair)
+    # Listed only on smaller venues: a US stock of that name is likelier.
+    if any(raw in index.get(ex, ()) for ex in ("NYSE", "NASDAQ")):
+        return plain
+    return _crypto_instrument(pair)
+
+
+def _binance_history(pair: str, period: str, interval: str) -> tuple[list[dict], str]:
+    """Closed Binance candles covering ``period``, shaped like Yahoo's."""
+    from tradingview_mcp.core.services import binance_service as bn
+
+    days = _PERIOD_DAYS[period]
+    bars = days + 1 if interval == "1d" else days * 24 + 1
+    raw, label = bn.fetch_history(pair, interval, bars)
+    candles = [
+        {"date": c["date"][:10] if interval == "1d" else c["date"],
+         "open": c["open"], "high": c["high"], "low": c["low"],
+         "close": c["close"], "volume": c.get("volume") or 0}
+        for c in raw if c.get("complete") is not False  # drop the forming bar
+    ]
+    return candles, f"{label}, closed bars"
+
+
+def _fetch_instrument(inst: dict, period: str, interval: str) -> tuple[list[dict], str]:
+    """Candles and their source for a resolved instrument. A coin reads
+    Binance, then Yahoo's <BASE>-USD; a ticker reads Yahoo."""
+    if inst["kind"] == "crypto":
+        try:
+            candles, label = _binance_history(inst["pair"], period, interval)
+            if candles:
+                return candles, label
+        except Exception:  # noqa: BLE001 - not on Binance, or unreachable
+            pass
+        return _fetch_ohlcv(f"{inst['base']}-USD", period, interval), "Yahoo Finance"
+    return _fetch_ohlcv(inst["ticker"], period, interval), "Yahoo Finance"
+
+
+def _load(symbol: str, period: str, interval: str):
+    """``(instrument, candles, source, error)``; error is an envelope."""
+    inst = resolve_instrument(symbol)
+    try:
+        candles, source = _fetch_instrument(inst, period, interval)
+    except Exception as e:  # noqa: BLE001 - reported as an envelope
+        return inst, [], "", make_error(
+            ErrorCode.SYMBOL_NOT_FOUND,
+            f"No price history for {inst['label']}: {str(e)[:160]}",
+            symbol=symbol, hint=_SYMBOL_HINT)
+    return inst, candles, source, None
+
+
+def _instrument_fields(inst: dict) -> dict:
+    out = {"instrument": inst["label"]}
+    if inst.get("note"):
+        out["instrument_note"] = inst["note"]
+    return out
+
+
+def _ppy(inst: dict, interval: str, periods_per_year: Optional[int]) -> Optional[int]:
+    if periods_per_year:
+        return periods_per_year
+    return _CRYPTO_ANNUALIZATION.get(interval) if inst["kind"] == "crypto" else None
 
 
 # ─── Strategy Engines ─────────────────────────────────────────────────────────
@@ -626,10 +767,10 @@ def run_backtest(
     if num_err:
         return {"error": num_err}
 
-    try:
-        candles = _fetch_ohlcv(symbol, period, interval)
-    except Exception as e:
-        return {"error": f"Failed to fetch data for '{symbol}': {e}"}
+    inst, candles, source, err = _load(symbol, period, interval)
+    if err:
+        return err
+    periods_per_year = _ppy(inst, interval, periods_per_year)
 
     min_bars = 30 if interval == "1d" else 100
     if len(candles) < min_bars:
@@ -648,6 +789,7 @@ def run_backtest(
 
     result = {
         "symbol":                  symbol.upper(),
+        **_instrument_fields(inst),
         "strategy":                strategy,
         "strategy_label":          _STRATEGY_LABELS[strategy],
         "period":                  period,
@@ -663,7 +805,7 @@ def run_backtest(
         "buy_and_hold_return_pct": bnh,
         "vs_buy_and_hold_pct":     round(metrics["total_return_pct"] - bnh, 2),
         "recent_trades":           trades[-5:],
-        "data_source":             "Yahoo Finance",
+        "data_source":             source,
         "disclaimer":              "Past performance does not guarantee future results. For educational use only.",
         "timestamp":               datetime.now(timezone.utc).isoformat(),
     }
@@ -701,10 +843,10 @@ def compare_strategies(
     if num_err:
         return {"error": num_err}
 
-    try:
-        candles = _fetch_ohlcv(symbol, period, interval)
-    except Exception as e:
-        return {"error": f"Failed to fetch data for '{symbol}': {e}"}
+    inst, candles, source, err = _load(symbol, period, interval)
+    if err:
+        return err
+    periods_per_year = _ppy(inst, interval, periods_per_year)
 
     min_bars = 30 if interval == "1d" else 100
     if len(candles) < min_bars:
@@ -755,6 +897,7 @@ def compare_strategies(
 
     return {
         "symbol":                  symbol.upper(),
+        **_instrument_fields(inst),
         "period":                  period,
         "interval":                interval,
         "timeframe":               "Hourly (1h)" if interval == "1h" else "Daily (1d)",
@@ -768,6 +911,7 @@ def compare_strategies(
         "winner":                  traded[0]["strategy"] if traded else None,
         "ranking":                 results,
         "warnings":                warnings,
+        "data_source":             source,
         "disclaimer":              "Past performance does not guarantee future results.",
         "timestamp":               datetime.now(timezone.utc).isoformat(),
     }
@@ -848,10 +992,10 @@ def walk_forward_backtest(
     if num_err:
         return {"error": num_err}
 
-    try:
-        candles = _fetch_ohlcv(symbol, period, interval)
-    except Exception as e:
-        return {"error": f"Failed to fetch data for '{symbol}': {e}"}
+    inst, candles, source, err = _load(symbol, period, interval)
+    if err:
+        return err
+    periods_per_year = _ppy(inst, interval, periods_per_year)
 
     min_bars = max(60, n_splits * 20)
     if len(candles) < min_bars:
@@ -956,6 +1100,7 @@ def walk_forward_backtest(
 
     return {
         "symbol":                  symbol.upper(),
+        **_instrument_fields(inst),
         "strategy":                strategy,
         "strategy_label":          _STRATEGY_LABELS[strategy],
         "period":                  period,
@@ -986,7 +1131,7 @@ def walk_forward_backtest(
         "initial_capital":         round(initial_capital, 2),
         "commission_pct":          commission_pct,
         "slippage_pct":            slippage_pct,
-        "data_source":             "Yahoo Finance",
+        "data_source":             source,
         "disclaimer":              "Past performance does not guarantee future results. For educational use only.",
         "timestamp":               datetime.now(timezone.utc).isoformat(),
     }

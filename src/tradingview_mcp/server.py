@@ -929,8 +929,13 @@ def backtest_strategy(
 ) -> dict:
     """Backtest a trading strategy on historical data with institutional-grade metrics.
 
+    A coin is read from Binance closed candles (365 bars a year); anything
+    else from Yahoo. The result's instrument says which was tested.
+
     Args:
-        symbol: Yahoo Finance symbol (AAPL, BTC-USD, THYAO.IS, ^GSPC)
+        symbol: A coin (BTC, eth, SOLUSDT: the coin against USD) or a Yahoo
+                ticker for stocks (AAPL, THYAO.IS, ^GSPC; NYSE:T when a stock
+                shares a coin's name)
         strategy: rsi | bollinger | macd | ema_cross | supertrend | donchian
                   | rsi_pullback | keltner_breakout | triple_ema
                   (rsi_pullback and triple_ema need period >= '1y' for SMA200 warmup)
@@ -959,7 +964,9 @@ def compare_strategies(
     """Run all 9 strategies (RSI, Bollinger, MACD, EMA Cross, Supertrend, Donchian, RSI Pullback, Keltner Breakout, Triple EMA) and return a ranked leaderboard.
 
     Args:
-        symbol: Yahoo Finance symbol (AAPL, BTC-USD, SPY…)
+        symbol: A coin (BTC, eth, SOLUSDT, read from Binance) or a Yahoo
+                ticker for stocks (AAPL, SPY; NYSE:T when a stock shares a
+                coin's name)
         period: '1mo', '3mo', '6mo', '1y', '2y'
                 (period >= '1y' recommended so rsi_pullback and triple_ema can
                  complete SMA200 warmup; otherwise they contribute zero trades)
@@ -984,7 +991,9 @@ def walk_forward_backtest_strategy(
     """Walk-forward backtest to detect overfitting — validates strategy on unseen data.
 
     Args:
-        symbol: Yahoo Finance symbol (AAPL, BTC-USD, SPY…)
+        symbol: A coin (BTC, eth, SOLUSDT, read from Binance) or a Yahoo
+                ticker for stocks (AAPL, SPY; NYSE:T when a stock shares a
+                coin's name)
         strategy: rsi | bollinger | macd | ema_cross | supertrend | donchian
                   | keltner_breakout
                   (rsi_pullback and triple_ema not supported here — SMA200 warmup
@@ -1310,13 +1319,13 @@ async def stock_prices(tickers: str) -> dict:
 async def crypto_trade_plan(
     symbol: Annotated[
         str,
-        Field(description="Pair symbol, e.g. BTCUSDT"),
+        Field(description="Coin or pair, e.g. BTC or BTCUSDT"),
     ],
     exchange: Annotated[
         str,
-        Field(description="Venue: KUCOIN, BINANCE, BYBIT, MEXC, BITGET, OKX, "
-            "COINBASE, GATEIO"),
-    ] = "KUCOIN",
+        Field(description="Venue: BINANCE (the paper wallet's), KUCOIN, BYBIT, MEXC, "
+            "BITGET, OKX, COINBASE, GATEIO"),
+    ] = "BINANCE",
     timeframe: Annotated[
         str,
         Field(description="One of 5m, 15m, 1h, 4h, 1D, 1W, 1M (4h suits swing trades)"),
@@ -1331,31 +1340,40 @@ async def crypto_trade_plan(
         Field(description="Percent of the account risked on this trade, e.g. 1.0 for "
             "1%"),
     ] = 1.0,
+    side: Annotated[
+        str,
+        Field(description="long, short, or auto (the default: from the 1d direction)"),
+    ] = "auto",
 ) -> dict:
-    """Entry, stop, targets and R:R for a crypto pair, with optional sizing.
+    """Entry, stop, targets and R:R for a crypto pair, long or short, with optional sizing.
 
     The crypto counterpart of egx_trade_plan. Entry/stop/targets come from the
     same shared setup builder, so they always describe one coherent trade
-    (stop < entry < target_1 for longs) with per-scenario plans under
-    ``scenarios``.
+    (stop < entry < target_1 for a long, the mirror for a short) with
+    per-scenario plans under ``scenarios``. The stop is the wider of a
+    structure stop and 1 ATR, so R:R is graded on a stop noise will not take.
+    On Binance the ATR, volume and extra levels (swing pivots, prior day and
+    week) come from Binance closed candles; side_reason says how auto chose.
 
     Args:
-        symbol: Pair symbol, e.g. BTCUSDT
-        exchange: KUCOIN, BINANCE, BYBIT, MEXC, BITGET, OKX, COINBASE, GATEIO
+        symbol: Coin or pair, e.g. BTC or BTCUSDT
+        exchange: BINANCE (default), KUCOIN, BYBIT, MEXC, BITGET, OKX, COINBASE, GATEIO
         timeframe: One of 5m, 15m, 1h, 4h, 1D, 1W, 1M (4h suits swing trades)
         account_size: Account value in quote currency; omit to skip sizing
         risk_pct: Percent of the account risked on the trade (default 1.0)
+        side: long, short or auto
 
     Returns:
-        dict with trade_setup, position_sizing (when account_size is given)
-        and an indicator context block. On ANY failure returns a structured
-        error envelope ``{"error": {"code": ..., "retryable": ...}}``.
+        dict with side, trade_setup, position_sizing (when account_size is
+        given) and an indicator context block. On ANY failure returns a
+        structured error envelope ``{"error": {"code": ..., "retryable": ...}}``.
     """
     try:
-        exchange = validate_exchange(exchange, "kucoin")
+        exchange = validate_exchange(exchange, "binance")
         timeframe = validate_timeframe(timeframe, "4h")
         return await asyncio.to_thread(
-            generate_crypto_trade_plan, symbol, exchange, timeframe, account_size, risk_pct
+            generate_crypto_trade_plan, symbol, exchange, timeframe, account_size,
+            risk_pct, side,
         )
     except Exception as e:
         return exception_to_envelope(e, context="crypto_trade_plan")
@@ -3026,18 +3044,22 @@ async def order_book(
 async def market_regime(
     symbol: Annotated[str, Field(description="Coin or pair, e.g. BTC or ETHUSDT")],
     timeframes: Annotated[Optional[List[str]], Field(description="Up to 5, e.g. [\"1h\",\"4h\",\"1d\"] (the default)")] = None,
+    levels: Annotated[bool, Field(description="Also the higher-timeframe levels: prior day and week high/low, week and month opens, 1d/4h swing pivots")] = False,
 ) -> dict:
     """Trending, ranging or choppy, per timeframe, and how volatile.
 
     Read this before choosing a setup: trend-following loses in ranges and
     fading loses in trends. Per timeframe: the regime (from ADX and the
-    EMA 20/50/200 stack), ATR as % of price and its percentile over 200
+    EMA 20/50/200 stack), its direction (+DI/-DI, EMA50 slope, price vs
+    EMA200), ATR as % of price and its percentile over 200
     bars, Bollinger width percentile (a squeeze shows here), and where price
-    sits in its 50-bar range. Then whether the timeframes agree.
+    sits in its 50-bar range. Then whether the timeframes agree. With
+    levels, also the nearest support and resistance and up to 8 levels,
+    each with its distance from price in 4h ATRs.
     """
     try:
         from tradingview_mcp.core.services import decision_service as d
-        return await asyncio.to_thread(d.market_regime, symbol, timeframes)
+        return await asyncio.to_thread(d.market_regime, symbol, timeframes, levels)
     except Exception as e:
         return exception_to_envelope(e, context="market_regime")
 
@@ -3047,7 +3069,7 @@ async def position_size(
     symbol: Annotated[str, Field(description="Coin or pair, e.g. BTC")],
     stop: Annotated[float, Field(description="Stop-loss price; below entry for a long, above for a short")],
     entry: Annotated[Optional[float], Field(description="Entry price; omit to use the current price")] = None,
-    risk_pct: Annotated[Optional[float], Field(description="Equity to lose if the stop fills, in % (default: the arena's maximum, else 1)")] = None,
+    risk_pct: Annotated[Optional[float], Field(description="Equity to lose if the stop fills, in % (default 1, or half the arena's maximum if lower)")] = None,
     risk_amount: Annotated[Optional[float], Field(description="Or the loss in USDT instead of a %")] = None,
     take_profit: Annotated[Optional[float], Field(description="Target, to get reward-to-risk and break-even win rate")] = None,
     leverage: Annotated[float, Field(description="Leverage for the margin figure (size does not change with it)")] = 1.0,
@@ -3057,7 +3079,10 @@ async def position_size(
     Uses the paper wallet's equity and fees. From an arena agent's link the
     size also fits the arena's rules, so paper_trade_open will accept it.
     Returns notional, quantity, margin, loss at the stop including fees,
-    reward-to-risk and break-even win rate, and the paper_trade_open call.
+    reward-to-risk and break-even win rate, and the paper_trade_open call,
+    plus the wallet's open risk to stops and BTC-beta exposure before and
+    after. Warns past the open-risk limit, on a stop inside one 4h ATR, and
+    with a high-impact USD release within 6 hours.
     """
     try:
         from tradingview_mcp.core.services import decision_service as d
@@ -3074,11 +3099,13 @@ async def trade_context(
 ) -> dict:
     """Everything about one coin before a trade, in one call.
 
-    Regime on 1h/4h/1d, the futures order book near the price, perp
-    positioning (funding, crowd, open interest, squeeze risk), a stop guide
-    from the 4h ATR, and your own open position and orders on it. With a
-    side, a checklist: trend, crowd, funding, book and entry location, each
-    pass or against. Facts, not a recommendation.
+    Regime and direction on 1h/4h/1d, the order book near the price
+    (futures, or spot when deeper; it says which), perp positioning
+    (funding vs its baseline, crowd, open interest, squeeze risk), the
+    higher-timeframe levels, a stop guide from the 4h ATR, and your own
+    position, orders and open risk. With a side, a checklist: trend, crowd,
+    funding, book, entry location and macro, each pass, against, neutral or
+    unknown. Facts, not a recommendation.
     """
     try:
         from tradingview_mcp.core.services import decision_service as d

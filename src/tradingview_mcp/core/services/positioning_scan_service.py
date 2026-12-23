@@ -288,12 +288,9 @@ def scan_squeeze_risk(limit: int = 12, candidates: int = 30, period: str = "4h",
             else "BALANCED"
         )
         funding_pct = r["funding_pct_per_interval"]
-        funding_state = (
-            "EXPENSIVE_LONGS" if funding_pct >= ps._FUNDING_RICH_PCT
-            else "LONGS_PAYING" if funding_pct >= ps._FUNDING_ELEVATED_PCT
-            else "SHORTS_PAYING" if funding_pct <= -ps._FUNDING_ELEVATED_PCT
-            else "NEUTRAL"
-        )
+        # Per 8h against the baseline, as positioning grades it: 0.01%/8h
+        # is a quiet market, not longs paying.
+        funding_state = ps.funding_state(funding_pct * 8.0 / r["funding_interval_hours"])
         oi_change = d["oi_change_pct"]
         oi_state = (
             "BUILDING" if oi_change is not None and oi_change >= ps._OI_SHIFT_PCT
@@ -372,7 +369,9 @@ def scan_squeeze_risk(limit: int = 12, candidates: int = 30, period: str = "4h",
         "thresholds": {
             "crowded_long_ratio": ps._CROWDED_LONG_RATIO,
             "crowded_short_ratio": ps._CROWDED_SHORT_RATIO,
-            "funding_elevated_pct": ps._FUNDING_ELEVATED_PCT,
+            "funding_rich_pct_per_8h": ps._FUNDING_RICH_PCT,
+            "funding_baseline_pct_per_8h": ps._FUNDING_BASELINE_PCT,
+            "funding_neutral_band_pct": ps._FUNDING_NEUTRAL_BAND_PCT,
             "oi_shift_pct": ps._OI_SHIFT_PCT,
             "squeeze_factors_for_elevated": ps._SQUEEZE_ELEVATED_FACTORS,
         },
