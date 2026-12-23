@@ -481,8 +481,12 @@ def test_a_few_lucky_trades_are_not_called_skill():
     winner = _series(lambda h: vals[h] * 1.0015 ** h)
     few = stats.edge(winner, bench, competitors=3, trades=3)
     assert few["read"].startswith("ahead of holding BTC so far, but on 3 closed trade(s)")
-    assert few["p_beats_buy_and_hold"] > 0.99, "the number is still reported"
-    assert stats.edge(winner, bench, competitors=3, trades=12)["read"].startswith("strong")
+    # "Beats BTC in 99% of resamples" next to three trades reads as a verdict.
+    assert few["p_beats_buy_and_hold"] is None and few["p_sharpe_above_zero"] is None
+    assert "10 closed trades" in few["withheld"]
+    enough = stats.edge(winner, bench, competitors=3, trades=12)
+    assert enough["read"].startswith("strong")
+    assert enough["p_beats_buy_and_hold"] > 0.99 and "withheld" not in enough
 
 
 # ── Review fixes ──────────────────────────────────────────────────────────────
