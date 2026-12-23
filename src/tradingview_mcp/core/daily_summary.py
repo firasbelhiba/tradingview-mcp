@@ -42,6 +42,7 @@ Everything here reads; nothing places, closes or changes a trade.
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 from datetime import datetime, time as dtime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -270,6 +271,24 @@ def _calendar_block() -> List[str]:
     return lines
 
 
+# A file path, Windows or POSIX, with at least one folder in it.
+_PATH = re.compile(r"(?<![\w.])(?:[A-Za-z]:[\\/]|/)(?:[\w.-]+[\\/])+[\w.-]*")
+
+
+def _status_for_phone(state: str) -> str:
+    """An agent's standings status for Telegram. For a failing run, only
+    the kind of error (the text before its first colon, e.g.
+    "FileNotFoundError" or "AuthenticationError 401"), never its message,
+    which can name a file on the server. Paths are masked first, so a
+    drive letter's colon cannot leave one in."""
+    head = "failing: "
+    if not state.startswith(head):
+        return state
+    kind = _PATH.sub("<path>", state[len(head):]).split(":", 1)[0]
+    kind = kind[:60].strip()
+    return head + kind if kind else "failing"
+
+
 def _agent_line(r: Dict[str, Any]) -> str:
     """One standings row on one line. Fields other than rank, agent, return
     and trades are read only when the standings carry them."""
@@ -287,7 +306,7 @@ def _agent_line(r: Dict[str, Any]) -> str:
     line += f" · {r.get('trades', 0)} trades"
     state = str(r.get("status") or "")
     if state.startswith(("failing", "paused", "idle")):
-        line += f" · {state}"
+        line += f" · {_status_for_phone(state)}"
     return line
 
 
@@ -392,24 +411,44 @@ def _arena_blocks(only: Optional[str] = None) -> List[List[str]]:
     return blocks
 
 
+def _beat_check(info: Dict[str, Any], running: bool) -> str:
+    """How one heartbeat from ``heartbeat_state`` reads: "late", "ok", or,
+    when its last pass is past the limit but it was not judged late,
+    "starting" (an arena runs, so this is the first minutes after a
+    restart: not checked yet) or "idle" (no arena runs, so nothing needs
+    it). A pass older than the limit is never "ok"."""
+    if info.get("stale"):
+        return "late"
+    age, limit = info.get("age_seconds"), info.get("late_after_seconds")
+    if age is not None and (limit is None or age <= limit):
+        return "ok"
+    return "starting" if running else "idle"
+
+
+def _last_pass(info: Dict[str, Any]) -> str:
+    age = info.get("age_seconds")
+    return "no pass yet" if age is None else f"last pass {notify._span(age)} ago"
+
+
 def _health_line(now: Optional[int] = None) -> Optional[str]:
     """One line on the arena's machinery: the recorder and the runner on
-    time or late, Claude agents on, off or paused, and yesterday's AI spend
-    (UTC day, estimated) against the daily cap."""
+    time, late, or not checked yet (just after a restart), Claude agents
+    on, off or paused, and yesterday's AI spend (UTC day, estimated)
+    against the daily cap."""
     from tradingview_mcp.core.arena import rulebots, runner, service, store
 
     if not store.db_path().exists():
         return None
     now = now if now is not None else store.now_ms()
     beats = service.heartbeat_state(now)
+    running = bool(beats.get("arena_running"))
+    checks = {k: _beat_check(beats.get(k) or {}, running) for k in ("recorder", "runner")}
     parts: List[str] = []
-    late = [k for k in ("recorder", "runner") if (beats.get(k) or {}).get("stale")]
-    for kind in late:
-        age = beats[kind].get("age_seconds")
-        parts.append(f"⚠️ {kind} late ("
-                     + ("no pass yet" if age is None else
-                        f"last pass {notify._span(age)} ago") + ")")
-    if not late and beats.get("arena_running"):
+    for kind in (k for k, c in checks.items() if c == "late"):
+        parts.append(f"⚠️ {kind} late ({_last_pass(beats[kind])})")
+    for kind in (k for k, c in checks.items() if c == "starting"):
+        parts.append(f"{kind} starting up ({_last_pass(beats[kind])}, not checked yet)")
+    if running and all(c == "ok" for c in checks.values()):
         parts.append("recorder and runner on time")
     arenas = store.list_arenas()
     claude = any(not rulebots.is_rule(a.get("model"))
@@ -606,7 +645,7 @@ def _telegram_line() -> str:
         else:
             try:
                 ends = datetime.fromisoformat(muted).astimezone(zone())
-                parts.append(f"muted until {ends:%a %H:%M}")
+                parts.append(f"muted until {ends:%a %d %b %H:%M}")
             except ValueError:
                 parts.append(f"muted until {muted}")
     if state.get("quiet_hours"):
@@ -626,11 +665,15 @@ def status_text() -> str:
     lines = [f"🩺 Status · as of {_as_of()}"]
     if store.db_path().exists():
         beats = service.heartbeat_state(now)
+        running = bool(beats.get("arena_running"))
         for kind, label in (("recorder", "Recorder"), ("runner", "Runner")):
             info = beats.get(kind) or {}
-            age = info.get("age_seconds")
-            when = "no pass yet" if age is None else f"last pass {notify._span(age)} ago"
-            lines.append(f"{label}: {'⚠️ late' if info.get('stale') else 'ok'}, {when}")
+            when = _last_pass(info)
+            lines.append(f"{label}: " + {
+                "late": f"⚠️ late, {when}",
+                "starting": f"starting up, {when} (not checked yet)",
+                "idle": f"idle, {when} (no arena running)",
+            }.get(_beat_check(info, running), f"ok, {when}"))
         arenas = store.list_arenas()
         running = [a for a in arenas if store.arena_state(a, now) == "running"]
         if running:

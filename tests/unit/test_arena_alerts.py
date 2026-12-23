@@ -3,12 +3,15 @@ Offline: prices are faked and nothing reaches Telegram.
 
 What matters most:
   * a recorder, runner or price feed that stops is said once, and its
-    return once; a runner with Claude agents off is not a problem while it
-    beats; nothing is said in the first minutes after a restart;
+    return once, only on proof (a fresh pass, a new price): a restart or the
+    arena's end is not a recovery; a runner with Claude agents off is not a
+    problem while it beats; nothing is said in the first minutes after a
+    restart, and /status says "not checked yet" then, not "ok";
   * a warning still waiting (muted) when the problem ends becomes one
     message, not "down" then "back";
-  * per agent, one message per drawdown line crossed, and one when an arena
-    rule blocks its new trades, each at most once per level per UTC day;
+  * per agent, a drawdown line at most once per UTC day, the daily-loss
+    block once per UTC day, the floor once per fall (not every day it stays
+    below), and what one pass finds is one message;
   * all of it goes through the outbox: mute holds it, and it is the owner's.
 """
 import pytest
@@ -171,6 +174,115 @@ def test_a_warning_still_waiting_when_it_ends_becomes_one_message():
     assert "working again" in rows[0]["text"]
 
 
+def test_a_restart_mid_outage_is_not_called_a_recovery(monkeypatch):
+    # Just after a restart nothing is judged late; that is not proof the
+    # recorder is back, and saying so would be followed by a second warning.
+    arena = _arena()
+    now = store.now_ms()
+    _healthy(arena, now)
+    store.set_setting("heartbeat-recorder", str(now - 40 * MIN))
+    assert notify.health_check(now) == 1
+    notify.flush()
+    later = now + 5 * MIN
+    monkeypatch.setattr(service, "_STARTED_MS", later - 30_000)   # a deploy
+    store.record_equity(arena["id"], 0, later, 10_000, price=100)
+    assert notify.health_check(later) == 0
+    assert notify.health_check(later + 20 * MIN) == 0, "still the same episode"
+    assert [r["key"].split(":")[0] for r in _queued("health")] == ["health"]
+
+    _healthy(arena, later + 25 * MIN)   # a fresh pass: really back
+    assert notify.health_check(later + 25 * MIN) == 1
+    (back,) = _queued("health-ok:")
+    assert back["text"].startswith("✅ The arena recorder is working again "
+                                   "(it was down for about 30 min)")
+
+
+def test_a_fresh_pass_just_after_a_restart_is_a_recovery(monkeypatch):
+    arena = _arena()
+    now = store.now_ms()
+    _healthy(arena, now)
+    store.set_setting("heartbeat-runner", str(now - 2 * HOUR))
+    notify.health_check(now)
+    notify.flush()
+    later = now + 10 * MIN
+    monkeypatch.setattr(service, "_STARTED_MS", later - 60_000)
+    store.set_setting("heartbeat-runner", str(later - 30_000))
+    assert notify.health_check(later) == 1
+    assert _queued("health-ok:runner")
+
+
+def test_an_arena_that_ends_mid_outage_is_not_called_a_recovery():
+    arena = _arena(days=1)
+    now = store.now_ms()
+    _healthy(arena, now)
+    store.set_setting("heartbeat-recorder", str(now - 40 * MIN))
+    assert notify.health_check(now) == 1
+    notify.flush()
+    assert notify.health_check(now + 2 * 86_400_000) == 0
+    assert _queued("health-ok:") == []
+    assert notify._get("health-recorder") is None, "the episode is closed"
+
+
+def test_a_restart_mid_feed_outage_waits_for_a_new_price(monkeypatch):
+    arena = _arena()
+    now = store.now_ms() + 2 * HOUR
+    store.set_setting("heartbeat-recorder", str(now))
+    store.set_setting("heartbeat-runner", str(now))
+    store.record_equity(arena["id"], 0, now - 30 * MIN, 10_000, price=100)
+    assert notify.health_check(now) == 1
+    notify.flush()
+    monkeypatch.setattr(service, "_STARTED_MS", now + 4 * MIN)
+    store.set_setting("heartbeat-recorder", str(now + 5 * MIN))
+    assert notify.health_check(now + 5 * MIN) == 0, "no new price: not back"
+    store.record_equity(arena["id"], 0, now + 10 * MIN, 10_000, price=100)
+    assert notify.health_check(now + 10 * MIN) == 1
+    assert _queued("health-ok:feed")
+
+
+def test_a_late_recorder_hides_the_feed_warning_but_does_not_mend_it():
+    arena = _arena()
+    now = store.now_ms() + 2 * HOUR
+    store.set_setting("heartbeat-recorder", str(now))
+    store.set_setting("heartbeat-runner", str(now))
+    store.record_equity(arena["id"], 0, now - 30 * MIN, 10_000, price=100)
+    notify.health_check(now)
+    notify.flush()
+    # The recorder stops too: the feed is no longer judged, not fixed.
+    store.set_setting("heartbeat-runner", str(now + 40 * MIN))
+    assert notify.health_check(now + 40 * MIN) == 1
+    assert _queued("health-ok:") == []
+    assert [r["key"].split(":")[1] for r in _queued("health:")] == ["feed", "recorder"]
+
+
+def test_status_just_after_a_restart_says_not_checked_yet(monkeypatch):
+    arena = _arena()
+    _agent()
+    now = store.now_ms()
+    store.set_setting("heartbeat-recorder", str(now - 45 * MIN))
+    store.set_setting("heartbeat-runner", str(now - 45 * MIN))
+    store.record_equity(arena["id"], 0, now, 10_000, price=100)
+    monkeypatch.setattr(service, "_STARTED_MS", now - 30_000)
+    status = ds.status_text()
+    assert "Recorder: starting up, last pass 45 min ago (not checked yet)" in status
+    assert "Runner: starting up, last pass 45 min ago (not checked yet)" in status
+    assert ": ok," not in status
+    line = ds._health_line(now)
+    assert "on time" not in line
+    assert "recorder starting up (last pass 45 min ago, not checked yet)" in line
+    assert "runner starting up (last pass 45 min ago, not checked yet)" in line
+
+
+def test_status_with_no_arena_running_does_not_call_an_old_pass_ok():
+    arena = _arena()
+    now = store.now_ms()
+    store.update_arena(arena["id"], ends_ms=now - HOUR)
+    store.set_setting("heartbeat-recorder", str(now - 3 * HOUR))
+    store.set_setting("heartbeat-runner", str(now))
+    status = ds.status_text()
+    assert "Recorder: idle, last pass 3.0 h ago (no arena running)" in status
+    assert "Runner: ok, last pass 0 min ago" in status
+
+
 def test_arena_messages_off_silences_the_watch(monkeypatch):
     arena = _arena()
     now = store.now_ms()
@@ -248,7 +360,9 @@ def test_a_jump_past_two_lines_is_one_message():
     assert "13.0% below its peak" in only["text"] and "past the 10% alert line" in only["text"]
 
 
-def test_the_daily_loss_rule_blocking_an_agent_is_said_once_a_day():
+def test_the_daily_loss_rule_blocking_an_agent_is_said_once_a_day(monkeypatch):
+    # The drawdown lines off: a rule block still alerts, and alone here.
+    monkeypatch.setenv("TRADINGVIEW_MCP_DRAWDOWN_ALERTS", "off")
     arena = _arena()
     bot = _agent()
     now = store.now_ms()
@@ -263,14 +377,60 @@ def test_the_daily_loss_rule_blocking_an_agent_is_said_once_a_day():
     assert "6% daily-loss rule blocks its new trades until 00:00 UTC" in blocked["text"]
 
 
-def test_the_total_drawdown_floor_blocking_an_agent_is_said():
+def test_the_total_drawdown_floor_blocking_an_agent_is_said(monkeypatch):
+    monkeypatch.setenv("TRADINGVIEW_MCP_DRAWDOWN_ALERTS", "off")
     arena = _arena(rules={"max_daily_loss_pct": 90.0})
     bot = _agent()
     store.record_equity(arena["id"], bot["id"], store.now_ms(), 7_400)
     notify.drawdown_check()
     (floor,) = _queued("arena-floor:")
-    assert "26.0% below its start" in floor["text"]
+    assert floor["text"].startswith("🛑 bot · December war: 26.0% below its start")
     assert "25% drawdown rule blocks its new trades" in floor["text"]
+
+
+def test_an_agent_below_its_floor_is_told_once_per_fall_not_every_day(monkeypatch):
+    # A blocked agent usually stays below its floor: a message every UTC day
+    # for the rest of the arena would say nothing new.
+    arena = _arena(rules={"max_daily_loss_pct": 90.0}, days=10)
+    bot = _agent()
+    clock = {"now": store.now_ms()}
+    monkeypatch.setattr(store, "now_ms", lambda: clock["now"])
+    counts = []
+    for day in range(5):
+        clock["now"] += 86_400_000 if day else 0
+        store.record_equity(arena["id"], bot["id"], clock["now"], 7_000)
+        counts.append(notify.drawdown_check())
+    assert counts == [1, 0, 0, 0, 0]
+    assert len(_queued("arena-floor:")) == 0, "day 0 told it, with the rest, in one message"
+
+    clock["now"] += 3_600_000
+    store.record_equity(arena["id"], bot["id"], clock["now"], 8_000)   # back above
+    assert notify.drawdown_check() == 0
+    clock["now"] += 3_600_000
+    store.record_equity(arena["id"], bot["id"], clock["now"], 7_200)   # below again
+    assert notify.drawdown_check() == 1
+    (again,) = _queued("arena-floor:")
+    assert again["text"].startswith("🛑 bot · December war: 28.0% below its start")
+
+
+def test_the_first_pass_after_a_deploy_is_one_message_per_agent():
+    # Past the 10% line, the daily loss and the floor at once: one message.
+    arena = _arena()
+    bot = _agent()
+    other = _agent("calm")
+    now = store.now_ms()
+    store.record_equity(arena["id"], bot["id"], now, 7_000)
+    store.record_equity(arena["id"], other["id"], now, 9_450)
+    assert notify.drawdown_check(now) == 2
+    texts = {r["text"].split(":", 1)[0]: r["text"] for r in _queued("arena-")}
+    worst = texts["🛑 bot · December war"]
+    assert worst.count("\n• ") == 3
+    assert "• 30.0% below its peak" in worst and "past the 10% alert line" in worst
+    assert "• down 30.0% today" in worst and "6% daily-loss rule" in worst
+    assert "• 30.0% below its start" in worst and "25% drawdown rule" in worst
+    assert texts["📉 calm · December war"].startswith(
+        "📉 calm · December war: 5.5% below its peak")
+    assert notify.drawdown_check(now) == 0, "nothing new on the next pass"
 
 
 def test_retired_agents_and_finished_arenas_are_left_alone():

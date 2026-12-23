@@ -142,6 +142,37 @@ def test_plain_text_and_edits_are_not_commands(monkeypatch):
     assert _replies(calls) == []
 
 
+def test_a_forwarded_command_in_the_owners_chat_does_nothing(monkeypatch):
+    # Its text came from another chat: it is not the owner asking.
+    forwarded = _msg(1, "/mute 168")
+    forwarded["message"].update(forward_origin={"type": "user", "sender_user": {"id": 999}},
+                                forward_date=int(time.time() - 60))
+    old_style = _msg(2, "/unmute")
+    old_style["message"]["forward_from"] = {"id": 999}
+    hidden = _msg(3, "/mute 2")
+    hidden["message"]["forward_origin"] = {"type": "hidden_user", "sender_user_name": "X"}
+    via_bot = _msg(4, "/mute 3")
+    via_bot["message"]["via_bot"] = {"id": 42, "is_bot": True}
+    channel = _msg(5, "/mute 4")
+    channel["message"]["is_automatic_forward"] = True
+    calls = _telegram(monkeypatch, [[forwarded, old_style, hidden, via_bot, channel]])
+    assert notify.poll_commands() == 0
+    assert _replies(calls) == []
+    assert notify.muted_until() is None
+
+
+def test_a_malformed_update_costs_only_itself(monkeypatch, capsys):
+    odd = {"update_id": 1, "message": {"message_id": 1, "date": int(time.time()),
+                                       "text": "/help", "chat": "oops"}}
+    odder = {"update_id": 2, "message": {"message_id": 2, "date": "yesterday",
+                                         "text": "/help", "chat": {"id": int(OWNER)}}}
+    calls = _telegram(monkeypatch, [[odd, odder, _msg(3, "/status"), "junk"], []])
+    monkeypatch.setattr(ds, "status_text", lambda: "STATUS")
+    assert notify.poll_commands() == 1
+    assert [t for _, t in _replies(calls)] == ["STATUS"]
+    assert notify._get(notify._OFFSET_KEY) == "4"
+
+
 def test_a_command_addressed_to_the_bot_by_name_works(monkeypatch):
     calls = _telegram(monkeypatch, [[_msg(1, "/help@SomeTradingBot")]])
     assert notify.poll_commands() == 1
@@ -195,6 +226,23 @@ def test_after_a_restart_old_commands_are_skipped(monkeypatch):
     assert notify._poll_state["live"] is True
 
 
+def test_a_backlog_longer_than_one_batch_after_a_restart_is_still_skipped(monkeypatch):
+    # getUpdates hands out 100 at most: the restart's limit holds until the
+    # backlog is read, not only for the first batch.
+    monkeypatch.setitem(notify._poll_state, "live", False)
+    strangers = [_msg(i, "hi", chat="222", age_s=1500) for i in range(1, 101)]
+    calls = _telegram(monkeypatch, [strangers,
+                                    [_msg(101, "/help", age_s=1200)],
+                                    [_msg(102, "/help", age_s=600)]])
+    assert notify.poll_commands() == 0
+    assert notify._poll_state["live"] is False, "a full batch: more may wait"
+    assert notify.poll_commands() == 0, "20 minutes old, from before the restart"
+    assert notify._poll_state["live"] is True
+    assert notify.poll_commands() == 1, "running now: a 10-minute-old one is answered"
+    assert len(_replies(calls)) == 1
+    assert [p["limit"] for m, p in calls if m == "getUpdates"] == [100, 100, 100]
+
+
 def test_once_running_a_command_a_few_minutes_old_is_still_answered(monkeypatch):
     calls = _telegram(monkeypatch, [[_msg(1, "/help", age_s=600),
                                      _msg(2, "/help", age_s=7200)]])
@@ -202,10 +250,44 @@ def test_once_running_a_command_a_few_minutes_old_is_still_answered(monkeypatch)
     assert len(_replies(calls)) == 1
 
 
-def test_a_burst_of_commands_gets_at_most_five_replies(monkeypatch):
-    calls = _telegram(monkeypatch, [[_msg(i, "/help") for i in range(1, 9)]])
+def test_a_burst_of_commands_gets_at_most_five_answers_and_one_busy_line(monkeypatch):
+    calls = _telegram(monkeypatch, [[_msg(i, f"/help {i}") for i in range(1, 9)]])
     assert notify.poll_commands() == 5
-    assert len(_replies(calls)) == 5
+    replies = _replies(calls)
+    assert len(replies) == 6
+    assert replies[-1][1] == "⏳ Busy: not answered /help. Ask again in a minute."
+
+
+def test_a_repeated_command_is_answered_once(monkeypatch):
+    asked = []
+
+    def slow():
+        asked.append(1)
+        return "STATUS"
+
+    monkeypatch.setattr(ds, "status_text", slow)
+    calls = _telegram(monkeypatch, [[_msg(i, "/status") for i in range(1, 6)]
+                                    + [_msg(6, "/Status@SomeBot")]])
+    assert notify.poll_commands() == 1
+    assert asked == [1] and [t for _, t in _replies(calls)] == ["STATUS"]
+
+
+def test_once_the_next_pass_is_due_the_rest_wait(monkeypatch):
+    # A slow answer must not hold the watcher's next pass (stops, alerts,
+    # the outbox) for the length of a whole burst of slow answers.
+    clock = {"t": 100.0}
+
+    def slow():
+        clock["t"] += 40.0   # a summary with Binance slow to answer
+        return "STATUS"
+
+    monkeypatch.setattr(ds, "status_text", slow)
+    calls = _telegram(monkeypatch, [[_msg(1, "/status"), _msg(2, "/wallet"),
+                                     _msg(3, "/standings x")]])
+    assert notify.poll_commands(deadline=130.0, clock=lambda: clock["t"]) == 1
+    texts = [t for _, t in _replies(calls)]
+    assert texts == ["STATUS",
+                     "⏳ Busy: not answered /wallet, /standings. Ask again in a minute."]
 
 
 # ── What the commands can and cannot do ───────────────────────────────────────
@@ -253,12 +335,24 @@ def test_mute_without_a_number_is_eight_hours_and_never_forever():
 
 
 def test_mute_refuses_what_it_cannot_read():
-    for arg in ("soon", "-2", "0"):
+    for arg in ("soon", "-2", "0", "nan", "inf", "-inf", "1e400"):
         reply, _ = notify.answer(f"/mute {arg}")
         assert reply.startswith("Use /mute"), arg
     assert notify.muted_until() is None
     reply, _ = notify.answer("/mute 30m")
     assert reply.startswith("🔕")
+
+
+def test_a_mute_reply_gives_the_date_and_says_when_it_was_capped():
+    # "Muted until Wed 17:43" on a Wednesday reads as "until now" for a week.
+    reply, _ = notify.answer("/mute 30d")
+    ends = notify.datetime.fromisoformat(notify.muted_until())
+    assert reply.startswith(f"🔕 Muted until {ends:%a %d %b %H:%M} (UTC) (capped at 7 days).")
+    reply, _ = notify.answer("/mute 2")
+    ends = notify.datetime.fromisoformat(notify.muted_until())
+    assert reply.startswith(f"🔕 Muted until {ends:%a %d %b %H:%M} (UTC). Alerts wait")
+    assert "capped" not in reply
+    assert f"muted until {ends:%a %d %b %H:%M}" in notify.answer("/status")[0]
 
 
 def test_a_failing_command_says_so_without_details(monkeypatch):
@@ -354,6 +448,34 @@ def test_standings_shows_the_board_and_the_health_line(monkeypatch):
     assert notify.answer("/standings nope")[0] == "No arena called 'nope'. Arenas: war."
 
 
+def test_standings_shows_a_failing_runs_kind_never_its_path(monkeypatch):
+    from tradingview_mcp.core.arena import service, store
+
+    arena, _ = _arena(monkeypatch)
+    service.add_agent("war", "ema", "rule bot", model="rule:ema-trend")
+    ema = store.agent_by_name(arena["id"], "ema")
+    store.record_equity(arena["id"], ema["id"], store.now_ms(), 10_000)
+    run = store.start_run(ema["id"], ema.get("model"))
+    store.finish_run(run, error="FileNotFoundError: [Errno 2] No such file or "
+                                "directory: '/srv/app/data/connectors/bot.json'")
+    reply = notify.answer("/standings")[0]
+    line = next(l for l in reply.splitlines() if " ema " in l)
+    assert line.endswith("· failing: FileNotFoundError")
+    assert "/srv" not in reply and "Errno" not in reply
+
+
+def test_a_failing_status_keeps_only_the_kind_of_error():
+    phone = ds._status_for_phone
+    assert phone("failing: AuthenticationError 401: invalid x-api-key") == \
+        "failing: AuthenticationError 401"
+    assert phone("failing: last run never finished") == "failing: last run never finished"
+    assert phone(r"failing: could not open C:\srv\app\key.json") == "failing: could not open <path>"
+    assert phone("failing: cannot read /srv/app/data/x.json now") == \
+        "failing: cannot read <path> now"
+    assert phone("failing: : odd") == "failing"
+    assert phone("paused") == "paused" and phone("idle: runner off") == "idle: runner off"
+
+
 def test_standings_without_an_arena():
     assert notify.answer("/standings")[0] == "No arena yet."
 
@@ -435,7 +557,7 @@ def test_between_passes_it_polls_until_the_next_pass(monkeypatch):
     clock = _Clock()
     asked = []
 
-    def poll(timeout=0, now=None):
+    def poll(timeout=0, now=None, **kw):
         asked.append(timeout)
         clock.t += timeout   # a long-poll that found nothing
         return 0
@@ -449,7 +571,7 @@ def test_between_passes_it_polls_until_the_next_pass(monkeypatch):
 def test_a_failing_poll_backs_off_and_is_logged_once(monkeypatch, capsys):
     clock = _Clock()
 
-    def poll(timeout=0, now=None):
+    def poll(timeout=0, now=None, **kw):
         raise notify.SendFailed(f"HTTP 409: Conflict bot{TOKEN}")
 
     monkeypatch.setattr(notify, "poll_commands", poll)
@@ -471,6 +593,20 @@ def test_without_commands_it_just_sleeps(monkeypatch):
 
 def test_a_poll_that_returns_at_once_does_not_spin(monkeypatch):
     clock = _Clock()
-    monkeypatch.setattr(notify, "poll_commands", lambda timeout=0, now=None: 0)
+    monkeypatch.setattr(notify, "poll_commands", lambda timeout=0, now=None, **kw: 0)
     notify._idle_until(clock.t + 3, clock=clock.now, sleep=clock.sleep)
     assert clock.slept == [1.0, 1.0, 1.0]
+
+
+def test_the_wait_between_passes_hands_its_deadline_to_the_poll(monkeypatch):
+    clock = _Clock()
+    seen = []
+
+    def poll(timeout=0, now=None, **kw):
+        seen.append((kw.get("deadline"), kw.get("clock")))
+        clock.t += timeout
+        return 0
+
+    monkeypatch.setattr(notify, "poll_commands", poll)
+    notify._idle_until(clock.t + 20, clock=clock.now, sleep=clock.sleep)
+    assert seen == [(1020.0, clock.now)]

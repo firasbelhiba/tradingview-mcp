@@ -35,20 +35,27 @@ delivery error is kept and shown by ``status``.
 
 For the owner, each pass also watches the arena: one message when the
 recorder or the agent runner stops making passes, or the price feed stops
-(no BTC price recorded while the recorder runs), and one when it is back;
-and per agent, one message when its drawdown from peak crosses each alert
-line (5% and 10% by default), and one when an arena rule (the daily loss,
-or the total drawdown floor) blocks its new trades, each at most once per
-level per UTC day. All of it goes through the outbox like everything else.
+(no BTC price recorded while the recorder runs), and one when it is seen
+working again (a fresh pass, a new price: not merely the first minutes
+after a restart, when nothing is judged yet, nor the arena's end). Per
+agent: when its drawdown from peak crosses an alert line (5% and 10% by
+default; each line at most once per UTC day), when the arena's daily-loss
+rule blocks its new trades (once per UTC day), and when it falls below the
+arena's total drawdown floor (once each time, not every day it stays
+there). What one pass finds for one agent is one message. All of it goes
+through the outbox like everything else.
 
 **Commands.** Between passes the watcher reads the owner's chat (getUpdates,
 a short long-poll, with the offset saved in the outbox) and answers
 read-only commands: /standings [arena], /wallet [name], /status, /summary,
-/mute [hours], /unmute, /help. Only the owner's chat is answered; any other
-chat is ignored without a reply (and remembered for ``chats``). After a
-restart, commands older than a few minutes are skipped, never replayed. No
-command trades, resets, pauses an agent or shows a link or a key. Replies
-are not held by mute or quiet hours: they answer what was just asked.
+/mute [hours], /unmute, /help. Only the owner's chat is answered, and only
+what the owner typed there (a forward is not a command); any other chat is
+ignored without a reply (and remembered for ``chats``). After a restart,
+commands older than a few minutes are skipped, never replayed. A command
+repeated in one poll is answered once, and once the next pass is due the
+rest get one "busy" line. No command trades, resets, pauses an agent or
+shows a link, a key or a server path. Replies are not held by mute or
+quiet hours: they answer what was just asked.
 
 Off unless ``TRADINGVIEW_MCP_TELEGRAM_TOKEN`` is set. Settings:
 
@@ -87,6 +94,7 @@ from __future__ import annotations
 
 import contextvars
 import json
+import math
 import os
 import re
 import sqlite3
@@ -717,8 +725,6 @@ def _px(value: Any) -> str:
     # Five significant digits, written out: 0.000012345, not 1.2345e-05.
     if number == 0:
         return "0"
-    import math
-
     decimals = max(2, 4 - math.floor(math.log10(abs(number))))
     return f"{number:.{decimals}f}".rstrip("0").rstrip(".")
 
@@ -927,21 +933,51 @@ def _rewrite_unsent(key: str, text: str) -> bool:
     return cur.rowcount > 0
 
 
-def health_check(now_ms: Optional[int] = None) -> int:
-    """One message when a problem starts, one when it ends: per kind, per
-    episode. A warning still unsent when the problem ends (muted, quiet
-    hours) is rewritten to say both, so the phone gets one message, not
-    "down" then "back". Returns how many messages were queued."""
+def _came_back(kind: str, state: Dict[str, Any], now: int,
+               beats: Dict[str, Any]) -> bool:
+    """Whether there is proof that ``kind`` works again. No warning now is
+    not proof: ``heartbeat_state`` judges nothing in the first minutes after
+    a restart, nor once no arena runs, and the feed is not judged while the
+    recorder is late. The recorder or the runner is back when its last pass
+    is within its limit; the feed when a running arena got a benchmark
+    price after the warning."""
     from tradingview_mcp.core.arena import store
+
+    if kind in ("recorder", "runner"):
+        info = beats.get(kind) or {}
+        age, limit = info.get("age_seconds"), info.get("late_after_seconds")
+        return age is not None and limit is not None and age <= limit
+    since = int(state.get("since") or 0)
+    for arena in store.list_arenas():
+        if store.arena_state(arena, now) != "running":
+            continue
+        bench = store.equity_series(arena["id"], 0)
+        if bench and int(bench[-1]["at_ms"]) > since:
+            return True
+    return False
+
+
+def health_check(now_ms: Optional[int] = None) -> int:
+    """One message when a problem starts, one when it is seen working again:
+    per kind, per episode. A warning still unsent when the problem ends
+    (muted, quiet hours) is rewritten to say both, so the phone gets one
+    message, not "down" then "back". Without proof it works again (the
+    first minutes after a restart) the episode stays open; if the arena
+    ended meanwhile it is closed without a word. Returns how many messages
+    were queued."""
+    from tradingview_mcp.core.arena import service, store
 
     now = now_ms if now_ms is not None else store.now_ms()
     problems = health_problems(now)
+    beats = service.heartbeat_state(now)
     queued = 0
     for kind in _HEALTH_NAMES:
         setting = _HEALTH_PREFIX + kind
         try:
             state = json.loads(_get(setting) or "null")
         except ValueError:
+            state = None
+        if state is not None and not isinstance(state, dict):
             state = None
         problem = problems.get(kind)
         if problem and not state:
@@ -950,6 +986,14 @@ def health_check(now_ms: Optional[int] = None) -> int:
                 queued += 1
             _put(setting, json.dumps({"since": now, "key": key}))
         elif state and not problem:
+            if not _came_back(kind, state, now, beats):
+                if not beats.get("arena_running"):
+                    # The arena ended while it was down: nothing is watched
+                    # any more, and nothing shows it is back.
+                    _put(setting, None)
+                # Else not judged yet (just restarted): still down for all
+                # we know, so neither "back" nor a second warning.
+                continue
             _put(setting, None)
             lasted = _span((now - int(state.get("since") or now)) / 1000)
             name = _HEALTH_NAMES[kind]
@@ -963,16 +1007,44 @@ def health_check(now_ms: Optional[int] = None) -> int:
     return queued
 
 
+def _levels_said_today(setting: str, day: str) -> set:
+    """The drawdown lines already said for an agent on ``day`` (UTC)."""
+    try:
+        said = json.loads(_get(setting) or "null")
+    except ValueError:
+        said = None
+    if not isinstance(said, dict) or said.get("day") != day:
+        return set()
+    try:
+        return {float(v) for v in said.get("levels") or []}
+    except (TypeError, ValueError):
+        return set()
+
+
+def _risk_message(who: str, events: List[Tuple[str, str, str]]) -> str:
+    """One agent's news from one pass as one message: ``events`` are
+    (key, icon, text) in the order found."""
+    if len(events) == 1:
+        _, icon, text = events[0]
+        return f"{icon} {who}: {text}"
+    icon = "🛑" if any(e[1] == "🛑" for e in events) else "📉"
+    return f"{icon} {who}:\n" + "\n".join(f"• {text}" for _, _, text in events)
+
+
 def drawdown_check(now_ms: Optional[int] = None) -> int:
     """Per agent of each running arena, from its recorded equity:
 
       * its drawdown from peak crossing an alert line (``drawdown_levels``):
-        one message for the highest line crossed, and again only after it
-        has come back above that line and crossed it on another UTC day;
-      * the arena's daily-loss rule blocking its new trades;
-      * the arena's total drawdown floor blocking its new trades.
+        the highest line crossed, again only after it has come back above
+        that line, and each line at most once per UTC day;
+      * the arena's daily-loss rule blocking its new trades: once per UTC
+        day;
+      * the arena's total drawdown floor blocking its new trades: once when
+        it falls below, again only after it has been back above. A blocked
+        agent usually stays below, and a message every day says nothing new.
 
-    Each at most once per level per UTC day. Returns how many were queued."""
+    What one pass finds for one agent is one message (the first pass after
+    a deploy can find all three). Returns how many messages were queued."""
     from tradingview_mcp.core.arena import rules, store
 
     now = now_ms if now_ms is not None else store.now_ms()
@@ -996,6 +1068,7 @@ def drawdown_check(now_ms: Optional[int] = None) -> int:
             equity, peak = values[-1], max(values)
             who = f"{agent['name']} · {title}"
             at = time.strftime("%H:%M UTC", time.gmtime(int(series[-1]["at_ms"]) / 1000))
+            events: List[Tuple[str, str, str]] = []
 
             setting = f"dd-level-{agent['id']}"
             try:
@@ -1004,53 +1077,76 @@ def drawdown_check(now_ms: Optional[int] = None) -> int:
                 told = 0.0
             drawdown = (peak - equity) / peak * 100 if peak > 0 else 0.0
             crossed = max((lv for lv in levels if drawdown >= lv), default=0.0)
-            if crossed > told and record(
-                    f"arena-dd:{agent['id']}:{day}:{crossed:g}",
-                    f"📉 {who}: {drawdown:.1f}% below its peak ({peak:,.2f} → "
+            said_key = f"dd-said-{agent['id']}"
+            said = _levels_said_today(said_key, day)
+            if crossed > told and crossed not in said:
+                events.append((
+                    f"arena-dd:{agent['id']}:{day}:{crossed:g}", "📉",
+                    f"{drawdown:.1f}% below its peak ({peak:,.2f} → "
                     f"{equity:,.2f} {currency} at {at}), past the {crossed:g}% "
-                    "alert line."):
-                queued += 1
+                    "alert line."))
+                _put(said_key, json.dumps({"day": day,
+                                           "levels": sorted(said | {crossed})}))
             if crossed != told:
                 _put(setting, f"{crossed:g}" if crossed else None)
 
             day_start = rules.day_start_equity(agent, arena)
             if day_limit and day_start > 0:
                 loss = (day_start - equity) / day_start * 100
-                if loss >= float(day_limit) and record(
-                        f"arena-dayloss:{agent['id']}:{day}",
-                        f"🛑 {who}: down {loss:.1f}% today ({day_start:,.2f} → "
+                loss_key = f"dayloss-said-{agent['id']}"
+                if loss >= float(day_limit) and _get(loss_key) != day:
+                    events.append((
+                        f"arena-dayloss:{agent['id']}:{day}", "🛑",
+                        f"down {loss:.1f}% today ({day_start:,.2f} → "
                         f"{equity:,.2f} {currency} at {at}). The arena's "
                         f"{float(day_limit):g}% daily-loss rule blocks its new "
-                        "trades until 00:00 UTC; open positions keep their stops."):
-                    queued += 1
+                        "trades until 00:00 UTC; open positions keep their stops."))
+                    _put(loss_key, day)
 
-            if floor_pct is not None and start > 0:
-                below = (start - equity) / start * 100
-                if below > float(floor_pct) and record(
-                        f"arena-floor:{agent['id']}:{day}",
-                        f"🛑 {who}: {below:.1f}% below its start ({start:,.2f} → "
-                        f"{equity:,.2f} {currency} at {at}). The arena's "
-                        f"{float(floor_pct):g}% drawdown rule blocks its new "
-                        "trades; open positions keep their stops."):
-                    queued += 1
+            floor_key = f"floor-{agent['id']}"
+            below = (start - equity) / start * 100 if start > 0 else 0.0
+            under = floor_pct is not None and start > 0 and below > float(floor_pct)
+            if under and not _get(floor_key):
+                events.append((
+                    f"arena-floor:{agent['id']}:{now}", "🛑",
+                    f"{below:.1f}% below its start ({start:,.2f} → "
+                    f"{equity:,.2f} {currency} at {at}). The arena's "
+                    f"{float(floor_pct):g}% drawdown rule blocks its new "
+                    "trades; open positions keep their stops."))
+                _put(floor_key, "1")
+            elif not under and _get(floor_key):
+                _put(floor_key, None)   # back above: a new fall is news again
+
+            if events and record(events[0][0], _risk_message(who, events)):
+                queued += 1
     return queued
 
 
 # ── Commands from the owner's chat ────────────────────────────────────────────
 # Read between watcher passes (``_idle_until``), in the watcher's own thread.
 # Each getUpdates call long-polls for at most _POLL_TIMEOUT_S, so a command
-# is answered within seconds and the next pass is never held up for long.
+# is answered within seconds. A command repeated in one poll is answered
+# once, and once the next pass is due the rest get one "busy" line instead
+# of an answer, so the pass waits for one slow answer at most.
 
 _POLL_TIMEOUT_S = 20
 _POLL_BACKOFF_S = 30.0          # after a failed poll (network, 409, bad token)
 _FIRST_POLL_MAX_AGE_S = 300     # after a restart: older commands are skipped
 _MAX_COMMAND_AGE_S = 1800       # never answer a command older than this
 _MAX_REPLIES_PER_POLL = 5
+_UPDATES_PER_CALL = 100         # the most getUpdates hands out in one call
 _MUTE_DEFAULT_H = 8.0
 _MUTE_MAX_H = 7 * 24.0
 _OFFSET_KEY = "telegram_update_offset"
 _KEEP_CHATS = 50
+# "live": the backlog that waited through a restart has been read (a batch
+# came back short), so the restart's tighter age limit no longer applies.
 _poll_state: Dict[str, Any] = {"live": False, "error": None}
+# Set on a message whose text came from somewhere else: a forward, or a
+# message composed through an inline bot. Such text is never a command.
+_NOT_TYPED = ("forward_origin", "forward_from", "forward_from_chat",
+              "forward_sender_name", "forward_date", "is_automatic_forward",
+              "via_bot")
 
 _HELP = (
     "Commands (read-only: nothing here trades or changes an agent):\n"
@@ -1115,8 +1211,9 @@ def _stored_chats() -> List[Dict[str, str]]:
 
 
 def _mute_hours(arg: Optional[str]) -> Optional[float]:
-    """Hours for /mute: none given is 8; "2" is hours; 30m, 2h, 2d work.
-    None for anything else, or for zero."""
+    """Hours asked for by /mute, before the 7-day cap: none given is 8; "2"
+    is hours; 30m, 2h, 2d work. None for anything else: zero or less, and
+    what is not a finite number ("nan", "inf", "1e400")."""
     if arg is None:
         return _MUTE_DEFAULT_H
     raw = arg.strip().lower()
@@ -1127,9 +1224,9 @@ def _mute_hours(arg: Optional[str]) -> Optional[float]:
         if not match:
             return None
         hours = float(match.group(1)) * {"m": 1 / 60, "h": 1.0, "d": 24.0}[match.group(2)]
-    if hours <= 0:
+    if not math.isfinite(hours) or hours <= 0:
         return None
-    return min(hours, _MUTE_MAX_H)
+    return hours
 
 
 def _cmd_standings(args: List[str]) -> str:
@@ -1160,15 +1257,18 @@ def _cmd_summary(args: List[str]):
 
 
 def _cmd_mute(args: List[str]) -> str:
-    hours = _mute_hours(args[0] if args else None)
-    if hours is None:
+    asked = _mute_hours(args[0] if args else None)
+    if asked is None:
         return "Use /mute (8 hours), /mute 2 (hours), /mute 30m or /mute 2d."
-    until = datetime.now(timezone.utc) + timedelta(hours=hours)
+    until = datetime.now(timezone.utc) + timedelta(hours=min(asked, _MUTE_MAX_H))
     mute(until)
     zone = _zone()
-    return (f"🔕 Muted until {until.astimezone(zone):%a %H:%M} "
-            f"({getattr(zone, 'key', None) or 'UTC'}). Alerts wait; those over "
-            "6 hours old are then dropped. /unmute to resume.")
+    capped = (f" (capped at {_MUTE_MAX_H / 24:g} days)" if asked > _MUTE_MAX_H
+              else "")
+    # The date too: a week's mute ends on the same weekday, at about now.
+    return (f"🔕 Muted until {until.astimezone(zone):%a %d %b %H:%M} "
+            f"({getattr(zone, 'key', None) or 'UTC'}){capped}. Alerts wait; "
+            "those over 6 hours old are then dropped. /unmute to resume.")
 
 
 def _cmd_unmute(args: List[str]):
@@ -1187,11 +1287,24 @@ _BOT_COMMANDS: Dict[str, Callable[[List[str]], Any]] = {
 }
 
 
+def _command_name(text: str) -> str:
+    """"/Help@SomeBot x" -> "help": lower case, letters, digits and _ only,
+    so a reply that names it echoes nothing odd."""
+    words = text.split() or ["/"]
+    return re.sub(r"[^a-z0-9_]", "", words[0][1:].split("@", 1)[0].lower())[:32]
+
+
+def _command_key(text: str) -> Tuple[str, ...]:
+    """What makes two commands the same question: the name and the
+    arguments ``answer`` reads, in lower case."""
+    return (_command_name(text), *(w.lower() for w in text.split()[1:3]))
+
+
 def answer(text: str) -> Tuple[str, Optional[Callable[[], Any]]]:
     """The reply to one command from the owner, and what to do once it is
     sent (or None). Never raises: a failure is the reply."""
     words = text.split()
-    command = re.sub(r"[^a-z0-9_]", "", words[0][1:].split("@", 1)[0].lower())[:32]
+    command = _command_name(text)
     handler = _BOT_COMMANDS.get(command)
     if handler is None:
         return f"Unknown command /{command}. /help lists what I answer.", None
@@ -1205,10 +1318,14 @@ def answer(text: str) -> Tuple[str, Optional[Callable[[], Any]]]:
     return _fit(str(reply)), after
 
 
-def poll_commands(timeout: float = 0, now: Optional[float] = None) -> int:
+def poll_commands(timeout: float = 0, now: Optional[float] = None,
+                  deadline: Optional[float] = None,
+                  clock: Callable[[], float] = time.monotonic) -> int:
     """One getUpdates call: answer the owner's commands, note who else wrote,
-    answer nobody else. Returns how many replies went out. Raises SendFailed
-    when Telegram refuses the call (a 409 means another reader is polling)."""
+    answer nobody else. Returns how many commands were answered. Raises
+    SendFailed when Telegram refuses the call (a 409 means another reader is
+    polling). ``deadline``: a ``clock`` time (the next pass) after which no
+    further command is answered; those left get one "busy" line."""
     bot = token()
     owner = chat_for(None)
     if not commands_on() or not bot or not owner:
@@ -1216,28 +1333,84 @@ def poll_commands(timeout: float = 0, now: Optional[float] = None) -> int:
 
     def run() -> int:
         spaces.CURRENT.set(None)
-        return _poll(bot, owner, timeout, now)
+        return _poll(bot, owner, timeout, now, deadline, clock)
 
     return contextvars.Context().run(run)
 
 
-def _poll(bot: str, owner: str, timeout: float, now: Optional[float]) -> int:
+def _command_in(update: Any, owner: str, clock: float,
+                max_age: float) -> Optional[str]:
+    """The command in one update, if it is one to answer: text the owner
+    typed in the owner's chat, starting with "/", recent enough. None for
+    anything else: another chat (no answer, not even a refusal), a forward
+    or a message composed through an inline bot (its text came from
+    elsewhere), plain text, an edit, a command too old."""
+    message = update.get("message") if isinstance(update, dict) else None
+    if not isinstance(message, dict):
+        return None
+    try:
+        _remember_chat(message)
+    except Exception:  # noqa: BLE001 - only for the ``chats`` command
+        pass
+    chat = message.get("chat")
+    if not isinstance(chat, dict) or str(chat.get("id")) != str(owner):
+        return None
+    if any(message.get(mark) not in (None, False) for mark in _NOT_TYPED):
+        return None
+    text = message.get("text")
+    if not isinstance(text, str) or not text.startswith("/"):
+        return None
+    try:
+        sent_at = float(message.get("date") or 0)
+    except (TypeError, ValueError):
+        sent_at = 0.0
+    if clock - sent_at > max_age:
+        return None
+    return text.strip()
+
+
+def _send_busy(owner: str, bot: str, left: List[str]) -> None:
+    """One line for the commands not answered this time."""
+    names: List[str] = []
+    for text in left:
+        name = "/" + _command_name(text)
+        if name not in names:
+            names.append(name)
+    shown = ", ".join(names[:10]) + (f" and {len(names) - 10} more"
+                                     if len(names) > 10 else "")
+    try:
+        send_message(owner, f"⏳ Busy: not answered {shown}. Ask again in a "
+                            "minute.", bot)
+    except SendFailed as exc:
+        if exc.retry_after is not None:
+            _put("retry_at", str(time.time() + max(1.0, exc.retry_after)))
+        _note(f"could not say busy: {exc.reason}")
+
+
+def _poll(bot: str, owner: str, timeout: float, now: Optional[float],
+          deadline: Optional[float] = None,
+          timer: Callable[[], float] = time.monotonic) -> int:
     try:
         if float(_get("retry_at") or 0) > (time.time() if now is None else now):
             return 0   # Telegram asked to wait: the commands keep till then
     except ValueError:
         pass
     wait = max(0, int(timeout))
-    payload: Dict[str, Any] = {"timeout": wait, "allowed_updates": ["message"]}
+    payload: Dict[str, Any] = {"timeout": wait, "allowed_updates": ["message"],
+                               "limit": _UPDATES_PER_CALL}
     offset = _get(_OFFSET_KEY)
     if offset and offset.isdigit():
         payload["offset"] = int(offset)
     updates = _call("getUpdates", bot, payload, timeout=wait + 15) or []
+    if not isinstance(updates, list):
+        updates = []
     clock = time.time() if now is None else now
-    # The first poll after a start skips what waited while the server was
-    # down; later ones only what is far too old to still be a question.
+    # Until the backlog from a restart is read, what waited while the server
+    # was down is skipped; after that only what is far too old to still be a
+    # question. A full batch means more may wait from the downtime.
     max_age = _MAX_COMMAND_AGE_S if _poll_state["live"] else _FIRST_POLL_MAX_AGE_S
-    _poll_state["live"] = True
+    if len(updates) < _UPDATES_PER_CALL:
+        _poll_state["live"] = True
     ids = [u["update_id"] for u in updates
            if isinstance(u, dict) and isinstance(u.get("update_id"), int)]
     if ids:
@@ -1245,30 +1418,30 @@ def _poll(bot: str, owner: str, timeout: float, now: Optional[float]) -> int:
         # even if answering it fails or the server stops halfway.
         _put(_OFFSET_KEY, str(max(ids) + 1))
     asks: List[str] = []
+    seen: set = set()
     for update in updates:
-        message = update.get("message") if isinstance(update, dict) else None
-        if not isinstance(message, dict):
-            continue
         try:
-            _remember_chat(message)
-        except Exception:  # noqa: BLE001 - only for the ``chats`` command
-            pass
-        if str((message.get("chat") or {}).get("id")) != str(owner):
-            continue   # not the owner: no answer, not even a refusal
-        text = message.get("text")
-        if not isinstance(text, str) or not text.startswith("/"):
+            text = _command_in(update, owner, clock, max_age)
+        except Exception as exc:  # noqa: BLE001 - one odd update costs only itself
+            _note(f"skipped an update: {type(exc).__name__}")
             continue
-        try:
-            sent_at = float(message.get("date") or 0)
-        except (TypeError, ValueError):
-            sent_at = 0.0
-        if clock - sent_at > max_age:
+        if text is None:
             continue
-        asks.append(text.strip())
+        key = _command_key(text)
+        if key not in seen:   # the same question twice: one answer
+            seen.add(key)
+            asks.append(text)
     replies = 0
-    for text in asks[:_MAX_REPLIES_PER_POLL]:
+    for i, text in enumerate(asks):
+        # The first is always answered (it is confirmed already); the rest
+        # only up to the cap and while the next pass is not yet due.
+        if i >= _MAX_REPLIES_PER_POLL or (
+                i and deadline is not None and timer() >= deadline):
+            _wait(_SEND_GAP_S)
+            _send_busy(owner, bot, asks[i:])
+            break
         reply, after = answer(text)
-        if replies:
+        if i:
             _wait(_SEND_GAP_S)
         try:
             send_message(owner, reply, bot)
@@ -1299,7 +1472,8 @@ def _idle_until(deadline: float, clock: Callable[[], float] = time.monotonic,
             return
         started = clock()
         try:
-            poll_commands(timeout=min(_POLL_TIMEOUT_S, max(1, int(left))))
+            poll_commands(timeout=min(_POLL_TIMEOUT_S, max(1, int(left))),
+                          deadline=deadline, clock=clock)
             _poll_state["error"] = None
             if clock() - started < 1.0:
                 sleep(min(1.0, max(0.0, deadline - clock())))
