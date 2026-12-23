@@ -106,11 +106,15 @@ backup_data() {
 # without force: one a container still uses, or one tagged in another
 # repository too, is refused by docker and stays.
 cleanup_images() {
-  local keep
+  local keep repo
   keep="$(docker image inspect -f '{{.Id}}' "$IMAGE" "$PREVIOUS" 2>/dev/null || true)"
+  # The repository without its tag; a registry port ("host:5000/name") is
+  # not a tag, so another repository's images are never listed by mistake.
+  repo="${IMAGE%:*}"
+  case "${IMAGE##*:}" in */*) repo="$IMAGE" ;; esac
   {
     docker image ls -q --no-trunc --filter "label=$LABEL"
-    docker image ls -q --no-trunc "${IMAGE%%:*}"
+    docker image ls -q --no-trunc "$repo"
     # Untagged builds from before the label existed, known by this
     # project's entrypoint.
     docker image ls -q --no-trunc --filter dangling=true | while read -r id; do
