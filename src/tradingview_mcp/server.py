@@ -1310,13 +1310,13 @@ async def stock_prices(tickers: str) -> dict:
 async def crypto_trade_plan(
     symbol: Annotated[
         str,
-        Field(description="Pair symbol, e.g. BTCUSDT"),
+        Field(description="Coin or pair, e.g. BTC or BTCUSDT"),
     ],
     exchange: Annotated[
         str,
-        Field(description="Venue: KUCOIN, BINANCE, BYBIT, MEXC, BITGET, OKX, "
-            "COINBASE, GATEIO"),
-    ] = "KUCOIN",
+        Field(description="Venue: BINANCE (the paper wallet's), KUCOIN, BYBIT, MEXC, "
+            "BITGET, OKX, COINBASE, GATEIO"),
+    ] = "BINANCE",
     timeframe: Annotated[
         str,
         Field(description="One of 5m, 15m, 1h, 4h, 1D, 1W, 1M (4h suits swing trades)"),
@@ -1331,31 +1331,40 @@ async def crypto_trade_plan(
         Field(description="Percent of the account risked on this trade, e.g. 1.0 for "
             "1%"),
     ] = 1.0,
+    side: Annotated[
+        str,
+        Field(description="long, short, or auto (the default: from the 1d direction)"),
+    ] = "auto",
 ) -> dict:
-    """Entry, stop, targets and R:R for a crypto pair, with optional sizing.
+    """Entry, stop, targets and R:R for a crypto pair, long or short, with optional sizing.
 
     The crypto counterpart of egx_trade_plan. Entry/stop/targets come from the
     same shared setup builder, so they always describe one coherent trade
-    (stop < entry < target_1 for longs) with per-scenario plans under
-    ``scenarios``.
+    (stop < entry < target_1 for a long, the mirror for a short) with
+    per-scenario plans under ``scenarios``. The stop is the wider of a
+    structure stop and 1 ATR, so R:R is graded on a stop noise will not take.
+    On Binance the ATR, volume and extra levels (swing pivots, prior day and
+    week) come from Binance closed candles; side_reason says how auto chose.
 
     Args:
-        symbol: Pair symbol, e.g. BTCUSDT
-        exchange: KUCOIN, BINANCE, BYBIT, MEXC, BITGET, OKX, COINBASE, GATEIO
+        symbol: Coin or pair, e.g. BTC or BTCUSDT
+        exchange: BINANCE (default), KUCOIN, BYBIT, MEXC, BITGET, OKX, COINBASE, GATEIO
         timeframe: One of 5m, 15m, 1h, 4h, 1D, 1W, 1M (4h suits swing trades)
         account_size: Account value in quote currency; omit to skip sizing
         risk_pct: Percent of the account risked on the trade (default 1.0)
+        side: long, short or auto
 
     Returns:
-        dict with trade_setup, position_sizing (when account_size is given)
-        and an indicator context block. On ANY failure returns a structured
-        error envelope ``{"error": {"code": ..., "retryable": ...}}``.
+        dict with side, trade_setup, position_sizing (when account_size is
+        given) and an indicator context block. On ANY failure returns a
+        structured error envelope ``{"error": {"code": ..., "retryable": ...}}``.
     """
     try:
-        exchange = validate_exchange(exchange, "kucoin")
+        exchange = validate_exchange(exchange, "binance")
         timeframe = validate_timeframe(timeframe, "4h")
         return await asyncio.to_thread(
-            generate_crypto_trade_plan, symbol, exchange, timeframe, account_size, risk_pct
+            generate_crypto_trade_plan, symbol, exchange, timeframe, account_size,
+            risk_pct, side,
         )
     except Exception as e:
         return exception_to_envelope(e, context="crypto_trade_plan")

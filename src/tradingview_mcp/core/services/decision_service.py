@@ -234,7 +234,9 @@ _STALE_SLACK_MS = 120_000
 
 
 def _bar_ms(timeframe: str) -> Optional[int]:
-    return _TF_MS.get(timeframe) or _TF_MS.get((timeframe or "").lower())
+    # Binance's own spelling first: "1M" is a month there, not a minute,
+    # and months have no fixed length, so they get no staleness check.
+    return _TF_MS.get(bn.kline_interval_for(timeframe) or "")
 
 
 def _last_closed(candles: List[dict], timeframe: str) -> tuple:

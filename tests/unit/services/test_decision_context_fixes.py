@@ -364,3 +364,8 @@ def test_trade_context_shows_open_risk_with_a_wallet(monkeypatch):
     _context(monkeypatch)
     mine = d.trade_context("eth")["your_exposure"]
     assert mine["open_positions"] and mine["open_risk"]["open_risk_pct"] == pytest.approx(1.0)
+
+
+def test_bar_length_uses_binance_spelling():
+    assert d._bar_ms("1D") == DAY and d._bar_ms("4h") == H4
+    assert d._bar_ms("1M") is None  # a month, not a minute

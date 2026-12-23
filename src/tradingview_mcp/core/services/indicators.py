@@ -1,6 +1,6 @@
 from __future__ import annotations
 from tradingview_mcp.core.utils.rounding import keep_digits as round  # noqa: A001 - a small price must keep its digits
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 # Volume baseline. TradingView has no volume-SMA column: every volume ratio
 # below used to divide by "volume.SMA20", which the TA fetch never returned, so
@@ -279,6 +279,9 @@ def extract_extended_indicators(indicators: Dict) -> Dict:
         "average_10": _safe_round(indicators.get(AVERAGE_VOLUME), 0),
         "ratio": _safe_round(volume_ratio, 2),
         "signal": volume_signal,
+        # TradingView's screener reads the current bar: early in a bar its
+        # volume is a fraction of a full one and the ratio reads "Very Low".
+        "bar": "current, may still be forming",
     }
 
     # --- Bollinger Bands ---
@@ -1218,16 +1221,36 @@ def compute_stock_score(indicators: Dict, change_pct_rank: Optional[float] = Non
 # Keep old function as alias for backward compatibility
 
 
-def compute_trade_setup(indicators: Dict) -> Optional[Dict]:
+def compute_trade_setup(indicators: Dict, side: str = "long",
+                        extra_levels: Optional[List[float]] = None) -> Optional[Dict]:
     """Generate entry points, stop-loss, targets, and S/R levels.
 
-    Every scenario (pullback / breakout / market-fallback) anchors its stop,
-    targets and R:R to ITS OWN entry price. The legacy top-level fields
-    (``stop_loss``, ``targets``, ``risk_reward``) mirror the primary scenario,
-    so entry/stop/targets/R:R always describe one coherent trade
-    (stop < entry < target_1 for longs). Per-scenario plans live under
-    ``scenarios`` with the chosen one named in ``primary_scenario``.
+    Every scenario anchors its stop, targets and R:R to ITS OWN entry price.
+    The legacy top-level fields (``stop_loss``, ``targets``, ``risk_reward``)
+    mirror the primary scenario, so entry/stop/targets/R:R always describe
+    one coherent trade: stop < entry < target_1 for a long, the mirror for a
+    short. Per-scenario plans live under ``scenarios`` with the chosen one
+    named in ``primary_scenario``.
+
+    ``side="long"`` plans a pullback (EMA20 or nearest support) and a
+    breakout (nearest resistance). ``side="short"`` mirrors it: a pullback up
+    to the EMA20 or nearest resistance and a breakdown through the nearest
+    support, stop above, targets at the supports below.
+
+    The stop is the WIDER of a structure stop (0.5 ATR beyond the nearest
+    level within 3 ATR of the entry) and 1 ATR. A stop inside one ATR is
+    usually hit by noise, and grading R:R on it inflates the grade; the old
+    rule took the tighter of the two. With no level within 3 ATR, 1.5 ATR.
+
+    ``extra_levels`` are more prices to treat as support or resistance
+    (swing pivots, prior day and week highs and lows).
     """
+    side = (side or "long").lower()
+    if side not in ("long", "short"):
+        return None
+    short = side == "short"
+    sgn = -1.0 if short else 1.0
+
     close = indicators.get("close")
     high = indicators.get("high")
     low = indicators.get("low")
@@ -1269,32 +1292,52 @@ def compute_trade_setup(indicators: Dict) -> Optional[Dict]:
     if bb_upper and bb_upper > close:
         resistance_candidates.append(bb_upper)
 
-    # Parabolic SAR
+    # Parabolic SAR: a trailing stop level, so it marks the side it trails.
     psar = indicators.get("P.SAR")
     if psar and psar < close:
         support_candidates.append(psar)
+    elif psar and psar > close and short:
+        resistance_candidates.append(psar)
 
-    # Deduplicate and sort
-    supports = sorted([x for x in set(_price(s) for s in support_candidates if s) if x is not None], reverse=True)[:3]
-    resistances = sorted([x for x in set(_price(r) for r in resistance_candidates if r) if x is not None])[:3]
+    for lv in extra_levels or []:
+        if lv and lv < close:
+            support_candidates.append(lv)
+        elif lv and lv > close:
+            resistance_candidates.append(lv)
+
+    # Deduplicate and sort, nearest to the price first.
+    all_supports = sorted([x for x in set(_price(s) for s in support_candidates if s) if x is not None], reverse=True)
+    all_resistances = sorted([x for x in set(_price(r) for r in resistance_candidates if r) if x is not None])
+    supports = all_supports[:3]
+    resistances = all_resistances[:3]
 
     # ── Entry Points ──────────────────────────────────────────────────────
-
-    # Breakout entry: above nearest resistance
-    breakout_entry = None
-    if resistances:
-        breakout_entry = resistances[0]
-
-    # Pullback entry: near EMA20 or nearest support
-    pullback_entry = None
-    if ema20 and ema20 < close:
-        pullback_entry = _price(ema20)
-    elif supports:
-        pullback_entry = supports[0]
+    if short:
+        # Pullback: a bounce up into the EMA20 or the nearest resistance.
+        pullback_entry = None
+        if ema20 and ema20 > close:
+            pullback_entry = _price(ema20)
+        elif resistances:
+            pullback_entry = resistances[0]
+        # Breakdown: through the nearest support.
+        break_entry = supports[0] if supports else None
+        break_name = "breakdown"
+        stop_levels, target_levels = all_resistances, all_supports
+    else:
+        # Breakout entry: above nearest resistance
+        break_entry = resistances[0] if resistances else None
+        break_name = "breakout"
+        # Pullback entry: near EMA20 or nearest support
+        pullback_entry = None
+        if ema20 and ema20 < close:
+            pullback_entry = _price(ema20)
+        elif supports:
+            pullback_entry = supports[0]
+        stop_levels, target_levels = all_supports, all_resistances
 
     setup_types = []
-    if breakout_entry:
-        setup_types.append("breakout")
+    if break_entry:
+        setup_types.append(break_name)
     if pullback_entry:
         setup_types.append("pullback")
 
@@ -1310,54 +1353,63 @@ def compute_trade_setup(indicators: Dict) -> Optional[Dict]:
         if not entry or entry <= 0:
             return None
 
-        # Tighter of: 0.5×ATR below the nearest support UNDER the entry,
-        # or 1.5×ATR below the entry itself.
-        stop_candidates = [entry - 1.5 * atr]
-        sup_below = [s for s in supports if s < entry]
-        if sup_below:
-            stop_candidates.append(sup_below[0] - 0.5 * atr)
-        stop = _price(max(stop_candidates))
-        if stop is None or stop >= entry:
-            stop = _price(entry - 1.0 * atr)
-        if stop is None or stop >= entry or stop <= 0:
+        # Levels on the stop side of this entry, nearest first.
+        near = [lv for lv in stop_levels
+                if 0 < (entry - lv) * sgn <= 3.0 * atr]
+        note = None
+        if near:
+            structure = near[0] - sgn * 0.5 * atr
+            struct_atr = abs(entry - structure) / atr
+            if struct_atr >= 1.0:
+                raw_stop, basis = structure, "structure: 0.5 ATR beyond the nearest level"
+            else:
+                raw_stop, basis = entry - sgn * atr, "1 ATR floor"
+                note = (f"the nearest level gave a stop {struct_atr:.1f} ATR away, "
+                        "inside normal noise; widened to 1 ATR")
+        else:
+            raw_stop, basis = entry - sgn * 1.5 * atr, "1.5 ATR: no level within 3 ATR"
+        stop = _price(raw_stop)
+        if stop is None or stop <= 0 or (entry - stop) * sgn <= 0:
             return None
+        risk = abs(entry - stop)
+        stop_pct = risk / entry * 100
 
-        stop_pct = ((entry - stop) / entry) * 100
-        if stop_pct < 0.5:  # unrealistically tight — widen to 1 ATR
-            stop = _price(entry - 1.0 * atr)
-            if stop is None or stop >= entry or stop <= 0:
-                return None
-            stop_pct = ((entry - stop) / entry) * 100
+        # Targets must sit strictly beyond this scenario's entry.
+        ahead = [lv for lv in target_levels if (lv - entry) * sgn > 0]
+        target_1 = ahead[0] if ahead else _price(entry + sgn * 1.5 * atr)
+        target_2 = ahead[1] if len(ahead) >= 2 else _price(entry + sgn * 3.0 * atr)
+        if target_1 and target_2 and (target_2 - target_1) * sgn <= 0:
+            target_2 = _price(entry + sgn * 3.0 * atr)
+        target_1 = target_1 if target_1 and target_1 > 0 else None
+        target_2 = target_2 if target_2 and target_2 > 0 else None
 
-        # Targets must sit strictly ABOVE this scenario's entry.
-        res_above = [r for r in resistances if r > entry]
-        target_1 = res_above[0] if res_above else _price(entry + 1.5 * atr)
-        target_2 = res_above[1] if len(res_above) >= 2 else _price(entry + 3.0 * atr)
-        if target_1 and target_2 and target_2 <= target_1:
-            target_2 = _price(entry + 3.0 * atr)
+        rr_1 = _safe_round(abs(target_1 - entry) / risk, 1) if target_1 else None
+        rr_2 = _safe_round(abs(target_2 - entry) / risk, 1) if target_2 else None
 
-        risk = entry - stop
-        rr_1 = _safe_round((target_1 - entry) / risk, 1) if target_1 else None
-        rr_2 = _safe_round((target_2 - entry) / risk, 1) if target_2 else None
-
-        return {
+        sc = {
             "type": kind,
+            "side": side,
             "entry": entry,
             "stop_loss": stop,
             "stop_distance_pct": _safe_round(stop_pct, 2),
+            "stop_atr": _safe_round(risk / atr, 2),
+            "stop_basis": basis,
             "targets": {"target_1": target_1, "target_2": target_2},
             "risk_reward": {"to_target_1": rr_1, "to_target_2": rr_2},
         }
+        if note:
+            sc["stop_note"] = note
+        return sc
 
     scenarios: Dict[str, Dict] = {}
     if pullback_entry:
         sc = _build_scenario("pullback", pullback_entry)
         if sc:
             scenarios["pullback"] = sc
-    if breakout_entry:
-        sc = _build_scenario("breakout", breakout_entry)
+    if break_entry:
+        sc = _build_scenario(break_name, break_entry)
         if sc:
-            scenarios["breakout"] = sc
+            scenarios[break_name] = sc
     if not scenarios:
         # No S/R-derived entries — plan an at-market trade so callers still
         # get one coherent set of levels.
@@ -1370,11 +1422,12 @@ def compute_trade_setup(indicators: Dict) -> Optional[Dict]:
         return None
 
     # The primary scenario drives the legacy top-level fields. Pullback
-    # first (its entry is what UIs prefill), then breakout, then market.
+    # first (its entry is what UIs prefill), then breakout/breakdown, then
+    # market.
     if "pullback" in scenarios:
         primary_name = "pullback"
-    elif "breakout" in scenarios:
-        primary_name = "breakout"
+    elif break_name in scenarios:
+        primary_name = break_name
     else:
         primary_name = "market"
     primary = scenarios[primary_name]
@@ -1382,7 +1435,7 @@ def compute_trade_setup(indicators: Dict) -> Optional[Dict]:
     rr_1 = primary["risk_reward"]["to_target_1"]
     rr_2 = primary["risk_reward"]["to_target_2"]
 
-    # R:R quality
+    # R:R quality, graded on a stop of at least 1 ATR.
     rr_quality = "Weak"
     if rr_2 and rr_2 >= 2.5:
         rr_quality = "Strong"
@@ -1392,9 +1445,10 @@ def compute_trade_setup(indicators: Dict) -> Optional[Dict]:
         rr_quality = "Acceptable"
 
     return {
+        "side": side,
         "setup_types": setup_types,
         "entry_points": {
-            "breakout_entry": breakout_entry,
+            f"{break_name}_entry": break_entry,
             "pullback_entry": pullback_entry,
         },
         # Legacy top-level levels mirror the PRIMARY scenario so that
