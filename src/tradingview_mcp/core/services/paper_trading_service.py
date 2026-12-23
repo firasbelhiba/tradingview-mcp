@@ -945,12 +945,18 @@ def wallet_status(include_closed: int = 0,
     orders_done, orders_stuck, settled, settle_failures = (
         settle_everything(wallet)
     )
-    wallet = store.get_wallet()
+    # One consistent snapshot: a trade landing between two of these reads
+    # would make the ledger check below report a gap that is not there.
+    with wallet_lock():
+        wallet = store.get_wallet()
+        open_positions = store.list_positions(store.OPEN)
+        closed = store.list_positions(store.CLOSED)
+        pending = store.list_orders(store.PENDING)
 
     open_rows: List[dict] = []
     unrealised_total = 0.0
     price_errors: List[dict] = []
-    for position in store.list_positions(store.OPEN):
+    for position in open_positions:
         try:
             price, source = px.mark_price(position["symbol"], position["market"])
         except Exception as exc:  # noqa: BLE001
@@ -992,21 +998,20 @@ def wallet_status(include_closed: int = 0,
             ),
             "stop_loss": position["stop_loss"],
             "take_profit": position["take_profit"],
+            "initial_stop": position.get("initial_stop"),
             "liquidation_price": None if liq is None else round(liq, 6),
             "opened_at": position["opened_at"],
             "note": position["note"],
         })
 
-    closed = store.list_positions(store.CLOSED)
     realised_total = sum(p["realised_pnl"] or 0.0 for p in closed)
-    margin_posted = sum(p["margin"] for p in store.list_positions(store.OPEN))
+    margin_posted = sum(p["margin"] for p in open_positions)
     # Margin held for a resting order has left `cash` but not the wallet.
     # Leaving it out made a wallet with a 300 order waiting read as 300
     # down, and disagree with paper_wallet_list, which always counted it.
-    held_for_orders = sum(
-        o["margin_held"] for o in store.list_orders(store.PENDING)
-    )
+    held_for_orders = sum(o["margin_held"] for o in pending)
     equity = wallet["cash"] + margin_posted + held_for_orders + unrealised_total
+    mismatch = _ledger_mismatch(wallet, open_positions, closed, pending)
 
     result: Dict[str, Any] = {
         "wallet": {
@@ -1022,6 +1027,9 @@ def wallet_status(include_closed: int = 0,
                 * 100, 2
             ),
             "realised_pnl": round(realised_total, 4),
+            # False when a position could not be priced: equity then counts
+            # it at its margin, which is a placeholder, not a measurement.
+            "equity_complete": not price_errors,
             "fee_pct_per_side": wallet["fee_pct"],
             "max_leverage": wallet["max_leverage"],
             "created_at": wallet["created_at"],
@@ -1034,7 +1042,7 @@ def wallet_status(include_closed: int = 0,
         "unsettled_positions": settle_failures or None,
         "orders_resolved_this_check": orders_done or None,
         "orders_unchecked": orders_stuck or None,
-        "pending_orders": _pending_rows() or None,
+        "pending_orders": _pending_rows(pending) or None,
         # When these marks were read. A panel drawn from this is a
         # photograph of a moving thing, and without a time on it there
         # is no way to tell a fresh one from one left open for an hour.
@@ -1042,6 +1050,9 @@ def wallet_status(include_closed: int = 0,
         "equity_note": (
             "equity = cash + margin posted + margin held for resting "
             "orders + unrealised pnl"
+            + ("" if not price_errors else
+               f". {len(price_errors)} position(s) could not be priced and "
+               "are counted at their margin, so equity is incomplete")
         ),
         "display_hint": (
             _DISPLAY_HINT_LIVE if open_rows else _DISPLAY_HINT
@@ -1051,11 +1062,50 @@ def wallet_status(include_closed: int = 0,
     }
     if price_errors:
         result["price_errors"] = price_errors
+    if mismatch:
+        result["ledger_mismatch"] = mismatch
     if include_closed:
         result["recent_closed"] = _closed_rows(
             store.list_positions(store.CLOSED, limit=int(include_closed))
         )
     return result
+
+
+# Above this, the gap is real money unaccounted for, not float rounding.
+_LEDGER_TOLERANCE = 0.01
+
+
+def _ledger_mismatch(wallet: Dict[str, Any], open_positions: List[dict],
+                     closed: List[dict], pending: List[dict]) -> Optional[dict]:
+    """Whether the wallet's cash is explained by its own trades.
+
+    Every cash movement is a trade's: margin out and back, fees, results.
+    So cash + margin in open positions + margin on resting orders must
+    equal the starting balance + the realised P&L of closed trades, less
+    the entry fees already paid on positions still open (those are inside
+    no realised P&L yet). A wallet reporting +33% while its trades net
+    under 1% fails this, and saying so beats showing the +33%.
+    Stored cash is never changed here.
+    """
+    actual = (wallet["cash"] + sum(p["margin"] for p in open_positions)
+              + sum(o["margin_held"] for o in pending))
+    expected = (wallet["starting_balance"]
+                + sum(p["realised_pnl"] or 0.0 for p in closed)
+                - sum(p.get("entry_fee") or 0.0 for p in open_positions))
+    difference = actual - expected
+    if abs(difference) <= _LEDGER_TOLERANCE:
+        return None
+    return {
+        "expected": round(expected, 2),
+        "actual": round(actual, 2),
+        "difference": round(difference, 2),
+        "note": (
+            f"Cash plus margin is {difference:+.2f} away from what this "
+            "wallet's trades explain (starting balance + realised P&L of "
+            "closed trades - entry fees paid on open ones). Equity and "
+            "return above include that gap; the trades do not account for it."
+        ),
+    }
 
 
 def _closed_rows(rows: List[Dict[str, Any]]) -> List[dict]:
@@ -1083,8 +1133,11 @@ def _closed_rows(rows: List[Dict[str, Any]]) -> List[dict]:
                 round((p["realised_pnl"] or 0.0) / p["margin"] * 100, 2)
                 if p["margin"] else None
             ),
+            "initial_stop": p.get("initial_stop"),
+            "final_stop": p.get("stop_loss"),
             "closed_at": p["closed_at"],
             "note": p["note"],
+            "close_note": p.get("close_note"),
         })
     return out
 
@@ -1100,7 +1153,9 @@ def _equity_curve(closed: List[Dict[str, Any]], starting_balance: float) -> List
     ``gross_equity`` runs the same trades with fees and funding added back,
     so the gap between the two lines is literally what trading cost. A
     strategy that is profitable gross and flat net is a common and expensive
-    thing to discover late.
+    thing to discover late. ``realised_pnl`` has both fees and funding taken
+    off, so adding all three back gives the gross result exactly, and the
+    net line ends where the wallet's cash does.
     """
     ordered = sorted(
         (p for p in closed if p.get("closed_ms")), key=lambda p: p["closed_ms"]
@@ -1219,9 +1274,9 @@ def trade_history(limit: int = 50, include_equity_curve: bool = False,
             if include_equity_curve else None
         ),
         "cost_note": (
-            "Fees and funding are already inside realised_pnl; "
-            "total_fees_paid and total_funding_paid show how much of the "
-            "result they consumed."
+            "realised_pnl is after every cost: the entry fee, the exit fee "
+            "and funding. total_fees_paid and total_funding_paid show how "
+            "much of the result they consumed."
         ),
         "display_hint": display_hints.TRADE_HISTORY,
         "simulation": _SIMULATION_NOTICE,
