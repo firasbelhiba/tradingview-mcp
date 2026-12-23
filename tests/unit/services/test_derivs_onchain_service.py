@@ -267,6 +267,48 @@ def test_a_schema_change_fails_loudly_per_source(net):
     assert any("deribit book: ValueError" in s for s in out["unavailable_sources"])
 
 
+def test_a_book_with_no_index_or_underlying_still_gives_max_pain(net):
+    rows = []
+    for r in _btc_book()["result"]:
+        r = dict(r)
+        del r["estimated_delivery_price"], r["underlying_price"]
+        rows.append(r)
+    _deribit(net, book={"result": rows})
+    out = svc.options_snapshot("BTC", now=NOW)
+    assert "error" not in out, out
+    maj = out["major_expiry"]
+    assert maj["max_pain"] == 52000, "max pain needs only strikes and OI"
+    assert "max_pain_vs_spot_pct" not in maj and "implied_move_pct" not in maj
+    assert out["index_price"] is None and out["open_interest"]["notional_usd_b"] is None
+    assert "max pain 52,000" in out["read"] and "vs index" not in out["read"]
+    assert out["dvol"]["now"] == 60.0 and out["dvol"]["realized_vol"] == 48.0
+    assert "DVOL 60.0" in out["read"]
+    assert any(s.startswith("deribit index") for s in out["unavailable_sources"])
+    assert "no index" in out["skew_note"], "the skew is missing for want of a price"
+
+
+def test_max_pain_far_outside_the_priced_move_is_flagged(net):
+    _deribit(net)
+    out = svc.options_snapshot("BTC", now=NOW)
+    maj = out["major_expiry"]
+    # 52,000 is +12.3% from 46,300 while the expiry prices a ~3.4% move.
+    assert abs(maj["max_pain_vs_spot_pct"]) > 2 * maj["implied_move_pct"]
+    assert maj["max_pain_note"] == ("far outside the priced move: legacy open "
+                                    "interest, not a magnet")
+    assert "max pain 52,000 vs index 46,300 (far outside the priced move" in out["read"]
+    assert _size(out) <= MAX_CHARS
+
+
+def test_max_pain_inside_the_priced_move_has_no_caveat(net):
+    rows = [r for r in _btc_book()["result"] if r["instrument_name"] != "BTC-25DEC26-52000-P"]
+    _deribit(net, book={"result": rows})
+    out = svc.options_snapshot("BTC", now=NOW)
+    maj = out["major_expiry"]
+    assert maj["max_pain"] == 46000
+    assert abs(maj["max_pain_vs_spot_pct"]) <= 2 * maj["implied_move_pct"]
+    assert "max_pain_note" not in maj and "priced move" not in out["read"]
+
+
 # ── The cache and the pauses ──────────────────────────────────────────────────
 
 def test_answers_are_cached_inside_their_window(net):
@@ -290,10 +332,25 @@ def test_a_failing_source_is_answered_from_a_flagged_stale_copy(net):
 
 def test_a_stale_copy_has_an_age_limit(net):
     net.routes["example.test"] = OSError("down")
-    svc._cache[("k",)] = (NOW - svc._STALE_S - 1, "old")
+    # The stale window opens when the fresh one (60 s here) closes.
+    svc._cache[("k",)] = (NOW - 60 - svc._STALE_S - 1, "old")
     with pytest.raises(svc.SourceError, match="OSError: down"):
         svc._fetch(("k",), "https://example.test/a", 60, now=NOW)
     assert net.count("example.test") == 1, "it tried the source before giving up"
+
+
+def test_the_stale_window_starts_where_the_fresh_one_ends(net):
+    """A source whose fresh window is as long as _STALE_S (DefiLlama) must
+    still have a stale copy to fall back on once that window has passed."""
+    ttl = svc._STALE_S
+    net.routes["example.test"] = {"v": 1}
+    svc._fetch(("k",), "https://example.test/a", ttl, now=NOW)
+    net.routes["example.test"] = OSError("down")
+    value, stale = svc._fetch(("k",), "https://example.test/a", ttl, now=NOW + ttl + 600)
+    assert value == {"v": 1} and stale == ttl + 600, "age is counted from the fetch"
+    with pytest.raises(svc.SourceError):
+        svc._fetch(("k",), "https://example.test/a", ttl,
+                   now=NOW + ttl + svc._STALE_S + 120)
 
 
 def test_a_429_pauses_the_whole_host_for_its_retry_after(net):
@@ -313,6 +370,42 @@ def test_a_429_pauses_the_whole_host_for_its_retry_after(net):
     svc._fetch(("mempool", "difficulty"),
                "https://mempool.space/api/v1/difficulty-adjustment", 60, now=NOW + 121)
     assert len(net.calls) == before + 1, "Retry-After honoured, then back to normal"
+
+
+def test_an_overlapping_success_does_not_lift_a_429_pause(net):
+    """Request A is in flight when request B, to the same host, gets a 429.
+    A then returns 200: B's Retry-After must still hold."""
+
+    def ok_after_a_neighbour_is_rate_limited(url):
+        with pytest.raises(svc.SourceError, match="HTTP 429"):
+            svc._fetch(("b",), "https://same.test/b", 60, now=NOW)
+        return {"ok": True}
+
+    net.routes["/a"] = ok_after_a_neighbour_is_rate_limited
+    net.routes["/b"] = _http_error(429, retry_after=120)
+    net.routes["/c"] = {"ok": True}
+    assert svc._fetch(("a",), "https://same.test/a", 60, now=NOW)[0] == {"ok": True}
+    before = len(net.calls)
+    with pytest.raises(svc.SourceError, match="HTTP 429; paused 60s more"):
+        svc._fetch(("c",), "https://same.test/c", 60, now=NOW + 60)
+    assert len(net.calls) == before, "nothing sent while the host is paused"
+    assert svc._fetch(("c",), "https://same.test/c", 60, now=NOW + 121)[0] == {"ok": True}
+
+
+def test_an_overlapping_429_does_not_shorten_a_longer_pause(net):
+    def short_429_after_a_long_one(url):
+        with pytest.raises(svc.SourceError):
+            svc._fetch(("b",), "https://same.test/b", 60, now=NOW)
+        raise _http_error(429, retry_after=30)
+
+    net.routes["/a"] = short_429_after_a_long_one
+    net.routes["/b"] = _http_error(429, retry_after=600)
+    net.routes["/c"] = {"ok": True}
+    with pytest.raises(svc.SourceError, match="HTTP 429"):
+        svc._fetch(("a",), "https://same.test/a", 60, now=NOW)
+    with pytest.raises(svc.SourceError, match="paused"):
+        svc._fetch(("c",), "https://same.test/c", 60, now=NOW + 120)
+    assert net.count("/c") == 0
 
 
 def test_an_ordinary_error_pauses_only_that_endpoint(net):
@@ -429,6 +522,40 @@ def test_defillama_down_is_an_error_envelope(net):
     assert out["error"]["unavailable_sources"] == ["defillama: HTTP 503"]
 
 
+def test_defillama_is_served_stale_past_its_fresh_window(net):
+    net.routes["stablecoins.llama.fi"] = _stables()
+    fresh = svc.stablecoin_flows(now=NOW)
+    net.routes["stablecoins.llama.fi"] = _http_error(503)
+    out = svc.stablecoin_flows(now=NOW + svc._TTL["llama"] + 600)
+    assert "error" not in out, out
+    assert out["sources"] == {"defillama": "stale (40 min old)"}
+    assert out["total_supply_usd_b"] == fresh["total_supply_usd_b"]
+    assert out["unavailable_sources"] == []
+
+
+def test_a_coin_with_no_history_is_not_counted_as_minted_from_zero(net):
+    """A coin listed this week has no circulatingPrevWeek: it is new supply
+    with no history, not $3B minted from nothing in seven days."""
+    payload = _stables()
+    new = _asset("NEWUSD", 3e9, 3e9, 0, 0,
+                 chains={"Ethereum": {"current": {"peggedUSD": 3e9}}})
+    del new["circulatingPrevWeek"]
+    new["circulatingPrevMonth"] = {}
+    payload["peggedAssets"].append(new)
+    net.routes["stablecoins.llama.fi"] = payload
+    out = svc.stablecoin_flows(now=NOW)
+    assert out["total_supply_usd_b"] == round(245.05 + 3, 2), "it is in the supply"
+    # USDT + USDC + USDe + TINY, now against a week ago; NEWUSD sits out.
+    assert out["change"]["7d_b"] == round(245.05 - 248.61, 2)
+    assert out["change"]["7d_pct"] == round((245.05 / 248.61 - 1) * 100, 2)
+    assert out["change"]["1d_b"] == round(248.05 - 248.25, 2), "it has a 1d history"
+    assert out["change"]["uncounted_new_usd_b"] == {"7d": 3.0, "30d": 3.0}
+    assert out["trend_7d"] == "falling", "not dragged to flat by a listing"
+    eth = {c["chain"]: c for c in out["chains"]}["Ethereum"]
+    assert eth["supply_b"] == 133.0
+    assert eth["chg_7d_pct"] == round((130 / 131 - 1) * 100, 2)
+
+
 # ── Dominance and rotation ────────────────────────────────────────────────────
 
 def _coin(sym, mcap, r7, r30):
@@ -538,6 +665,23 @@ def test_coingecko_down_reads_from_the_pairs_and_says_so(net, monkeypatch):
     assert "ETH/BTC" in out["read"] and "dominance" not in out["read"]
 
 
+@pytest.mark.parametrize("fail,uses,not_uses", [
+    ((), "ETH/BTC, SOL/BTC and alt breadth", "pairs only"),
+    (("SOLBTC",), "ETH/BTC and alt breadth", "SOL/BTC"),
+    (("ETHBTC", "SOLBTC"), "alt breadth only", "ETH/BTC"),
+])
+def test_the_dominance_note_names_the_inputs_actually_used(net, monkeypatch, fail, uses,
+                                                          not_uses):
+    net.routes["coingecko.com/api/v3/global"] = _http_error(502)
+    net.routes["coins/markets"] = _markets(0.0, -20.0, 2.0, -5.0)
+    _pairs(monkeypatch, fail=fail)
+    out = svc.btc_dominance_trend(now=NOW)
+    assert out["dominance"] is None and out["alt_breadth"]["top_n"] == 10
+    note = out["dominance_note"]
+    assert note.startswith("BTC dominance unavailable") and uses in note, note
+    assert not_uses not in note and "CoinGecko down" not in note
+
+
 def test_one_pair_failing_is_named(net, monkeypatch):
     net.routes["coingecko.com/api/v3/global"] = _global()
     net.routes["coins/markets"] = _markets(0.0, -20.0, 2.0, -5.0)
@@ -605,6 +749,27 @@ def test_a_missing_mempool_feed_is_named(net):
     out = svc.chain_activity(now=NOW)
     assert "mempool" not in out and out["congestion"] == "quiet"
     assert out["unavailable_sources"] == ["mempool.space mempool: OSError: reset"]
+
+
+def test_missing_fields_are_none_and_left_out_of_the_read_not_zero(net):
+    _mempool(net, pool={"vsize": 2_500_000},
+             diff={"difficultyChange": 1.2, "timeAvg": 600000})
+    out = svc.chain_activity(now=NOW)
+    assert out["mempool"]["tx_count"] is None and out["mempool"]["total_fee_btc"] is None
+    d = out["difficulty"]
+    assert d["progress_pct"] is None and d["prev_change_pct"] is None
+    assert d["remaining_blocks"] is None and d["eta_utc"] is None
+    assert d["est_change_pct"] == 1.2 and d["avg_block_min"] == 10.0
+    assert "tip_height" not in out
+    assert "0 tx" not in out["read"] and "None" not in out["read"], out["read"]
+    assert "2.5 vMB waiting (~3 blocks)" in out["read"]
+    assert "difficulty +1.2% est.; hashrate steady" in out["read"]
+
+
+def test_an_empty_mempool_counts_zero_transactions(net):
+    _mempool(net, pool={"count": 0, "vsize": 0, "total_fee": 0})
+    out = svc.chain_activity(now=NOW)
+    assert out["mempool"]["tx_count"] == 0 and "0 tx / 0.0 vMB" in out["read"]
 
 
 # ── The MCP surface ───────────────────────────────────────────────────────────

@@ -20,9 +20,9 @@ reported as a zero).
 
 Every endpoint is documented and served to anonymous clients. Requests carry
 a generic User-Agent, a short timeout, and go through one bounded cache: a
-fresh window per source, a stale copy served (and flagged) while a source is
-failing, and a per-host pause after an error or a 429 so a struggling source
-is not hammered. Parsed results are cached, never the raw payloads: Deribit's
+fresh window per source, a stale copy served (and flagged) for up to
+``_STALE_S`` past that window while a source is failing, and a per-host pause
+after an error or a 429 so a struggling source is not hammered. Parsed results are cached, never the raw payloads: Deribit's
 USDC option book alone is 1.7 MB of JSON.
 
 Each number is labelled measured or estimated in the result's ``basis``.
@@ -62,7 +62,7 @@ _TTL = {
     "cg": 600.0,
     "mempool": 60.0,
 }
-_STALE_S = 1800.0          # a failed source may be answered from a copy this old
+_STALE_S = 1800.0          # a failed source may be answered this long past its fresh window
 _ERROR_BACKOFF_S = 60.0    # pause a host this long after an error
 _RATE_BACKOFF_S = 300.0    # and this long after a 429/418/403 with no Retry-After
 _MAX_BACKOFF_S = 3600.0
@@ -107,8 +107,9 @@ def _fetch(key: Tuple, url: str, ttl: float,
            now: Optional[float] = None) -> Tuple[Any, Optional[float]]:
     """``(parsed, stale_age_s)``: a fresh answer has ``stale_age_s`` None.
 
-    Raises :class:`SourceError` when the source failed and no copy younger
-    than ``_STALE_S`` exists.
+    Raises :class:`SourceError` when the source failed and no copy is left
+    inside the stale window, which runs ``_STALE_S`` past the end of the
+    fresh one (the age reported is still counted from the fetch).
     """
     now = time.time() if now is None else now
     # A rate limit pauses the whole host; any other failure pauses only the
@@ -119,10 +120,13 @@ def _fetch(key: Tuple, url: str, ttl: float,
         if hit is not None and now - hit[0] <= ttl:
             _cache.move_to_end(key)
             return hit[1], None
-        retry_at, why = max(_backoff.get(host, (0.0, "")), _backoff.get(key, (0.0, "")))
+        # The pauses as they stand before sending: a success lifts only these,
+        # never one an overlapping request set while this one was in flight.
+        host_pause, key_pause = _backoff.get(host), _backoff.get(key)
+        retry_at, why = max(host_pause or (0.0, ""), key_pause or (0.0, ""))
 
     def stale_or_raise(reason: str) -> Tuple[Any, Optional[float]]:
-        if hit is not None and now - hit[0] <= _STALE_S:
+        if hit is not None and now - hit[0] <= ttl + _STALE_S:
             return hit[1], now - hit[0]
         raise SourceError(reason)
 
@@ -135,7 +139,10 @@ def _fetch(key: Tuple, url: str, ttl: float,
         reason = f"HTTP {exc.code}"
         with _lock:
             if rate:
-                _backoff[host] = (now + _retry_after(exc), reason)
+                until = now + _retry_after(exc)
+                # Keep the later of two overlapping rate limits.
+                if until > _backoff.get(host, (0.0, ""))[0]:
+                    _backoff[host] = (until, reason)
             else:
                 _backoff[key] = (now + _ERROR_BACKOFF_S, reason)
         return stale_or_raise(reason)
@@ -149,8 +156,10 @@ def _fetch(key: Tuple, url: str, ttl: float,
         _cache.move_to_end(key)
         while len(_cache) > _CACHE_MAX:
             _cache.popitem(last=False)
-        _backoff.pop(key, None)
-        _backoff.pop(host, None)
+        if _backoff.get(key) is key_pause:
+            _backoff.pop(key, None)
+        if _backoff.get(host) is host_pause:
+            _backoff.pop(host, None)
         while len(_backoff) > _CACHE_MAX:   # bounded like the cache
             _backoff.pop(next(iter(_backoff)))
     return parsed, None
@@ -499,6 +508,9 @@ def options_snapshot(currency: str = "BTC", now: Optional[float] = None) -> dict
         call_oi = sum(r[3] for r in rows if r[2])
         put_oi = total_oi - call_oi
         out["index_price"] = round(index, 2) if index else None
+        if not index:
+            src.fail("deribit index", "no index price in book rows" if any(r[5] for r in rows)
+                     else "no index or underlying price in book rows")
         out["open_interest"] = {
             "calls": round(call_oi), "puts": round(put_oi),
             "put_call": round(put_oi / call_oi, 2) if call_oi else None,
@@ -543,10 +555,19 @@ def options_snapshot(currency: str = "BTC", now: Optional[float] = None) -> dict
                 block["implied_move_pct"] = round(move * 100.0, 1)
                 block["implied_move_usd"] = (round(move * fwd) if fwd >= 100
                                              else round(move * fwd, 2))
+            spot = index or fwd
+            far = False
             if mp is not None:
                 block["max_pain"] = int(mp) if mp == int(mp) else mp
-                spot = index or fwd
-                block["max_pain_vs_spot_pct"] = _pct(mp, spot)
+                if spot:
+                    block["max_pain_vs_spot_pct"] = _pct(mp, spot)
+                    # Max pain well beyond the 1-sigma move is old OI parked
+                    # at stale strikes, not a level price is drawn to.
+                    move_pct = block.get("implied_move_pct")
+                    far = bool(move_pct) and abs(block["max_pain_vs_spot_pct"]) > 2 * move_pct
+                    if far:
+                        block["max_pain_note"] = ("far outside the priced move: legacy "
+                                                  "open interest, not a magnet")
             out["major_expiry"] = block
             if "implied_move_pct" in block:
                 reads.append(
@@ -555,11 +576,18 @@ def options_snapshot(currency: str = "BTC", now: Optional[float] = None) -> dict
                     f"{block['weekday']} {block['date']} expiry ({block['days']}d, "
                     f"{block['oi_share_pct']}% of OI)")
             if mp is not None:
-                reads.append(f"max pain {_money(mp)} vs index {_money(index or fwd)}")
+                if not spot:   # sources name the missing index
+                    reads.append(f"max pain {_money(mp)}")
+                elif far:
+                    reads.append(f"max pain {_money(mp)} vs index {_money(spot)} "
+                                 f"(far outside the priced move, not a magnet)")
+                else:
+                    reads.append(f"max pain {_money(mp)} vs index {_money(spot)}")
 
         # 25-delta skew on the expiry nearest a 30-day tenor.
         tenor = [e for e in expiries if 5.0 <= (e["exp"] - now) / 86400.0 <= 75.0]
         skew = None
+        skew_why = "no expiry 5-75 days out with 25-delta marks on both sides"
         if tenor:
             pick = min(tenor, key=lambda e: abs((e["exp"] - now) / 86400.0 - 30.0))
             fwd = _forward(pick["rows"], index)
@@ -567,6 +595,8 @@ def options_snapshot(currency: str = "BTC", now: Optional[float] = None) -> dict
                 skew = _skew_25d(pick["rows"], fwd, (pick["exp"] - now) / (365.0 * 86400.0))
                 if skew:
                     skew["expiry"] = _date(pick["exp"])
+            else:
+                skew_why = "no index or underlying price to set the strikes against"
         if skew:
             out["skew_25d"] = skew
             s = skew["put_minus_call"]
@@ -575,8 +605,7 @@ def options_snapshot(currency: str = "BTC", now: Optional[float] = None) -> dict
             reads.append(f"25d skew {s:+} vol pts ({tilt})")
         else:
             out["skew_25d"] = None
-            out["skew_note"] = ("not computable: no expiry 5-75 days out with "
-                                "25-delta marks on both sides")
+            out["skew_note"] = f"not computable: {skew_why}"
         if out["open_interest"]["put_call"] is not None:
             reads.append(f"P/C OI {out['open_interest']['put_call']}")
 
@@ -620,9 +649,11 @@ _MOVER_FLOOR_USD = 100e6
 _FLAT_PCT = 0.5
 
 
-def _usd(block: Any) -> float:
+def _usd(block: Any) -> Optional[float]:
+    """The USD amount, or None when the feed has none (or a glitch): a coin
+    with no supply on record for a day was not at zero that day."""
     v = _f((block or {}).get("peggedUSD")) if isinstance(block, dict) else None
-    return v if v is not None and 0 <= v < _BOGUS_USD else 0.0
+    return v if v is not None and 0 <= v < _BOGUS_USD else None
 
 
 def _parse_stables(payload: Any) -> Dict[str, Any]:
@@ -630,19 +661,29 @@ def _parse_stables(payload: Any) -> Dict[str, Any]:
     if not isinstance(assets, list) or not assets:
         raise ValueError("no peggedAssets in stablecoins payload")
     coins: List[Dict[str, Any]] = []
+    # Per chain: supply now, and per horizon the (now, then) sums over the
+    # coins that report that horizon, so a newcomer is not read as minting.
     chains: Dict[str, Dict[str, float]] = {}
     for a in assets:
         if a.get("pegType") != "peggedUSD":
             continue
-        row = {k: _usd(a.get(f)) for k, f in _FIELDS}
+        row: Dict[str, Any] = {k: _usd(a.get(f)) for k, f in _FIELDS}
+        if row["now"] is None:
+            continue
         row["sym"] = str(a.get("symbol") or a.get("name") or "?")
         coins.append(row)
         for chain, vals in (a.get("chainCirculating") or {}).items():
-            if not isinstance(vals, dict):
+            cur = _usd(vals.get("current")) if isinstance(vals, dict) else None
+            if cur is None:
                 continue
-            agg = chains.setdefault(str(chain), {"now": 0.0, "d7": 0.0, "d30": 0.0})
-            for k, f in _CHAIN_FIELDS:
-                agg[k] += _usd(vals.get(f))
+            agg = chains.setdefault(str(chain), {"now": 0.0, "d7_now": 0.0, "d7": 0.0,
+                                                 "d30_now": 0.0, "d30": 0.0})
+            agg["now"] += cur
+            for k, f in _CHAIN_FIELDS[1:]:
+                then = _usd(vals.get(f))
+                if then is not None:
+                    agg[k] += then
+                    agg[f"{k}_now"] += cur
     if not coins:
         raise ValueError("no USD-pegged stablecoins in payload")
     return {"coins": coins, "chains": chains}
@@ -650,6 +691,12 @@ def _parse_stables(payload: Any) -> Dict[str, Any]:
 
 def _b(x: float) -> float:
     return round(x / 1e9, 2)
+
+
+def _span(coins: List[Dict[str, Any]], k: str) -> Tuple[float, float]:
+    """``(supply now, supply then)`` over the coins that report horizon ``k``."""
+    have = [c for c in coins if c[k] is not None]
+    return sum(c["now"] for c in have), sum(c[k] for c in have)
 
 
 def stablecoin_flows(now: Optional[float] = None) -> dict:
@@ -663,8 +710,15 @@ def stablecoin_flows(now: Optional[float] = None) -> dict:
                           "DefiLlama stablecoins unavailable: " + "; ".join(src.unavailable),
                           retryable=True, unavailable_sources=src.unavailable)
     coins = data["coins"]
-    tot = {k: sum(c[k] for c in coins) for k, _ in _FIELDS}
-    chg7, chg30 = _pct(tot["now"], tot["d7"]), _pct(tot["now"], tot["d30"])
+    total = sum(c["now"] for c in coins)
+    # Each horizon compares like with like: only coins with a supply on record
+    # that day enter both sums; the rest is new supply, reported as uncounted.
+    span = {k: _span(coins, k) for k in ("d1", "d7", "d30")}
+    move = {k: n - t if t else None for k, (n, t) in span.items()}
+    uncounted = {label: _b(total - span[k][0])
+                 for k, label in (("d1", "1d"), ("d7", "7d"), ("d30", "30d"))
+                 if _b(total - span[k][0]) > 0}
+    chg7, chg30 = _pct(*span["d7"]), _pct(*span["d30"])
     trend = ("unknown" if chg7 is None else "rising" if chg7 > _FLAT_PCT
              else "falling" if chg7 < -_FLAT_PCT else "flat")
 
@@ -676,7 +730,7 @@ def stablecoin_flows(now: Optional[float] = None) -> dict:
     ranked = sorted(coins, key=lambda c: -c["now"])
     largest = ranked[:2]
     # Movers beyond the two largest, which are reported in full anyway.
-    movable = [c for c in ranked[2:] if c["now"] >= _MOVER_FLOOR_USD and c["d7"] > 0]
+    movable = [c for c in ranked[2:] if c["now"] >= _MOVER_FLOOR_USD and (c["d7"] or 0) > 0]
     by_move = sorted(movable, key=lambda c: c["now"] - c["d7"])
     up = {c["sym"]: _b(c["now"] - c["d7"]) for c in reversed(by_move[-3:]) if c["now"] > c["d7"]}
     down = {c["sym"]: _b(c["now"] - c["d7"]) for c in by_move[:3] if c["now"] < c["d7"]}
@@ -688,33 +742,36 @@ def stablecoin_flows(now: Optional[float] = None) -> dict:
     words = {"rising": "Dry powder rising (net minting)",
              "falling": "Dry powder falling (net redemptions)",
              "flat": "Dry powder flat", "unknown": "Trend unknown"}[trend]
-    read = (f"{words}: USD stablecoin supply ${tot['now'] / 1e9:.1f}B, "
-            f"{chg7:+.2f}% 7d ({signed_b(tot['now'] - tot['d7'])})"
-            if chg7 is not None else f"{words}: supply ${tot['now'] / 1e9:.1f}B")
+    read = (f"{words}: USD stablecoin supply ${total / 1e9:.1f}B, "
+            f"{chg7:+.2f}% 7d ({signed_b(move['d7'])})"
+            if chg7 is not None else f"{words}: supply ${total / 1e9:.1f}B")
     if chg30 is not None:
         read += f", {chg30:+.2f}% 30d"
     # Name the issuer that moved most in the direction of the trend.
-    deltas = [(c["sym"], c["now"] - c["d7"]) for c in ranked if c["d7"] > 0]
+    deltas = [(c["sym"], c["now"] - c["d7"]) for c in ranked if (c["d7"] or 0) > 0]
     lead = (min(deltas, key=lambda d: d[1]) if trend == "falling" else
             max(deltas, key=lambda d: d[1]) if trend == "rising" else None) if deltas else None
     if lead and (lead[1] < 0 if trend == "falling" else lead[1] > 0):
         read += f"; {lead[0]} {signed_b(lead[1])} 7d leads"
+    change: Dict[str, Any] = {
+        "1d_b": _b(move["d1"]) if move["d1"] is not None else None,
+        "7d_b": _b(move["d7"]) if move["d7"] is not None else None,
+        "7d_pct": chg7,
+        "30d_b": _b(move["d30"]) if move["d30"] is not None else None,
+        "30d_pct": chg30,
+    }
+    if uncounted:   # supply of coins with no record that far back
+        change["uncounted_new_usd_b"] = uncounted
     return {
         "read": read + ".",
         "trend_7d": trend,
-        "total_supply_usd_b": _b(tot["now"]),
-        "change": {
-            "1d_b": _b(tot["now"] - tot["d1"]) if tot["d1"] else None,
-            "7d_b": _b(tot["now"] - tot["d7"]) if tot["d7"] else None,
-            "7d_pct": chg7,
-            "30d_b": _b(tot["now"] - tot["d30"]) if tot["d30"] else None,
-            "30d_pct": chg30,
-        },
+        "total_supply_usd_b": _b(total),
+        "change": change,
         "largest": [coin_row(c) for c in largest],
         "movers_7d_b": {"up": up, "down": down},
         "chains": [{"chain": name, "supply_b": _b(v["now"]),
-                    "chg_7d_pct": _pct(v["now"], v["d7"]),
-                    "chg_30d_pct": _pct(v["now"], v["d30"])} for name, v in chains],
+                    "chg_7d_pct": _pct(v["d7_now"], v["d7"]),
+                    "chg_30d_pct": _pct(v["d30_now"], v["d30"])} for name, v in chains],
         "as_of": _iso(now),
         **src.envelope(),
         "basis": {"measured": "circulating supply per issuer and chain (DefiLlama)",
@@ -882,8 +939,6 @@ def btc_dominance_trend(now: Optional[float] = None) -> dict:
                 then = _dominance_then(markets, glob["btc"], key)
                 dom[label] = round(glob["btc"] - then, 2) if then is not None else None
     out["dominance"] = dom
-    if dom is None:
-        out["dominance_note"] = "BTC dominance unavailable (CoinGecko down); read uses pairs only"
     out["pairs"] = pairs or None
 
     breadth = None
@@ -898,6 +953,14 @@ def btc_dominance_trend(now: Optional[float] = None) -> dict:
             breadth[label] = (sum(1 for c in rated if c[key] > (btc[key] or 0.0))
                               if rated and btc[key] is not None else None)
     out["alt_breadth"] = breadth
+    if dom is None:
+        # Name what the read stands on, from the inputs that actually answered
+        # (at least one did, or this is an error envelope above).
+        used = [f"{p[:3]}/BTC" for p in pairs] + (["alt breadth"] if breadth else [])
+        used_txt = (used[0] if len(used) == 1
+                    else ", ".join(used[:-1]) + " and " + used[-1])
+        out["dominance_note"] = ("BTC dominance unavailable (CoinGecko /global failed); "
+                                 f"read uses {used_txt} only")
 
     s30, n30 = _rotation_score(dom, pairs, breadth, "30d")
     s7, n7 = _rotation_score(dom, pairs, breadth, "7d")
@@ -1025,33 +1088,41 @@ def chain_activity(chain: str = "bitcoin", now: Optional[float] = None) -> dict:
         out["congestion"] = _congestion(fees["fastestFee"])
         parts.append(f"next-block fee {fees['fastestFee']:g} sat/vB")
     if pool:
+        # A field the feed left out is None here and stays out of the read; it
+        # is never a zero (an empty mempool, a real 0, still reads as 0).
         vmb = pool["vsize"] / 1e6
-        out["mempool"] = {"tx_count": int(pool["count"]) if pool["count"] else None,
+        count = pool["count"]
+        out["mempool"] = {"tx_count": int(count) if count is not None else None,
                           "vsize_mb": round(vmb, 1),
                           "blocks_to_clear": math.ceil(vmb),
                           "total_fee_btc": round(pool["total_fee"] / 1e8, 3)
                           if pool["total_fee"] is not None else None}
-        parts.append(f"{out['mempool']['tx_count'] or 0:,} tx / {vmb:.1f} vMB waiting "
-                     f"(~{math.ceil(vmb)} blocks)")
+        tx = f"{int(count):,} tx / " if count is not None else ""
+        parts.append(f"{tx}{vmb:.1f} vMB waiting (~{math.ceil(vmb)} blocks)")
     if diff:
-        avg_min = (_f(diff.get("timeAvg")) or 0) / 60000.0
-        remaining = diff.get("remainingBlocks")
+        def rounded(field: str, digits: int) -> Optional[float]:
+            v = _f(diff.get(field))
+            return round(v, digits) if v is not None else None
+
+        avg_ms = _f(diff.get("timeAvg"))
+        rem = _f(diff.get("remainingBlocks"))
         eta = _f(diff.get("estimatedRetargetDate"))
         out["difficulty"] = {
-            "progress_pct": round(_f(diff.get("progressPercent")) or 0, 1),
-            "est_change_pct": round(_f(diff.get("difficultyChange")) or 0, 2),
-            "remaining_blocks": remaining,
+            "progress_pct": rounded("progressPercent", 1),
+            "est_change_pct": rounded("difficultyChange", 2),   # required by the parser
+            "remaining_blocks": int(rem) if rem is not None else None,
             "eta_utc": _iso(eta / 1000.0) if eta else None,
-            "avg_block_min": round(avg_min, 2) if avg_min else None,
-            "prev_change_pct": round(_f(diff.get("previousRetarget")) or 0, 2),
+            "avg_block_min": round(avg_ms / 60000.0, 2) if avg_ms else None,
+            "prev_change_pct": rounded("previousRetarget", 2),
         }
-        nrh, rem = _f(diff.get("nextRetargetHeight")), _f(remaining)
+        nrh = _f(diff.get("nextRetargetHeight"))
         if nrh is not None and rem is not None:
             out["tip_height"] = int(nrh - rem)
         chg = out["difficulty"]["est_change_pct"]
         pace = ("hashrate falling (blocks slow)" if chg <= -2 else
                 "hashrate rising (blocks fast)" if chg >= 2 else "hashrate steady")
-        parts.append(f"difficulty {chg:+}% est. in {remaining} blocks; {pace}")
+        when = f" in {int(rem)} blocks" if rem is not None else ""
+        parts.append(f"difficulty {chg:+}% est.{when}; {pace}")
     label = (out["congestion"] or "unknown").capitalize()
     out["read"] = f"{label}: " + "; ".join(parts) + "."
     out["as_of"] = _iso(now)
