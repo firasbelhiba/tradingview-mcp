@@ -444,3 +444,27 @@ def test_the_morning_summary_lists_todays_releases(monkeypatch):
     text = daily_summary.build(remember=False)
     assert "📅 Market-moving releases" in text
     assert "Core PCE Price Index m/m (forecast 0.2%, previous 0.3%)" in text
+
+
+# ── Closing report ────────────────────────────────────────────────────────────
+
+def test_the_owner_gets_one_closing_report(monkeypatch):
+    from tradingview_mcp.core import notify
+    from tradingview_mcp.core.arena import recorder
+
+    monkeypatch.setenv("TRADINGVIEW_MCP_TELEGRAM_TOKEN", "test")
+    monkeypatch.setenv("TRADINGVIEW_MCP_TELEGRAM_CHAT_ID", "1")
+    _arena(starting_balance=10_000, title="December war")
+    bot = _agent()
+    arena = store.get_arena("war")
+    store.record_equity(arena["id"], 0, store.now_ms() - 3_600_000, 10_000, price=100)
+    store.record_equity(arena["id"], bot["id"], store.now_ms() - 3_600_000, 10_200)
+    run = store.start_run(bot["id"], "m")
+    store.finish_run(run, cost_usd=12.5)
+    service.stop_arena("war")
+    recorder.tick()  # a later tick must not send it again
+    texts = [m["text"] for m in notify.pending()]
+    assert len(texts) == 1
+    t = texts[0]
+    assert t.startswith("🏁 December war is over")
+    assert "1. bot" in t and "after $12.50 of AI" in t and "BTC buy & hold" in t

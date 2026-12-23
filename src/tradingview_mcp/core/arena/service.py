@@ -223,8 +223,51 @@ def stop_arena(arena: str) -> dict:
     store.update_arena(record["id"], stopped_ms=stopped)
     final = store.get_arena(record["id"])
     recorder.record_arena(final, stopped)  # the final values, at the end
+    queue_final_report(final)
     return {"stopped": describe_arena(final),
             "final": standings(final["name"]).get("leaderboard")}
+
+
+def final_report(record: Dict[str, Any]) -> str:
+    """The closing message for a finished arena: who won, by how much,
+    against holding BTC, and after paying for the model."""
+    board = standings(record["name"])
+    rows = board.get("leaderboard") or []
+    hold = ((board.get("benchmarks") or {}).get("buy_and_hold") or {}).get("return_pct")
+    days = board.get("hours_recorded", 0) / 24
+    lines = [f"🏁 {record.get('title') or record['name']} is over"
+             + (f" after {days:.1f} days" if days else "") + "."]
+    if not rows:
+        return lines[0] + " No agents took part."
+    for r in rows[:8]:
+        after = (f", {r['return_after_ai_cost_pct']:+.2f}% after ${r['ai_cost_usd']:.2f} of AI"
+                 if r.get("ai_cost_usd") else "")
+        lines.append(f"{r['rank']}. {r['agent']} {r['return_pct']:+.2f}%{after} · "
+                     f"{r['trades']} trades · max drawdown {r['max_drawdown_pct']:.1f}%")
+    if hold is not None:
+        lines.append(f"BTC buy & hold {hold:+.2f}%")
+        net = [r for r in rows if r.get("return_after_ai_cost_pct", r["return_pct"]) > hold]
+        lines.append(f"{len(net)} of {len(rows)} beat holding BTC after AI cost."
+                     if net else "Nobody beat holding BTC after AI cost.")
+    edge = (rows[0].get("edge") or {}).get("read")
+    if edge:
+        lines.append(f"Winner: {edge}.")
+    if board.get("reliability"):
+        lines.append(f"⚠️ {board['reliability']}")
+    return "\n".join(lines)
+
+
+def queue_final_report(record: Dict[str, Any]) -> bool:
+    """Send the closing message to the owner's Telegram, once per arena."""
+    from tradingview_mcp.core import notify
+
+    def queue() -> bool:
+        spaces.CURRENT.set(None)
+        return notify.record(f"arena-final-{record['id']}", final_report(record))
+    try:
+        return contextvars.Context().run(queue)
+    except Exception:  # noqa: BLE001 - a message never breaks the arena
+        return False
 
 
 def retire_agent(arena: str, agent: str) -> dict:

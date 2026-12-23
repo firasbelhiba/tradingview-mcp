@@ -136,6 +136,9 @@ def tick() -> Dict[str, int]:
         try:
             record_arena(arena, now)
             count += 1
+            if store.arena_state(arena, now) == "finished":
+                from tradingview_mcp.core.arena import service
+                service.queue_final_report(arena)
         except Exception as exc:  # noqa: BLE001
             _note(f"{arena['name']}: tick failed: {type(exc).__name__}: {exc}")
     return {"arenas": count}

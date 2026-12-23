@@ -230,7 +230,7 @@ function board(d) {
     <td>${r.trades}</td><td>${r.win_rate_pct == null ? "–" : fmt(r.win_rate_pct, 0) + "%"}</td>
     <td>${r.profit_factor == null ? "–" : r.profit_factor === Infinity ? "∞" : fmt(r.profit_factor)}</td>
     <td>${fmt(r.fees_paid)}</td><td>${r.sharpe == null ? "–" : fmt(r.sharpe)}</td>
-    <td>${r.open_positions ?? 0}</td><td>${r.runs ? "$" + fmt(r.ai_cost_usd) : "–"}</td>
+    <td>${r.open_positions ?? 0}</td><td>${(r.model || "").startsWith("rule:") ? '<span class="tag">free</span>' : r.runs ? "$" + fmt(r.ai_cost_usd) : "–"}</td>
     <td class="${cls(r.return_after_ai_cost_pct)}">${r.runs ? pct(r.return_after_ai_cost_pct) : "–"}</td></tr>`).join("");
   const b = d.benchmarks || {}, bh = b.buy_and_hold || {};
   return `<div class="scroll"><table><thead><tr><th>Agent</th><th>Equity</th><th>Return</th>
