@@ -487,6 +487,22 @@ def test_new_arenas_carry_a_25_percent_total_drawdown_rule():
     assert "error" in service.create_arena("bad", rules={"max_total_drawdown_pct": 150})
 
 
+@pytest.mark.parametrize("value", [0.5, 0.01, -1, 100.5, True, False, "lots",
+                                   float("nan")])
+def test_the_drawdown_rule_is_1_to_100_or_0_and_never_a_yes_no(value):
+    out = service.create_arena("bad", rules={"max_total_drawdown_pct": value})
+    assert out["error"]["code"] == "INVALID_PARAMETER", out
+    assert "1 to 100, or 0 to turn it off" in out["error"]["message"]
+    assert store.get_arena("bad") is None
+
+
+@pytest.mark.parametrize("value, stored", [(1, 1.0), (100, 100.0), ("12.5", 12.5),
+                                           (0, None), (None, None)])
+def test_the_drawdown_rule_bounds_are_inclusive(value, stored):
+    out = service.create_arena("ok", rules={"max_total_drawdown_pct": value})
+    assert out["created"]["rules"]["max_total_drawdown_pct"] == stored
+
+
 def test_an_old_arena_without_the_rule_shows_it_off():
     arena = _arena()
     rules = dict(arena["rules"])

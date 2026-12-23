@@ -73,6 +73,25 @@ def test_the_tool_passes_the_drawdown_rule_and_force():
     assert json.loads(sdk.result_text(out))["created"]["rules"]["max_total_drawdown_pct"] == 12.0
 
 
+def test_the_tool_refuses_a_yes_no_drawdown_rule():
+    # Lax number parsing reads true as 1.0: a 1% halt on every agent.
+    import asyncio
+
+    from tradingview_mcp import sdk, server
+
+    schema = next(t.parameters for t in server.mcp._tool_manager.list_tools()
+                  if t.name == "arena_create")["properties"]["max_total_drawdown_pct"]
+    assert "number" in json.dumps(schema) and "boolean" not in json.dumps(schema)
+    with pytest.raises(Exception) as refused:
+        asyncio.run(server.mcp.call_tool(
+            "arena_create", {"name": "yesno", "max_total_drawdown_pct": True}))
+    assert "not true or false" in str(refused.value)
+    assert store.get_arena("yesno") is None
+    out = asyncio.run(server.mcp.call_tool(
+        "arena_create", {"name": "zero", "max_total_drawdown_pct": 0}))
+    assert json.loads(sdk.result_text(out))["created"]["rules"]["max_total_drawdown_pct"] is None
+
+
 # ── /health ───────────────────────────────────────────────────────────────────
 
 async def _get(path):

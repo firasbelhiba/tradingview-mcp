@@ -160,11 +160,14 @@ def create_arena(name: str, starting_balance: float = 10_000.0,
             )
         if key == "max_total_drawdown_pct":
             try:
+                if isinstance(value, bool):  # true would read as a 1% halt
+                    raise TypeError("a yes/no is not a percentage")
                 value = None if value in (None, "") else float(value)
             except (TypeError, ValueError):
                 return make_error(ErrorCode.INVALID_PARAMETER,
-                                  "max_total_drawdown_pct must be a number")
-            if value is not None and not 0 <= value <= 100:
+                                  "max_total_drawdown_pct must be a number: 1 to "
+                                  "100, or 0 to turn it off")
+            if value is not None and not (value == 0 or 1 <= value <= 100):
                 return make_error(ErrorCode.INVALID_PARAMETER,
                                   "max_total_drawdown_pct must be 1 to 100, or 0 "
                                   "to turn it off")

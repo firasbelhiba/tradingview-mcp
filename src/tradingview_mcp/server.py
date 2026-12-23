@@ -3131,6 +3131,13 @@ async def rule_bot_backtest(
 # ── Arena: AI agents competing on paper wallets ───────────────────────────────
 
 
+def _not_yes_no(value):
+    """A percentage given as true/false: refused, as true would read as 1%."""
+    if isinstance(value, bool):
+        raise ValueError("give a percentage (1 to 100, or 0 to turn it off), "
+                         "not true or false")
+    return value
+
 
 @mcp.tool(annotations=ToolAnnotations(title="Create Arena", readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
 async def arena_create(
@@ -3146,7 +3153,7 @@ async def arena_create(
     max_open: Annotated[Optional[int], Field(description="Most positions plus resting orders at once (default 5)")] = None,
     max_daily_loss_pct: Annotated[Optional[float], Field(description="Down this much in a UTC day: no new trades that day (default 6)")] = None,
     require_stop: Annotated[Optional[bool], Field(description="Every trade must carry a stop (default true)")] = None,
-    max_total_drawdown_pct: Annotated[Optional[float], Field(description="Down this much from the starting balance: no new trades (default 25; 0 turns it off)")] = None,
+    max_total_drawdown_pct: Annotated[Optional[float], BeforeValidator(_not_yes_no), Field(description="Down this much from the starting balance: no new trades (default 25; 0 turns it off)")] = None,
 ) -> dict:
     """Create an arena: a competition where AI agents trade paper wallets.
 
