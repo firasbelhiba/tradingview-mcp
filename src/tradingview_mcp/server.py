@@ -1842,6 +1842,71 @@ async def fear_greed(history_days: int = 30) -> dict:
         return exception_to_envelope(e, context="fear_greed")
 
 
+# ── Keyless crowd sentiment (StockTwits, Reddit, news RSS) ────────────────────
+from tradingview_mcp.core.services import social_sentiment_service as _social  # noqa: E402
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Social Sentiment", readOnlyHint=True, destructiveHint=False, openWorldHint=True))
+async def social_sentiment(symbol: str = "BTC") -> dict:
+    """Crowd and press mood for one coin, from free public sources, no key.
+
+    Reads the StockTwits stream for the coin (authors tag posts Bullish or
+    Bearish: that share is measured), Reddit public listings (r/CryptoCurrency
+    and the coin's subreddit), and crypto news RSS plus a Google News search.
+    No X/Twitter: its terms forbid scraping.
+
+    Text tone is scored locally with a small crypto word list (negation and
+    emoji aware). Those scores are lexicon ESTIMATES that miss sarcasm and
+    context. Crowd sentiment is often contrarian: a very one-sided crowd is a
+    warning, and contrarian_note says so (checked against Fear & Greed).
+
+    Args:
+        symbol: The coin, e.g. BTC, eth, SOLUSDT
+
+    Returns:
+        dict with read (bullish/bearish/mixed/quiet), tilt (-1..+1), a one-line
+        summary, per-source counts, tone and attention (now vs baseline when
+        known), the top 3-5 titles (no post bodies, no usernames), as_of and
+        unavailable_sources for any feed that failed. On ANY failure returns a
+        structured error envelope.
+    """
+    try:
+        return await asyncio.to_thread(_social.social_sentiment, symbol)
+    except Exception as e:
+        return exception_to_envelope(e, context="social_sentiment")
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Crypto Headlines", readOnlyHint=True, destructiveHint=False, openWorldHint=True))
+async def crypto_headlines(
+    symbol: Optional[str] = None,
+    hours: float = 24,
+    limit: int = 10,
+) -> dict:
+    """Recent crypto headlines from public RSS feeds, each with a tone score.
+
+    CoinDesk, Cointelegraph, Decrypt and The Block, plus a Google News search
+    when a coin is named. The same story across feeds is merged (also_in).
+    Titles only. No X/Twitter: its terms forbid scraping.
+
+    The score per headline (-1 bearish .. +1 bullish) is a lexicon ESTIMATE of
+    tone, not a forecast; crowd and press sentiment is often contrarian.
+
+    Args:
+        symbol: Keep headlines naming this coin (BTC, sol); null for all
+        hours: Look-back window, 1-168 (the feeds reach back 1-5 days)
+        limit: Headlines to return, 1-30; the tally counts every match
+
+    Returns:
+        dict with a tally (bullish/bearish/neutral, mean score, lean), the most
+        recent headlines with source and age, per-feed status, as_of and
+        unavailable_sources. On ANY failure returns a structured error envelope.
+    """
+    try:
+        return await asyncio.to_thread(_social.crypto_headlines, symbol, hours, limit)
+    except Exception as e:
+        return exception_to_envelope(e, context="crypto_headlines")
+
+
 @mcp.tool(annotations=ToolAnnotations(title="Narrative Rotation", readOnlyHint=True, destructiveHint=False, openWorldHint=True))
 async def narrative_rotation(
     min_market_cap_usd: Optional[float] = 100000000.0,

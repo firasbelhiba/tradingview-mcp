@@ -212,10 +212,11 @@ def get_started() -> dict:
         steps.append({
             "step": "Optional: news sentiment needs a free key",
             "why": f"Without MARKETAUX_API_TOKEN, {', '.join(_MARKETAUX_TOOLS)} "
-                   "return 'Unavailable'. fear_greed needs no key and covers "
-                   "the same ground.",
+                   "return 'Unavailable'. fear_greed, social_sentiment and "
+                   "crypto_headlines need no key and cover the same ground.",
             "do": "Get a free token at marketaux.com and set "
-                  "MARKETAUX_API_TOKEN, or ignore this and use fear_greed.",
+                  "MARKETAUX_API_TOKEN, or ignore this and use fear_greed, "
+                  "social_sentiment (crowd tone per coin) and crypto_headlines.",
         })
 
     state: Dict[str, Any] = {
