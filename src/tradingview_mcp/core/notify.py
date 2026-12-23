@@ -446,7 +446,7 @@ def _delivery_state() -> Dict[str, Any]:
             out["unsent"] = waiting
         if held:
             out["held"] = held
-    return out
+    return {k: v for k, v in out.items() if v is not None}
 
 
 # ── Sending ───────────────────────────────────────────────────────────────────

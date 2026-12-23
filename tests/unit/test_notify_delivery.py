@@ -247,6 +247,7 @@ def test_a_revoked_token_shows_as_failing_not_on(monkeypatch, owner, capsys):
     assert state["telegram"] == "on"
     assert state["delivery"] == "failing: HTTP 401: Unauthorized"
     assert state["failing_since"]
+    assert "last_sent_at" not in state, "nothing was ever delivered"
     assert state["unsent"] == 1, "a is given up, b waits"
     assert TOKEN not in json.dumps(state)
 
