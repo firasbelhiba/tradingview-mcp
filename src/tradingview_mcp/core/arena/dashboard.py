@@ -29,7 +29,11 @@ from tradingview_mcp.core.arena import service, stats, store
 def key_ok(key: str) -> bool:
     if not key or not store.db_path().exists():
         return False
-    return hmac.compare_digest(key, store.dashboard_key())
+    # Bytes, not str: compare_digest refuses non-ASCII strings with a
+    # TypeError, which would turn a wrong address into a 500 instead of the
+    # 404 that makes it look like nothing is there.
+    return hmac.compare_digest(key.encode("utf-8"),
+                               store.dashboard_key().encode("utf-8"))
 
 
 def _runner_state() -> Dict[str, Any]:

@@ -124,6 +124,15 @@ async def test_a_wrong_key_looks_like_nothing_is_there():
     assert (await _get("/arena/wrong/data")).status_code == 404
 
 
+@pytest.mark.asyncio
+async def test_a_non_ascii_key_is_a_404_not_a_500():
+    _war()
+    assert dashboard.key_ok("é") is False
+    assert dashboard.key_ok(store.dashboard_key() + "é") is False
+    assert (await _get("/arena/%C3%A9")).status_code == 404
+    assert (await _get("/arena/%C3%A9/data")).status_code == 404
+
+
 def test_the_dashboard_says_whether_agents_run_and_what_they_spent():
     service.create_arena("war")
     out = dashboard.data("war")
