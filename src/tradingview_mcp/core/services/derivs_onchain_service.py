@@ -576,13 +576,14 @@ def options_snapshot(currency: str = "BTC", now: Optional[float] = None) -> dict
                     f"{block['weekday']} {block['date']} expiry ({block['days']}d, "
                     f"{block['oi_share_pct']}% of OI)")
             if mp is not None:
+                ref = "index" if index else "underlying"
                 if not spot:   # sources name the missing index
                     reads.append(f"max pain {_money(mp)}")
                 elif far:
-                    reads.append(f"max pain {_money(mp)} vs index {_money(spot)} "
+                    reads.append(f"max pain {_money(mp)} vs {ref} {_money(spot)} "
                                  f"(far outside the priced move, not a magnet)")
                 else:
-                    reads.append(f"max pain {_money(mp)} vs index {_money(spot)}")
+                    reads.append(f"max pain {_money(mp)} vs {ref} {_money(spot)}")
 
         # 25-delta skew on the expiry nearest a 30-day tenor.
         tenor = [e for e in expiries if 5.0 <= (e["exp"] - now) / 86400.0 <= 75.0]
@@ -693,6 +694,9 @@ def _b(x: float) -> float:
     return round(x / 1e9, 2)
 
 
+_MAX_UNCOUNTED_SHARE = 0.15   # above this share missing, a horizon gives no trend
+
+
 def _span(coins: List[Dict[str, Any]], k: str) -> Tuple[float, float]:
     """``(supply now, supply then)`` over the coins that report horizon ``k``."""
     have = [c for c in coins if c[k] is not None]
@@ -718,7 +722,16 @@ def stablecoin_flows(now: Optional[float] = None) -> dict:
     uncounted = {label: _b(total - span[k][0])
                  for k, label in (("d1", "1d"), ("d7", "7d"), ("d30", "30d"))
                  if _b(total - span[k][0]) > 0}
-    chg7, chg30 = _pct(*span["d7"]), _pct(*span["d30"])
+    # A horizon that leaves out much of today's supply (no record that far
+    # back, or a glitched one) says nothing reliable about the whole.
+    def _covered(k: str) -> bool:
+        return total > 0 and span[k][0] / total >= 1.0 - _MAX_UNCOUNTED_SHARE
+    chg7 = _pct(*span["d7"]) if _covered("d7") else None
+    chg30 = _pct(*span["d30"]) if _covered("d30") else None
+    if not _covered("d7"):
+        move["d7"] = None
+    if not _covered("d30"):
+        move["d30"] = None
     trend = ("unknown" if chg7 is None else "rising" if chg7 > _FLAT_PCT
              else "falling" if chg7 < -_FLAT_PCT else "flat")
 
@@ -760,8 +773,13 @@ def stablecoin_flows(now: Optional[float] = None) -> dict:
         "30d_b": _b(move["d30"]) if move["d30"] is not None else None,
         "30d_pct": chg30,
     }
-    if uncounted:   # supply of coins with no record that far back
-        change["uncounted_new_usd_b"] = uncounted
+    if uncounted:   # supply with no usable record that far back (new or glitched)
+        change["uncounted_usd_b"] = uncounted
+        thin = [h for h, k in (("7d", "d7"), ("30d", "d30")) if not _covered(k)]
+        if thin:
+            change["note"] = (f"{' and '.join(thin)} change left out: over "
+                              f"{int(_MAX_UNCOUNTED_SHARE * 100)}% of supply has no record "
+                              "that far back")
     return {
         "read": read + ".",
         "trend_7d": trend,
@@ -956,11 +974,14 @@ def btc_dominance_trend(now: Optional[float] = None) -> dict:
     if dom is None:
         # Name what the read stands on, from the inputs that actually answered
         # (at least one did, or this is an error envelope above).
-        used = [f"{p[:3]}/BTC" for p in pairs] + (["alt breadth"] if breadth else [])
-        used_txt = (used[0] if len(used) == 1
+        counted = breadth and (breadth.get("beat_btc_7d") is not None
+                               or breadth.get("beat_btc_30d") is not None)
+        used = [f"{p[:3]}/BTC" for p in pairs] + (["alt breadth"] if counted else [])
+        used_txt = ("nothing usable" if not used else used[0] if len(used) == 1
                     else ", ".join(used[:-1]) + " and " + used[-1])
         out["dominance_note"] = ("BTC dominance unavailable (CoinGecko /global failed); "
-                                 f"read uses {used_txt} only")
+                                 + (f"read uses {used_txt} only" if used
+                                    else "no input gave a usable reading"))
 
     s30, n30 = _rotation_score(dom, pairs, breadth, "30d")
     s7, n7 = _rotation_score(dom, pairs, breadth, "7d")
@@ -996,8 +1017,8 @@ def btc_dominance_trend(now: Optional[float] = None) -> dict:
     if breadth and breadth.get("beat_btc_30d") is not None:
         parts.append(f"{breadth['beat_btc_30d']}/{breadth['top_n']} top alts beat BTC 30d, "
                      f"{breadth['beat_btc_7d']}/{breadth['top_n']} 7d")
-    out["read"] = (f"{words} ({s30:+d}/{n30}); 7d: {week_words} ({s7:+d}/{n7}). "
-                   + "; ".join(parts) + ".")
+    out["read"] = (f"{words} ({s30:+d}/{n30}); 7d: {week_words} ({s7:+d}/{n7})."
+                   + (" " + "; ".join(parts) + "." if parts else ""))
     out["as_of"] = _iso(now)
     out.update(src.envelope())
     out["basis"] = {

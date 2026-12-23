@@ -203,8 +203,13 @@ _PHRASES = {
     "dead cat bounce": -2, "exit scam": -3, "pulls back": -0.8,
     "sell the rally": -1.5, "sell the rallies": -1.5, "selling the rally": -1.5,
     "sell rallies": -1.5, "crypto winter": -2,
-    # Leaving fear is a mild lift, though "fear" alone is bearish.
-    "out of fear": 0.8, "out of extreme fear": 1.2,
+    # Leaving fear is a mild lift, though "fear" alone is bearish. Only with a
+    # verb of movement: "out of fear" alone is usually a cause ("sold out of
+    # fear"), which is bearish.
+    "climbs out of fear": 0.8, "climbs out of extreme fear": 1.2,
+    "moves out of fear": 0.8, "moves out of extreme fear": 1.2,
+    "out of extreme fear territory": 1.2, "exits extreme fear": 1.2,
+    "leaves extreme fear": 1.2, "emerges from extreme fear": 1.2,
 }
 # Giving gains back is bearish though "gains" alone is bullish. A few filler
 # words may sit between ("pares early gains", "erased all of its gains").
@@ -334,9 +339,14 @@ def base_asset(symbol: Optional[str]) -> Optional[str]:
 
 
 def _mention_re(sym: str) -> "re.Pattern[str]":
-    _name, words = _COINS.get(sym, (sym, ()))
+    name, words = _COINS.get(sym, (sym, ()))
     parts = [r"(?-i:\b" + re.escape(sym) + r"\b)", r"\$" + re.escape(sym) + r"\b"]
     parts += [r"\b" + re.escape(w) + r"\b" for w in words]
+    if name != sym and name.lower() not in words:
+        # The coin's own name, capitalised as written: Google is asked for
+        # "Sui crypto", and its headlines say "Sui", not "SUI". Case-sensitive
+        # so "optimism" or "cosmos" in passing does not count.
+        parts.append(r"(?-i:\b" + re.escape(name) + r"\b)")
     return re.compile("|".join(parts), re.IGNORECASE)
 
 
@@ -1062,7 +1072,8 @@ def social_sentiment(symbol: str = "BTC", now: Optional[float] = None) -> dict:
                      f"{_tone_word(sources['news'].get('_tilt'))}")
     gn = sources["google_news"]
     if "items" in gn:
-        count = f"{gn['items']}+ (capped)" if gn.get("capped") else f"{gn['items']}"
+        count = (f"{gn['items']}+ (capped)" if gn.get("capped") and gn["items"]
+                 else f"{gn['items']}")
         parts.append(f"Google News {count}, {_tone_word(gn.get('_tilt'))}")
     missing = [u["source"] for u in unavailable if u["source"] in ("stocktwits", "reddit")]
     summary = f"{read}: " + "; ".join(parts) + (

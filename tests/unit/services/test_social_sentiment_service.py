@@ -207,12 +207,40 @@ def test_giving_back_gains_and_selling_rallies_read_bearish(text):
 
 
 @pytest.mark.parametrize("text", [
-    "Bitcoin sentiment out of extreme fear",
-    "Market mood out of fear",
+    "Bitcoin sentiment climbs out of extreme fear",
+    "Market mood moves out of fear",
+    "Crypto sentiment exits extreme fear",
 ])
 def test_leaving_fear_reads_mildly_bullish(text):
     score = svc.score_text(text)
     assert 0 < score < 0.5, (text, score)
+
+
+@pytest.mark.parametrize("text", [
+    "Investors flee crypto out of fear",
+    "Whales stay on the sidelines out of fear",
+    "Holders sell out of fear",
+])
+def test_out_of_fear_as_a_cause_is_not_bullish(text):
+    # "out of fear" without a verb of movement is a reason, not a recovery.
+    assert svc.score_text(text) < 0.2, (text, svc.score_text(text))
+
+
+@pytest.mark.parametrize("sym,title", [
+    ("SUI", "Sui price jumps 12% as TVL hits record"),
+    ("OP", "Optimism upgrade goes live on mainnet"),
+    ("ATOM", "Cosmos hub vote passes"),
+])
+def test_a_coin_named_by_its_name_counts_as_a_mention(sym, title):
+    assert svc._mentions({"title": title, "cats": []}, svc._mention_re(sym))
+
+
+@pytest.mark.parametrize("sym,title", [
+    ("OP", "Market optimism returns to stocks"),
+    ("ATOM", "Physicists map the cosmos"),
+])
+def test_a_common_word_in_lower_case_is_not_a_mention(sym, title):
+    assert not svc._mentions({"title": title, "cats": []}, svc._mention_re(sym))
 
 
 @pytest.mark.parametrize("text", [

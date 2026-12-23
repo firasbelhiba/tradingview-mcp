@@ -549,11 +549,25 @@ def test_a_coin_with_no_history_is_not_counted_as_minted_from_zero(net):
     assert out["change"]["7d_b"] == round(245.05 - 248.61, 2)
     assert out["change"]["7d_pct"] == round((245.05 / 248.61 - 1) * 100, 2)
     assert out["change"]["1d_b"] == round(248.05 - 248.25, 2), "it has a 1d history"
-    assert out["change"]["uncounted_new_usd_b"] == {"7d": 3.0, "30d": 3.0}
+    assert out["change"]["uncounted_usd_b"] == {"7d": 3.0, "30d": 3.0}
     assert out["trend_7d"] == "falling", "not dragged to flat by a listing"
     eth = {c["chain"]: c for c in out["chains"]}["Ethereum"]
     assert eth["supply_b"] == 133.0
     assert eth["chg_7d_pct"] == round((130 / 131 - 1) * 100, 2)
+
+
+def test_a_big_issuer_missing_its_history_leaves_the_trend_unknown(net):
+    """If USDT's week-ago figure is missing, the rest cannot speak for the
+    whole: no confident 'rising' from the small coins that remain."""
+    payload = _stables()
+    usdt = next(a for a in payload["peggedAssets"] if a["symbol"] == "USDT")
+    del usdt["circulatingPrevWeek"]
+    net.routes["stablecoins.llama.fi"] = payload
+    out = svc.stablecoin_flows(now=NOW)
+    assert out["trend_7d"] == "unknown", out["read"]
+    assert out["change"]["7d_pct"] is None and out["change"]["7d_b"] is None
+    assert "7d change left out" in out["change"]["note"]
+    assert out["read"].startswith("Trend unknown"), out["read"]
 
 
 # ── Dominance and rotation ────────────────────────────────────────────────────
