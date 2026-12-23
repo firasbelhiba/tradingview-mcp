@@ -1,5 +1,5 @@
 """
-Arena storage: arenas, agents, hourly equity, agent runs.
+Arena storage: arenas, agents, hourly equity, agent runs and their steps.
 
 One SQLite file in the owner's data directory, deliberately NOT scoped by
 space: the arena is the owner's, and the agents competing in it must not be
@@ -128,13 +128,44 @@ def _connect() -> sqlite3.Connection:
                     summary       TEXT,
                     error         TEXT
                 );
+                -- What happened inside a run, step by step: one row per
+                -- model call and one per tool call. Kept 90 days.
+                CREATE TABLE IF NOT EXISTS run_steps (
+                    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id             INTEGER NOT NULL,
+                    at_ms              INTEGER NOT NULL,
+                    kind               TEXT NOT NULL,
+                    name               TEXT,
+                    stop_reason        TEXT,
+                    request_id         TEXT,
+                    model              TEXT,
+                    input_tokens       INTEGER,
+                    output_tokens      INTEGER,
+                    cache_read_tokens  INTEGER,
+                    cache_write_tokens INTEGER,
+                    cost_usd           REAL,
+                    tool_input         TEXT,
+                    is_error           INTEGER,
+                    seconds            REAL,
+                    result             TEXT,
+                    text               TEXT
+                );
+                CREATE INDEX IF NOT EXISTS run_steps_run ON run_steps (run_id, id);
+                CREATE INDEX IF NOT EXISTS run_steps_at ON run_steps (at_ms);
                 """
             )
             # Columns added after the first release; old databases gain them.
             have = {r[1] for r in conn.execute("PRAGMA table_info(runs)")}
             for column, kind in (("cache_read_tokens", "INTEGER"),
                                  ("cache_write_tokens", "INTEGER"),
-                                 ("cost_usd", "REAL")):
+                                 ("cost_usd", "REAL"),
+                                 # A turn the scheduler passed over, and why
+                                 # (e.g. "budget pacing"); not a run.
+                                 ("skipped", "TEXT"),
+                                 ("skip_count", "INTEGER"),
+                                 # The models that answered, when not only
+                                 # the one asked (a server-side fallback).
+                                 ("answered_by", "TEXT")):
                 if column not in have:
                     conn.execute(f"ALTER TABLE runs ADD COLUMN {column} {kind}")
             conn.commit()
@@ -338,19 +369,66 @@ def start_run(agent_id: int, model: Optional[str]) -> int:
         return cur.lastrowid
 
 
-def finish_run(run_id: int, **fields: Any) -> None:
-    fields.setdefault("finished_ms", now_ms())
+def update_run(run_id: int, **fields: Any) -> None:
+    """Write the running totals of a run that is still going, so a run cut
+    off by a restart keeps what it had spent."""
+    if not fields:
+        return
     sets = ", ".join(f"{k} = ?" for k in fields)
     with _connect() as conn:
         conn.execute(f"UPDATE runs SET {sets} WHERE id = ?",
                      (*fields.values(), run_id))
 
 
-def list_runs(agent_id: int, limit: int = 20) -> List[Dict[str, Any]]:
+def finish_run(run_id: int, **fields: Any) -> None:
+    fields.setdefault("finished_ms", now_ms())
+    update_run(run_id, **fields)
+
+
+def skip_run(agent_id: int, model: Optional[str], reason: str,
+             summary: Optional[str] = None) -> int:
+    """Record a turn the scheduler passed over. A streak of skips for the
+    same reason stays one row (its time and count updated), so the run list
+    is not flooded."""
+    at = now_ms()
     with _connect() as conn:
-        rows = conn.execute(
-            "SELECT * FROM runs WHERE agent_id = ? ORDER BY id DESC LIMIT ?",
-            (agent_id, limit)).fetchall()
+        last = conn.execute("SELECT id, skipped, skip_count FROM runs WHERE agent_id = ? "
+                            "ORDER BY id DESC LIMIT 1", (agent_id,)).fetchone()
+        if last and last["skipped"] == reason:
+            conn.execute("UPDATE runs SET started_ms = ?, finished_ms = ?, summary = ?, "
+                         "skip_count = COALESCE(skip_count, 1) + 1 WHERE id = ?",
+                         (at, at, summary, last["id"]))
+            return last["id"]
+        cur = conn.execute(
+            "INSERT INTO runs (agent_id, started_ms, finished_ms, model, input_tokens, "
+            "output_tokens, tool_calls, cost_usd, summary, skipped, skip_count) "
+            "VALUES (?, ?, ?, ?, 0, 0, 0, 0, ?, ?, 1)",
+            (agent_id, at, at, model, summary, reason))
+        return cur.lastrowid
+
+
+def close_unfinished(started_before_ms: int, error: str) -> int:
+    """Mark runs that never finished (the process stopped under them) as
+    finished with ``error``, keeping the tokens and cost recorded so far.
+    Returns how many."""
+    if not db_path().exists():
+        return 0
+    with _connect() as conn:
+        cur = conn.execute(
+            "UPDATE runs SET finished_ms = ?, error = COALESCE(error, ?) "
+            "WHERE finished_ms IS NULL AND started_ms < ?",
+            (now_ms(), error, started_before_ms))
+        return cur.rowcount
+
+
+def list_runs(agent_id: int, limit: int = 20,
+              include_skipped: bool = True) -> List[Dict[str, Any]]:
+    sql = "SELECT * FROM runs WHERE agent_id = ?"
+    if not include_skipped:
+        sql += " AND skipped IS NULL"
+    with _connect() as conn:
+        rows = conn.execute(sql + " ORDER BY id DESC LIMIT ?",
+                            (agent_id, limit)).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -359,9 +437,31 @@ def run_cost(agent_id: int, since_ms: int = 0) -> Dict[str, float]:
         row = conn.execute(
             "SELECT COUNT(*) AS runs, COALESCE(SUM(cost_usd), 0) AS cost, "
             "COALESCE(SUM(input_tokens), 0) + COALESCE(SUM(output_tokens), 0) AS tokens "
-            "FROM runs WHERE agent_id = ? AND started_ms >= ?", (agent_id, since_ms)
+            "FROM runs WHERE agent_id = ? AND started_ms >= ? AND skipped IS NULL",
+            (agent_id, since_ms)
         ).fetchone()
     return {"runs": row["runs"], "cost_usd": round(row["cost"], 4), "tokens": row["tokens"]}
+
+
+def average_run_cost(agent_id: Optional[int] = None, model: Optional[str] = None,
+                     limit: int = 20) -> Optional[float]:
+    """Mean cost of the last ``limit`` finished, priced runs (an agent's, a
+    model's, or all), or None if there are none. Measured, from token counts."""
+    if not db_path().exists():
+        return None
+    sql = ("SELECT cost_usd FROM runs WHERE finished_ms IS NOT NULL AND skipped IS NULL "
+           "AND cost_usd > 0")
+    args: List[Any] = []
+    if agent_id is not None:
+        sql += " AND agent_id = ?"
+        args.append(agent_id)
+    if model is not None:
+        sql += " AND model = ?"
+        args.append(model)
+    with _connect() as conn:
+        rows = conn.execute(sql + " ORDER BY id DESC LIMIT ?", (*args, limit)).fetchall()
+    costs = [float(r[0]) for r in rows]
+    return sum(costs) / len(costs) if costs else None
 
 
 def total_cost_since(since_ms: int) -> float:
@@ -374,6 +474,51 @@ def total_cost_since(since_ms: int) -> float:
     return float(row[0])
 
 
-def last_run(agent_id: int) -> Optional[Dict[str, Any]]:
-    runs = list_runs(agent_id, 1)
+def last_run(agent_id: int, include_skipped: bool = False) -> Optional[Dict[str, Any]]:
+    """The agent's latest run; a skipped turn only if ``include_skipped``."""
+    runs = list_runs(agent_id, 1, include_skipped=include_skipped)
     return runs[0] if runs else None
+
+
+# ── Run steps ─────────────────────────────────────────────────────────────────
+
+STEP_DAYS = 90
+_STEP_FIELDS = ("name", "stop_reason", "request_id", "model", "input_tokens",
+                "output_tokens", "cache_read_tokens", "cache_write_tokens", "cost_usd",
+                "tool_input", "is_error", "seconds", "result", "text")
+
+
+def add_step(run_id: int, kind: str, **fields: Any) -> None:
+    """One step of a run: ``kind`` is "model" (a model call) or "tool"."""
+    values = {k: fields.get(k) for k in _STEP_FIELDS}
+    if values["tool_input"] is not None and not isinstance(values["tool_input"], str):
+        values["tool_input"] = json.dumps(values["tool_input"], default=str)[:4000]
+    if values["is_error"] is not None:
+        values["is_error"] = 1 if values["is_error"] else 0
+    with _connect() as conn:
+        conn.execute(
+            f"INSERT INTO run_steps (run_id, at_ms, kind, {', '.join(_STEP_FIELDS)}) "
+            f"VALUES (?, ?, ?, {', '.join('?' for _ in _STEP_FIELDS)})",
+            (run_id, fields.get("at_ms") or now_ms(), kind, *values.values()))
+
+
+def run_steps(run_id: int) -> List[Dict[str, Any]]:
+    """Every step of a run, in order."""
+    with _connect() as conn:
+        rows = conn.execute("SELECT * FROM run_steps WHERE run_id = ? ORDER BY id",
+                            (run_id,)).fetchall()
+    out = []
+    for r in rows:
+        step = {k: v for k, v in dict(r).items() if v is not None}
+        if "is_error" in step:
+            step["is_error"] = bool(step["is_error"])
+        out.append(step)
+    return out
+
+
+def prune_steps(before_ms: int) -> int:
+    """Drop steps older than ``before_ms``. Returns how many."""
+    if not db_path().exists():
+        return 0
+    with _connect() as conn:
+        return conn.execute("DELETE FROM run_steps WHERE at_ms < ?", (before_ms,)).rowcount
