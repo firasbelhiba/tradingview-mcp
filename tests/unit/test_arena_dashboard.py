@@ -1106,3 +1106,288 @@ def test_the_lagging_note_gives_the_real_limit(tmp_path, monkeypatch):
                       "stale_after_minutes": 15}
     [first, _] = _run_page(tmp_path, [{"status": 200, "body": d}])
     assert "No new value for over 15 min: beta" in first["main"]
+
+
+# ── Head to head, trade marks, results, one agent's view, CSV ─────────────────
+
+def _traded_war(monkeypatch):
+    """_war() plus a rule bot, and alpha's long closed at a profit after its
+    stop was moved, with an exit note an agent could have written to harm."""
+    arena = _war()
+    service.add_agent("war", "ema", model="rule:ema-trend")
+    ema = store.agent_by_name(arena["id"], "ema")
+    for h in range(2):
+        store.record_equity(arena["id"], ema["id"],
+                            store.now_ms() - (1 - h) * 3_600_000, 10_000 + 10 * h)
+    alpha = store.agent_by_name(arena["id"], "alpha")
+
+    def trade():
+        spaces.CURRENT.set(alpha["space"])
+        [pos] = wallet_store.list_positions(wallet_store.OPEN)
+        moved = svc.modify_trade(pos["id"], stop_loss=98.0, note="trail <b>up</b>")
+        assert "error" not in moved, moved
+        _marks_at(monkeypatch, {"BTCUSDT": 104.0})
+        closed = svc.close_trade(pos["id"], note="=HYPERLINK(\"x\") <img src=x onerror=alert(1)>")
+        assert "error" not in closed, closed
+        return pos["id"]
+    pid = contextvars.Context().run(trade)
+    service.in_space(alpha["space"], journal.write, "<script>x</script> lesson: wait", "lesson")
+    run = store.start_run(alpha["id"], "claude-sonnet-5-6")
+    store.finish_run(run, error="overloaded <b>529</b>", input_tokens=10, output_tokens=5)
+    return arena, pid
+
+
+def test_the_data_carries_head_to_head_without_its_clock(monkeypatch):
+    _traded_war(monkeypatch)
+    d = dashboard.data("war")
+    json.dumps(d, allow_nan=False)
+    h = d["head_to_head"]
+    assert [c["name"] for c in h["columns"]] == ["ema", "BTC buy & hold", "Do nothing"]
+    assert [r["agent"] for r in h["rows"]] == ["alpha", "beta"], "the rule bot is a column"
+    assert h["rows"][0]["closed_trades"] == 1, "counted from the wallets the page read"
+    assert all(c["verdict"] == "too early" for r in h["rows"] for c in r["cells"])
+    assert "as_of" not in h and "display_hint" not in h, "the page redraws only on new data"
+
+
+def test_a_failing_comparison_does_not_break_the_page(monkeypatch):
+    _war()
+
+    def boom(*a, **k):
+        raise RuntimeError("bad")
+    monkeypatch.setattr(dashboard.stats, "head_to_head", boom)
+    d = dashboard.data("war")
+    assert d["head_to_head"] == {"error": "could not compare the agents this time (RuntimeError)"}
+    assert d["leaderboard"]
+
+
+def test_each_trade_is_marked_at_its_entry_and_exit(monkeypatch):
+    _, pid = _traded_war(monkeypatch)
+    d = dashboard.data("war")
+    marks = [m for m in d["markers"] if m["id"] == pid]
+    assert [m["kind"] for m in marks] == ["entry", "exit"]
+    entry, exit_ = marks
+    assert entry["agent"] == "alpha" and entry["side"] == "long" and entry["symbol"] == "BTCUSDT"
+    assert entry["text"] == "higher low on the 4h"
+    assert exit_["price"] == pytest.approx(104.0, rel=0.01) and exit_["pnl"] > 0
+    assert exit_["reason"] == "manual" and exit_["text"].startswith("=HYPERLINK")
+    assert exit_["t"] >= entry["t"] and d["markers_total"] == 2
+
+
+def test_too_many_marks_are_thinned_keeping_the_largest_results():
+    h = 3_600_000
+    feed = [{"agent": "a", "position_id": i, "symbol": "BTCUSDT", "side": "long",
+             "status": "closed", "entry_price": 100.0, "exit_price": 101.0,
+             "close_reason": "take_profit", "close_note": None, "reasoning": "x" * 500,
+             "realised_pnl": 5000.0 if i == 333 else float(i % 7),
+             "opened_ms": i * h, "closed_ms": i * h + 1} for i in range(600)]
+    marks, total = dashboard.trade_markers(feed, limit=50)
+    assert total == 1200 and len(marks) <= 50
+    assert any(m["id"] == 333 and m["kind"] == "exit" for m in marks), "the big win stays"
+    assert [m["t"] for m in marks] == sorted(m["t"] for m in marks)
+    assert len(marks[0]["text"]) == dashboard.MARKER_TEXT + 1, "long reasoning is cut"
+    few, n = dashboard.trade_markers(feed[:3])
+    assert n == 6 and len(few) == 6, "nothing thinned under the limit"
+
+
+def test_results_are_in_r_with_a_first_stop_and_in_percent_without():
+    def pos(pnl, stop=95.0, i=1):
+        return {"id": i, "status": "closed", "entry_price": 100.0, "initial_stop": stop,
+                "quantity": 10.0, "notional": 1000.0, "realised_pnl": pnl, "closed_ms": i}
+    r = dashboard.trade_results([pos(-52.0), pos(100.0, i=2), pos(10.0, stop=None, i=3)])
+    assert r["unit"] == "R" and r["counted"] == 2 and r["left_out"] == 1
+    assert r["average"] == pytest.approx((2.0 - 1.04) / 2, abs=0.01)
+    assert {b["at"]: b["count"] for b in r["bins"]}[-1.0] == 1
+    p = dashboard.trade_results([pos(-30.0, stop=None), pos(55.0, stop=None, i=2)])
+    assert p["unit"] == "%" and p["counted"] == 2 and p["left_out"] == 0
+    assert p["best"] == 5.5 and p["worst"] == -3.0
+    empty = dashboard.trade_results([])
+    assert empty["trades"] == 0 and empty["bins"] == [] and empty["average"] is None
+
+
+def test_the_overview_carries_each_agents_results(monkeypatch):
+    _traded_war(monkeypatch)
+    d = dashboard.data("war")
+    assert d["results"]["alpha"]["unit"] == "R" and d["results"]["alpha"]["counted"] == 1
+    assert d["results"]["beta"]["trades"] == 0
+
+
+def test_the_agent_view_has_its_trades_stop_moves_r_journal_and_runs(monkeypatch):
+    _traded_war(monkeypatch)
+    d = dashboard.data("war", agent="Alpha ")
+    json.dumps(d, allow_nan=False)
+    dr = d["drill"]
+    assert dr["agent"] == "alpha" and dr["rule_bot"] is False and dr["strategy"] == "trend"
+    [t] = dr["trades"]
+    assert t["initial_stop"] == 95.0 and t["stop_loss"] == 98.0 and t["stop_moves"] == 1
+    stops = [lv for lv in t["levels"] if lv["kind"] == "stop"]
+    assert [lv["price"] for lv in stops] == [95.0, 98.0]
+    assert stops[1]["note"] == "trail <b>up</b>" and stops[1]["from"]
+    assert t["r_multiple"] > 0 and t["close_reason"] == "manual" and t["close_note"]
+    assert dr["stats"]["trades_in_r"] == 1 and dr["stats"]["expectancy_r"] == t["r_multiple"]
+    assert dr["stats"]["longest_losing_streak"] == 0
+    assert dr["results"]["unit"] == "R"
+    assert [m["kind"] for m in dr["markers"]] == ["entry", "exit"]
+    assert dr["journal"][0]["kind"] == "lesson"
+    assert dr["runs"][0]["error"] == "overloaded <b>529</b>"
+    assert "drill" not in dashboard.data("war"), "only when an agent is asked for"
+
+
+def test_a_trailed_stop_shows_its_first_and_latest_levels():
+    levels = [{"kind": "stop_loss", "price": 90.0 + i, "effective_ms": i * 1000, "note": None}
+              for i in range(30)]
+    rows = dashboard._level_rows(levels, "stop_loss")
+    assert len(rows) == dashboard.LEVELS_KEPT
+    assert rows[0]["price"] == 90.0 and rows[-1]["price"] == 119.0
+
+
+def test_an_unknown_agent_falls_back_to_the_arena(monkeypatch):
+    _war()
+    d = dashboard.data("war", agent="<script>")
+    assert d["drill"] is None and d["drill_missing"] == "<script>"
+    assert d["leaderboard"]
+
+
+@pytest.mark.asyncio
+async def test_the_data_route_passes_the_agent():
+    _war()
+    key = store.dashboard_key()
+    out = (await _get(f"/arena/{key}/data?a=war&agent=alpha")).json()
+    assert out["drill"]["agent"] == "alpha"
+
+
+@pytest.mark.asyncio
+async def test_the_csv_downloads_need_the_key_and_carry_every_row(monkeypatch):
+    import csv
+    import io
+
+    _traded_war(monkeypatch)
+    key = store.dashboard_key()
+    assert (await _get("/arena/wrong/export/trades.csv?a=war")).status_code == 404
+    assert (await _get(f"/arena/{key}/export/secrets.csv?a=war")).status_code == 404
+    assert (await _get(f"/arena/{key}/export/trades?a=war")).status_code == 404
+    got = await _get(f"/arena/{key}/export/trades.csv?a=war")
+    assert got.status_code == 200 and got.headers["content-type"].startswith("text/csv")
+    assert got.headers["content-disposition"] == 'attachment; filename="war-trades.csv"'
+    assert got.headers["cache-control"] == "no-store"
+    rows = list(csv.DictReader(io.StringIO(got.content.decode("utf-8-sig"))))
+    [row] = rows
+    assert row["agent"] == "alpha" and row["initial_stop"] == "95.0" and row["stop_loss"] == "98.0"
+    assert row["reasoning"] == "higher low on the 4h" and float(row["r_multiple"]) > 0
+    assert row["close_note"].startswith("'=HYPERLINK"), "no formula reaches the spreadsheet"
+    eq = await _get(f"/arena/{key}/export/equity.csv?a=war")
+    assert eq.headers["content-disposition"] == 'attachment; filename="war-equity.csv"'
+    hours = list(csv.DictReader(io.StringIO(eq.content.decode("utf-8-sig"))))
+    series = {r["series"] for r in hours}
+    assert series == {"alpha", "beta", "ema", "BTC buy & hold"}
+    kinds = {r["series"]: r["kind"] for r in hours}
+    assert kinds["ema"] == "rule bot" and kinds["alpha"] == "claude agent"
+    assert kinds["BTC buy & hold"] == "benchmark"
+    assert len(hours) == 8 and all(r["hour_utc"].endswith("+00:00") for r in hours)
+
+
+def test_a_csv_cell_never_starts_a_formula():
+    assert dashboard._cell("=1+1") == "'=1+1" and dashboard._cell("@SUM(A1)") == "'@SUM(A1)"
+    assert dashboard._cell("-2") == "'-2" and dashboard._cell("+x") == "'+x"
+    assert dashboard._cell("plain") == "plain" and dashboard._cell(-2.5) == -2.5
+    assert dashboard.export_csv("war", "trades.csv") is None, "no arena store yet"
+
+
+def test_the_page_has_the_new_panels_and_escapes_agent_text():
+    page = dashboard.page()
+    for part in ("function headToHead", "Head to head, after AI cost", "function resultsPanel",
+                 "function drill(", "function markersOn", "exportLink(\"trades\")",
+                 "exportLink(\"equity\")", "data-agent", "?agent=", "popstate"):
+        assert part in page, part
+    assert "esc(markText(m))" in page and "esc(c.read)" in page and "esc(l.note" in page
+    assert "esc(r.error)" in page and "esc(n.text)" in page and "esc(t.close_note)" in page
+
+
+@needs_node
+def test_the_page_draws_head_to_head_marks_results_and_downloads(tmp_path, monkeypatch):
+    _traded_war(monkeypatch)
+    d = dashboard.data("war")
+    [first, _] = _run_page(tmp_path, [{"status": 200, "body": d}])
+    html = first["main"]
+    for part in ("Head to head, after AI cost", "too early", "Beta to BTC", "Trade results",
+                 'class="mk"', "▲ entry", "/arena/k/export/trades.csv?a=war",
+                 "/arena/k/export/equity.csv?a=war", 'data-agent="alpha"', "in R"):
+        assert part in html, part
+    assert "undefined" not in html and "NaN" not in html
+    assert "<img src=x" not in html and "&lt;img src=x" in html, "exit notes are escaped"
+
+
+_AGENT_VIEW = 'search: "?a=war&agent=alpha"'
+
+
+def _run_agent_page(tmp_path, responses):
+    script = re.search(r"<script>(.*)</script>", dashboard.page(), re.S).group(1)
+    (tmp_path / "responses.json").write_text(json.dumps(responses), encoding="utf-8")
+    harness = _HARNESS.replace('search: ""', _AGENT_VIEW).replace("/*PAGE*/", script)
+    (tmp_path / "run.js").write_text(harness, encoding="utf-8")
+    done = subprocess.run(["node", str(tmp_path / "run.js"), str(tmp_path / "responses.json")],
+                          capture_output=True, text=True, encoding="utf-8")
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+@needs_node
+def test_the_agent_view_draws_with_its_stop_moves_journal_and_errors(tmp_path, monkeypatch):
+    _traded_war(monkeypatch)
+    d = dashboard.data("war", agent="alpha")
+    [first, _] = _run_agent_page(tmp_path, [{"status": 200, "body": d}])
+    html = first["main"]
+    for part in ("← All agents", "Numbers", "Trade results", "Journal", "Last runs",
+                 "Head to head, after AI cost", "first ", "moved 1×", "Expectancy",
+                 "R)", "exit note", 'class="mk"'):
+        assert part in html, part
+    assert "Leaderboard" not in html, "the agent's view, not the arena's"
+    assert "undefined" not in html and "NaN" not in html
+    for raw in ("<img src=x", "<script>x", "<b>529", "<b>up"):
+        assert raw not in html, raw
+    assert "overloaded &lt;b&gt;529" in html
+
+
+@needs_node
+def test_a_rule_bot_view_has_no_head_to_head(tmp_path, monkeypatch):
+    _traded_war(monkeypatch)
+    d = dashboard.data("war", agent="ema")
+    _AGENT = _HARNESS.replace('search: ""', 'search: "?agent=ema"')
+    script = re.search(r"<script>(.*)</script>", dashboard.page(), re.S).group(1)
+    (tmp_path / "responses.json").write_text(json.dumps([{"status": 200, "body": d}]), encoding="utf-8")
+    (tmp_path / "run.js").write_text(_AGENT.replace("/*PAGE*/", script), encoding="utf-8")
+    done = subprocess.run(["node", str(tmp_path / "run.js"), str(tmp_path / "responses.json")],
+                          capture_output=True, text=True, encoding="utf-8")
+    assert done.returncode == 0, done.stderr
+    html = json.loads(done.stdout)[0]["main"]
+    assert "← All agents" in html and "free" in html
+    assert "Head to head" not in html and "No trades yet." in html
+
+
+@needs_node
+def test_an_unknown_agent_shows_the_arena_with_a_note(tmp_path, monkeypatch):
+    _war()
+    d = dashboard.data("war", agent="ghost")
+    [first, _] = _run_agent_page(tmp_path, [{"status": 200, "body": d}])
+    assert "No agent named ghost in this arena" in first["main"]
+    assert "Leaderboard" in first["main"]
+
+
+@needs_node
+def test_clicking_an_agent_opens_its_view_and_picking_an_arena_leaves_it(tmp_path, monkeypatch):
+    bodies = _two_arenas(monkeypatch)
+    out = _run_scenario(tmp_path, bodies, """
+  answer(0, "one"); await tick();
+  const link = {dataset: {agent: "alpha"}};
+  docListeners.click({target: {closest: sel => sel === "[data-agent]" ? link : null},
+                      preventDefault() { out.prevented = true; }});
+  out.asked = pending[1].url;
+  answer(1, "one"); await tick();
+  els.pick.listeners.change({target: {value: "two"}});
+  out.after_pick = pending[2].url;
+  const tab = {dataset: {agent: "beta"}};
+  docListeners.click({target: {closest: sel => sel === "[data-agent]" ? tab : null}, ctrlKey: true});
+  out.new_tab_requests = pending.length;
+""")
+    assert out["prevented"] is True and out["asked"].endswith("agent=alpha")
+    assert "agent=" not in out["after_pick"], "another arena starts on its overview"
+    assert out["new_tab_requests"] == 3, "a ctrl-click is left to the browser"

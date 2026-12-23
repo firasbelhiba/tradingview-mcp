@@ -3650,8 +3650,31 @@ async def _arena_data(request):
     if not await asyncio.to_thread(dashboard.key_ok, request.path_params.get("key", "")):
         return PlainTextResponse("Not Found", status_code=404)
     payload = await asyncio.to_thread(dashboard.data, request.query_params.get("a"),
-                                      request.query_params.get("trades"))
+                                      request.query_params.get("trades"),
+                                      request.query_params.get("agent"))
     return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+
+@mcp.custom_route("/arena/{key}/export/{name}", methods=["GET"])
+async def _arena_export(request):
+    """Every trade, or every recorded hour, of one arena as a CSV download,
+    behind the same key as the page."""
+    from starlette.responses import PlainTextResponse, Response
+
+    from tradingview_mcp.core.arena import dashboard
+
+    if not await asyncio.to_thread(dashboard.key_ok, request.path_params.get("key", "")):
+        return PlainTextResponse("Not Found", status_code=404)
+    out = await asyncio.to_thread(dashboard.export_csv, request.query_params.get("a"),
+                                  request.path_params.get("name", ""))
+    if out is None:
+        return PlainTextResponse("Not Found", status_code=404)
+    filename, text = out
+    return Response(text, media_type="text/csv; charset=utf-8", headers={
+        "Cache-Control": "no-store", "X-Robots-Tag": "noindex",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": f'attachment; filename="{filename}"',
+    })
 
 
 # ── Entry point ────────────────────────────────────────────────────────────────

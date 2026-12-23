@@ -1,25 +1,35 @@
 """
 The arena dashboard — one web page to watch the war.
 
-Served by the MCP server itself at ``/arena/<key>`` (the page) and
-``/arena/<key>/data`` (its numbers as JSON). The key is random and only the
-owner's tools reveal it; on a hosted server the page also sits behind the
-same secret path as the connector. Read-only: nothing on it trades.
+Served by the MCP server itself at ``/arena/<key>`` (the page),
+``/arena/<key>/data`` (its numbers as JSON) and
+``/arena/<key>/export/{trades,equity}.csv`` (downloads). The key is random
+and only the owner's tools reveal it; on a hosted server the page also sits
+behind the same secret path as the connector. Read-only: nothing on it trades.
 
 The page shows, refreshed every minute while the tab is open:
   * whether the data is still coming in: the newest recorded value, and a
     red "data stale" badge when the recorder or the values have stopped;
   * every agent's equity hour by hour on one chart, with BTC buy-and-hold
-    dashed and the starting balance as a line, and under it each line's
-    drawdown from its own peak;
+    dashed, the starting balance as a line and each trade's entry and exit
+    marked on its agent's line, and under it each line's drawdown from its
+    own peak;
   * the leaderboard, with both benchmarks as rows so "did anyone beat
     simply holding BTC?" is answered at a glance;
+  * head to head after AI cost: each Claude agent against each rule bot,
+    BTC buy-and-hold and doing nothing, with its beta to BTC;
   * open positions marked at live prices: unrealised P&L, room to the stop
     and the target, time in the trade (unpriced ones listed, not hidden);
+  * the spread of each agent's closed-trade results, in R (or % of size
+    when the trades have no first stop);
   * P&L per agent per day (UTC), and per hour for the last 24 hours;
   * the trades with the agent's reasoning, newest first, with how many
     there are and a way to load more;
   * each agent's last runs (when, how long, tokens, what it said).
+
+``?agent=<name>`` turns the page into one agent's view: its equity and
+drawdown, every trade with its first stop, each stop move and why it
+closed, its numbers in R, its journal and its last runs with their errors.
 
 Times are in UTC or the visitor's local time, and say which. Long arenas
 are thinned to about 600 points per line so the payload and the chart stay
@@ -331,6 +341,321 @@ def trade_row(agent: str, p: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+# ── Trade markers on the equity chart ─────────────────────────────────────────
+
+MARKERS_MAX = 400      # entry and exit marks on one chart, at most
+MARKER_TEXT = 160      # characters of reasoning or exit note per mark
+
+
+def _short(text: Optional[str], limit: int = MARKER_TEXT) -> Optional[str]:
+    if text is None or len(text) <= limit:
+        return text
+    return text[:limit].rstrip() + "…"
+
+
+def trade_markers(feed: List[Dict[str, Any]],
+                  limit: int = MARKERS_MAX) -> Tuple[List[Dict[str, Any]], int]:
+    """Each trade's entry and, once closed, its exit, oldest first, and how
+    many there are. Past ``limit`` they are thinned: one mark per agent, kind
+    and stretch of time, keeping the trade with the largest result, with the
+    stretches widened until the marks fit."""
+    marks: List[Dict[str, Any]] = []
+    for t in feed:
+        base = {"agent": t["agent"], "id": t["position_id"], "symbol": t["symbol"],
+                "side": t["side"], "pnl": t.get("realised_pnl")}
+        marks.append({**base, "kind": "entry", "t": t["opened_ms"],
+                      "price": t["entry_price"], "text": _short(t.get("reasoning"))})
+        if t["status"] == "closed" and t.get("closed_ms") is not None:
+            marks.append({**base, "kind": "exit", "t": t["closed_ms"],
+                          "price": t.get("exit_price"), "reason": t.get("close_reason"),
+                          "text": _short(t.get("close_note"))})
+
+    def order(m: Dict[str, Any]) -> Tuple[int, int, str]:
+        return (m["t"], m["id"], m["kind"])
+    marks.sort(key=order)
+    total = len(marks)
+    if total <= limit:
+        return marks, total
+    first, span = marks[0]["t"], max(1, marks[-1]["t"] - marks[0]["t"])
+    width = max(_HOUR_MS, span // 100)
+    while True:
+        kept: Dict[Tuple[str, str, int], Dict[str, Any]] = {}
+        for m in marks:
+            key = (m["agent"], m["kind"], (m["t"] - first) // width)
+            if key not in kept or abs(m["pnl"] or 0) > abs(kept[key]["pnl"] or 0):
+                kept[key] = m
+        if len(kept) <= limit or width > span:
+            # One stretch per agent and still too many: the largest results.
+            best = sorted(kept.values(), key=lambda m: -abs(m["pnl"] or 0))[:limit]
+            return sorted(best, key=order), total
+        width *= 2
+
+
+# ── Closed-trade results ──────────────────────────────────────────────────────
+
+R_STEP, R_LOW, R_HIGH = 0.5, -3.0, 5.0   # R bins, and where the end bins start
+
+
+def _closed_in_order(positions: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return sorted((p for p in positions if p["status"] == "closed"),
+                  key=lambda p: (p.get("closed_ms") or 0, p["id"]))
+
+
+def _pct_values(closed: List[Dict[str, Any]]) -> List[float]:
+    return [v for v in (stats.pct_of_notional(p) for p in closed) if v is not None]
+
+
+def trade_results(closed: List[Dict[str, Any]],
+                  pct_step: Optional[float] = None) -> Dict[str, Any]:
+    """The spread of closed-trade results as histogram bins. In R (net
+    result over the risk at the first stop) when any trade has a first stop,
+    the others then left out and counted; in % of the trade's size when none
+    has. ``pct_step`` shares one bin width between agents."""
+    rs = [v for v in (stats.r_multiple(p) for p in closed) if v is not None]
+    if rs:
+        unit, values, step = "R", rs, R_STEP
+        bins = stats.histogram(rs, step, R_LOW, R_HIGH)
+    else:
+        unit, values = "%", _pct_values(closed)
+        step = pct_step or stats.nice_step(values)
+        ordered = sorted(values)
+        edge = (lambda q: round(stats._quantile(ordered, q) / step) * step) if values else None
+        bins = stats.histogram(values, step, edge(0.05), edge(0.95)) if values else []
+    return {
+        "unit": unit,
+        "step": step,
+        "trades": len(closed),
+        "counted": len(values),
+        # Trades without a first stop have no R: left out of an R view.
+        "left_out": len(closed) - len(values),
+        "wins": sum(1 for v in values if v > 0),
+        "average": round(sum(values) / len(values), 2) if values else None,
+        "best": round(max(values), 2) if values else None,
+        "worst": round(min(values), 2) if values else None,
+        "bins": bins,
+    }
+
+
+# ── One agent's own view ──────────────────────────────────────────────────────
+
+DRILL_TRADES = 500     # an agent's trades on its own view, newest first
+DRILL_RUNS = 20
+DRILL_NOTES = 50
+LEVELS_KEPT = 10       # stop (and target) levels shown per trade: the first and the latest
+
+
+def _levels(space: str, ids: List[int]) -> Dict[int, List[Dict[str, Any]]]:
+    """Each position's dated stops and targets, read in the agent's space."""
+    from tradingview_mcp.core.services import paper_store
+
+    def read():
+        paper_store.select_wallet(None)
+        if not paper_store.db_path(None).exists():
+            return {}
+        return paper_store.levels_for(ids)
+    try:
+        return service.in_space(space, read)
+    except Exception:  # noqa: BLE001  a missing history must not break the page
+        return {}
+
+
+def _level_rows(levels: List[Dict[str, Any]], kind: str) -> List[Dict[str, Any]]:
+    rows = [lv for lv in levels if lv["kind"] == kind]
+    if len(rows) > LEVELS_KEPT:  # a trailed stop moves every run: first and latest
+        rows = rows[:1] + rows[-(LEVELS_KEPT - 1):]
+    return [{"kind": "stop" if kind == "stop_loss" else "target", "price": lv["price"],
+             "from": store.iso(lv["effective_ms"]), "note": _short(lv.get("note"), 200)}
+            for lv in rows]
+
+
+def _drill_runs(agent: Dict[str, Any]) -> List[Dict[str, Any]]:
+    return [{
+        "started_at": store.iso(r["started_ms"]),
+        "seconds": (round((r["finished_ms"] - r["started_ms"]) / 1000)
+                    if r.get("finished_ms") else None),
+        "model": r.get("model"),
+        "answered_by": r.get("answered_by"),
+        "tokens": (r.get("input_tokens") or 0) + (r.get("output_tokens") or 0),
+        "tool_calls": r.get("tool_calls"),
+        "cost_usd": r.get("cost_usd"),
+        "summary": _short(r.get("summary"), 600),
+        "error": _short(r.get("error"), 600),
+        "skipped": r.get("skipped"),
+        "skip_count": r.get("skip_count"),
+    } for r in store.list_runs(agent["id"], DRILL_RUNS)]
+
+
+def _drill_notes(agent: Dict[str, Any]) -> List[Dict[str, Any]]:
+    from tradingview_mcp.core.arena import journal
+
+    try:
+        notes = service.in_space(agent["space"], journal.read, DRILL_NOTES).get("notes", [])
+    except Exception:  # noqa: BLE001  a journal must never break the page
+        return []
+    return [{"at": n.get("at"), "kind": n.get("kind"), "symbol": n.get("symbol"),
+             "text": str(n.get("text") or "")[:600]} for n in reversed(notes)]
+
+
+def agent_drill(agent: Dict[str, Any], positions: List[Dict[str, Any]],
+                now_ms: int) -> Dict[str, Any]:
+    """One agent in full: every trade with its first stop, each stop move
+    and why it closed, its numbers (in R where trades have a first stop),
+    the spread of its results, its journal and its last runs."""
+    from tradingview_mcp.core.arena import rulebots
+
+    rows = sorted(positions, key=lambda p: (p["opened_ms"], p["id"]), reverse=True)
+    shown = rows[:DRILL_TRADES]
+    levels = _levels(agent["space"], [p["id"] for p in shown])
+    trades = []
+    for p in shown:
+        lv = levels.get(p["id"], [])
+        r = stats.r_multiple(p)
+        pct = stats.pct_of_notional(p)
+        end = p.get("closed_ms") if p["status"] == "closed" else now_ms
+        trades.append({
+            **trade_row(agent["name"], p),
+            "quantity": p.get("quantity"),
+            "r_multiple": round(r, 2) if r is not None else None,
+            "pct_of_size": round(pct, 2) if pct is not None else None,
+            "fees": round(float(p.get("entry_fee") or 0) + float(p.get("exit_fee") or 0), 2),
+            "held_minutes": max(0, (int(end or now_ms) - int(p["opened_ms"])) // 60_000),
+            "stop_moves": max(0, sum(1 for x in lv if x["kind"] == "stop_loss") - 1),
+            "levels": _level_rows(lv, "stop_loss") + _level_rows(lv, "take_profit"),
+        })
+    closed = _closed_in_order(positions)
+    rs = [v for v in (stats.r_multiple(p) for p in closed) if v is not None]
+    holds = [(p["closed_ms"] - p["opened_ms"]) / _HOUR_MS for p in closed if p.get("closed_ms")]
+    marks, marks_total = trade_markers([trade_row(agent["name"], p) for p in rows])
+    return {
+        "agent": agent["name"],
+        "model": agent.get("model"),
+        "rule_bot": rulebots.is_rule(agent.get("model")),
+        "strategy": agent.get("strategy"),
+        "runs_every_minutes": agent.get("every_minutes"),
+        "joined_at": store.iso(agent.get("created_ms")),
+        "retired": bool(agent.get("retired_ms")),
+        "stats": {
+            **stats.trade_stats(closed),
+            **stats.r_stats(rs),
+            "longest_losing_streak": stats.losing_streak(
+                [float(p.get("realised_pnl") or 0) for p in closed]),
+            "avg_hold_hours": round(sum(holds) / len(holds), 1) if holds else None,
+        },
+        "results": trade_results(closed),
+        "trades": trades,
+        "trades_total": len(rows),
+        "markers": marks,
+        "markers_total": marks_total,
+        "journal": _drill_notes(agent),
+        "runs": _drill_runs(agent),
+    }
+
+
+def _head_to_head(record: Dict[str, Any], closed: Dict[str, int]) -> Dict[str, Any]:
+    """stats.head_to_head for the page, without its clock (the page redraws
+    only when its data changes) or its advice to an assistant."""
+    try:
+        out = stats.head_to_head(record, trade_counts=closed)
+    except Exception as exc:  # noqa: BLE001  the comparison must not break the page
+        return {"error": f"could not compare the agents this time ({type(exc).__name__})"}
+    if "error" in out:
+        return {"error": "could not compare the agents this time"}
+    return {k: v for k, v in out.items() if k not in ("as_of", "display_hint", "arena")}
+
+
+# ── CSV downloads ─────────────────────────────────────────────────────────────
+
+EXPORTS = ("trades", "equity")
+_TRADE_COLUMNS = (
+    "agent", "model", "position_id", "symbol", "market", "side", "leverage",
+    "quantity", "notional", "entry_price", "initial_stop", "stop_loss",
+    "take_profit", "status", "opened_at", "closed_at", "exit_price",
+    "close_reason", "realised_pnl", "fees", "r_multiple", "reasoning", "close_note",
+)
+_EQUITY_COLUMNS = (
+    "hour_utc", "hour_ms", "series", "kind", "equity", "ai_cost_to_date_usd",
+    "equity_after_ai_cost", "cash", "open_positions", "btc_price",
+)
+
+
+def _cell(value: Any) -> Any:
+    """A CSV value a spreadsheet will not run: text starting with = + - @ or
+    a control character is a formula to Excel and Sheets, so it gets a
+    leading apostrophe. Agents write the reasoning; they do not get to write
+    formulas into the owner's spreadsheet."""
+    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + value
+    return value
+
+
+def _csv(columns: Tuple[str, ...], rows: List[Dict[str, Any]]) -> str:
+    import csv
+    import io
+
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\r\n")
+    writer.writerow(columns)
+    for row in rows:
+        writer.writerow(["" if row.get(c) is None else _cell(row.get(c)) for c in columns])
+    # A byte-order mark, so Excel reads the reasoning's accents and arrows as UTF-8.
+    return "\ufeff" + buf.getvalue()
+
+
+def export_csv(arena_name: Optional[str], name: str) -> Optional[Tuple[str, str]]:
+    """``(filename, csv text)`` for ``trades.csv`` or ``equity.csv`` of one
+    arena (the newest if not named); None for anything else. Every trade and
+    every recorded hour: no cap, unlike the page."""
+    import re
+
+    from tradingview_mcp.core.arena import rulebots
+
+    what = name[:-4] if name.endswith(".csv") else None
+    if what not in EXPORTS or not store.db_path().exists():
+        return None
+    arenas = store.list_arenas()
+    record = next((a for a in arenas if a["name"] == arena_name), None) or (
+        arenas[0] if arenas else None)
+    if record is None:
+        return None
+    agents = store.list_agents(record["id"])
+    rows: List[Dict[str, Any]] = []
+    if what == "trades":
+        for agent in agents:
+            for p in _positions(agent["space"]):
+                r = stats.r_multiple(p)
+                rows.append({
+                    **{k: p.get(k) for k in _TRADE_COLUMNS},
+                    "agent": agent["name"], "model": agent.get("model"),
+                    "position_id": p["id"], "reasoning": p.get("note"),
+                    "fees": round(float(p.get("entry_fee") or 0)
+                                  + float(p.get("exit_fee") or 0), 4),
+                    "r_multiple": round(r, 4) if r is not None else None,
+                })
+        rows.sort(key=lambda r: (r["opened_at"] or "", r["agent"], r["position_id"]))
+        text = _csv(_TRADE_COLUMNS, rows)
+    else:
+        for agent in agents:
+            kind = "rule bot" if rulebots.is_rule(agent.get("model")) else "claude agent"
+            for r in stats.after_cost(store.equity_series(record["id"], agent["id"]),
+                                      store.list_runs(agent["id"], 100_000)):
+                rows.append({"hour_utc": store.iso(r["hour_ms"]), "hour_ms": r["hour_ms"],
+                             "series": agent["name"], "kind": kind,
+                             "equity": round(r["equity_before_cost"], 4),
+                             "ai_cost_to_date_usd": round(r["ai_cost"], 4),
+                             "equity_after_ai_cost": round(r["equity"], 4),
+                             "cash": r.get("cash"), "open_positions": r.get("open_count")})
+        for r in store.equity_series(record["id"], 0):
+            rows.append({"hour_utc": store.iso(r["hour_ms"]), "hour_ms": r["hour_ms"],
+                         "series": "BTC buy & hold", "kind": "benchmark",
+                         "equity": round(float(r["equity"]), 4), "ai_cost_to_date_usd": 0,
+                         "equity_after_ai_cost": round(float(r["equity"]), 4),
+                         "btc_price": r.get("price")})
+        rows.sort(key=lambda r: (r["hour_ms"], r["kind"] == "benchmark", r["series"]))
+        text = _csv(_EQUITY_COLUMNS, rows)
+    safe = re.sub(r"[^a-z0-9-]", "", str(record["name"]).lower()) or "arena"
+    return f"{safe}-{what}.csv", text
+
+
 # ── Chart series ──────────────────────────────────────────────────────────────
 
 # Points per line on the charts. A year-long arena has 8,760 hours per agent:
@@ -414,9 +739,12 @@ def agent_journal(agent: Dict[str, Any]) -> Dict[str, Any]:
             "plan": plan, "lessons": lessons[-3:][::-1]}
 
 
-def data(arena_name: Optional[str] = None, trades: Any = None) -> Dict[str, Any]:
+def data(arena_name: Optional[str] = None, trades: Any = None,
+         agent: Optional[str] = None) -> Dict[str, Any]:
     """Everything the page draws for one arena (the newest if not named).
-    ``trades`` is how many trades to send, newest first."""
+    ``trades`` is how many trades to send, newest first; ``agent`` adds that
+    agent's own view (``drill``)."""
+    wanted = str(agent or "").strip().lower()[:40]  # before the loops below reuse the name
     arenas = store.list_arenas() if store.db_path().exists() else []
     out: Dict[str, Any] = {
         "arenas": [{"name": a["name"], "title": a.get("title"),
@@ -470,9 +798,21 @@ def data(arena_name: Optional[str] = None, trades: Any = None) -> Dict[str, Any]
     feed = sorted((trade_row(name, p) for name, rows in positions.items() for p in rows),
                   key=lambda t: (t["opened_ms"], t["position_id"]), reverse=True)
     limit = trades_limit(trades)
+    markers, markers_total = trade_markers(feed)
+    closed = {name: _closed_in_order(rows) for name, rows in positions.items()}
+    # One bin width for every agent shown in %, so their spreads compare.
+    pct_step = stats.nice_step([v for rows in closed.values()
+                                if not any(stats.r_multiple(p) is not None for p in rows)
+                                for v in _pct_values(rows)])
+    results = {name: trade_results(rows, pct_step) for name, rows in closed.items()}
     bench_name = f"{str(chosen.get('benchmark') or 'BTC').replace('USDT', '')} buy & hold"
     last_at[bench_name] = max((r["at_ms"] for r in bench), default=None)
     since[bench_name] = chosen["starts_ms"]
+    picked = next((a for a in agents if a["name"] == wanted), None)
+    if wanted:
+        out["drill"] = agent_drill(picked, positions[picked["name"]], now) if picked else None
+        if not picked:
+            out["drill_missing"] = wanted
     out.update({
         "freshness": freshness(chosen, last_at, since),
         "paused": {"all": store.get_setting("paused-all") == "1",
@@ -496,6 +836,10 @@ def data(arena_name: Optional[str] = None, trades: Any = None) -> Dict[str, Any]
         "trades": feed[:limit],
         "trades_total": len(feed),
         "trades_limit": limit,
+        "markers": markers,
+        "markers_total": markers_total,
+        "results": results,
+        "head_to_head": _head_to_head(chosen, {n: len(rows) for n, rows in closed.items()}),
         "open_positions": open_rows,
         "unpriced_positions": sum(1 for r in open_rows if r["mark"] is None),
         "agents": [{**service.describe_agent(a), "runs": runs[a["name"]],
@@ -579,6 +923,21 @@ _PAGE = r"""<!DOCTYPE html>
   .heat td { padding: 5px 6px; font-size: 12px; }
   table.board td.agent { white-space: normal; min-width: 200px; max-width: 340px; }
   .tag.up { color: var(--up); } .tag.down { color: var(--down); } .tag.warn { color: var(--accent); }
+  a.name { color: var(--text); text-decoration: none; border-bottom: 1px dotted var(--muted); }
+  a.name:hover { border-bottom-color: var(--text); }
+  a.dl { font-size: 11px; font-weight: 500; text-transform: none; letter-spacing: 0; margin-left: 10px;
+         color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 1px 6px;
+         text-decoration: none; }
+  a.dl:hover { color: var(--text); border-color: var(--muted); }
+  a.back { color: var(--muted); text-decoration: none; font-size: 12px; }
+  a.back:hover { color: var(--text); }
+  svg g.mk { cursor: pointer; }
+  .mk-detail { white-space: pre-wrap; min-height: 1.4em; }
+  .hists { display: flex; flex-wrap: wrap; gap: 14px 22px; }
+  .hist { flex: 1 1 240px; max-width: 380px; min-width: 0; }
+  table.h2h td { white-space: normal; vertical-align: top; min-width: 110px; }
+  table.h2h td .tag { white-space: nowrap; }
+  .levels { color: var(--muted); font-size: 12px; margin-top: 3px; }
   /* On a phone each row becomes a card: name on top, the numbers in a grid. */
   @media (max-width: 700px) {
     table.stack thead { display: none; }
@@ -613,6 +972,8 @@ const COLORS = ["#4ea1ff", "#f5b942", "#2ecc71", "#c77dff", "#ff7a59",
                 "#22d3ee", "#e879f9", "#a3e635", "#fb7185", "#94a3b8"];
 const PARAMS = new URLSearchParams(location.search);
 let chosen = PARAMS.get("a");
+// One agent's own view (?agent=name), or null for the whole arena.
+let agentView = PARAMS.get("agent") || null;
 const TRADES_DEFAULT = 100, TRADES_MAX = 5000;
 let tradesWanted = Math.min(TRADES_MAX, Math.max(1, parseInt(PARAMS.get("trades"), 10) || TRADES_DEFAULT));
 
@@ -691,7 +1052,73 @@ function lineChart(o) {
     if (l.pts.length > 1) g += `<path d="${path(l.pts)}" fill="none" stroke="${l.color}" stroke-width="${o.stroke}"/>`;
     for (const p of l.pts.slice(-1)) g += `<circle cx="${X(p[0])}" cy="${Y(p[1])}" r="3.5" fill="${l.color}"/>`;
   }
+  // Trades on their agent's line: a triangle at the entry (pointing down
+  // for a short), a dot at the exit, green or red by its result.
+  for (const m of o.markers || []) {
+    const x = X(Math.min(x1, Math.max(x0, m.t))), y = Y(Math.min(y1, Math.max(y0, m.v)));
+    const shape = m.kind === "exit"
+      ? `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="4.5" fill="${m.fill}" stroke="${m.stroke}" stroke-width="1.5"/>`
+      : `<path d="M${x.toFixed(1)},${(y + (m.down ? 6 : -6)).toFixed(1)}L${(x + 5.2).toFixed(1)},${(y + (m.down ? -3 : 3)).toFixed(1)}L${(x - 5.2).toFixed(1)},${(y + (m.down ? -3 : 3)).toFixed(1)}Z" fill="${m.stroke}" stroke="#0b0e13" stroke-width="1"/>`;
+    g += `<g class="mk" data-mk="${m.i}"><title>${esc(markText(m))}</title>${shape}</g>`;
+  }
   return `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="${esc(o.label)}">${g}</svg>`;
+}
+
+// The value of a line at time t, between its points (its first or last
+// value outside them): where a trade's mark sits on its agent's line.
+function valueAt(pts, t) {
+  if (!pts || !pts.length) return null;
+  if (t <= pts[0][0]) return pts[0][1];
+  const last = pts[pts.length - 1];
+  if (t >= last[0]) return last[1];
+  let lo = 0, hi = pts.length - 1;
+  while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (pts[mid][0] <= t) lo = mid; else hi = mid; }
+  const [ta, va] = pts[lo], [tb, vb] = pts[hi];
+  return tb === ta ? vb : va + (vb - va) * (t - ta) / (tb - ta);
+}
+
+// What a trade mark says, as plain text (escaped where it is drawn).
+function markText(m) {
+  const side = String(m.side).toUpperCase(), at = when(new Date(m.t).toISOString());
+  return m.kind === "entry"
+    ? `${m.agent} · ${side} ${m.symbol} · entry ${price(m.price)} · ${at}` + (m.text ? "\n" + m.text : "")
+    : `${m.agent} · ${side} ${m.symbol} closed at ${price(m.price)} · P&L ${signed(m.pnl)} · ${m.reason || "closed"} · ${at}` +
+      (m.text ? "\nexit note: " + m.text : "");
+}
+
+// The marks drawn on the page, by their data-mk index; the one picked
+// (clicked, tapped or pointed at) is kept across redraws.
+let MARKS = [], markPicked = null;
+const markKey = m => m.agent + "|" + m.id + "|" + m.kind;
+
+function markersOn(marks, lines) {
+  const byName = {};
+  for (const l of lines) byName[l.name] = l;
+  const out = [];
+  for (const m of marks || []) {
+    const l = byName[m.agent];
+    const v = l ? valueAt(l.pts, m.t) : null;
+    if (v == null) continue;
+    out.push({...m, i: MARKS.length, v, stroke: l.color, down: m.side === "short",
+              fill: m.pnl > 0 ? "#2ecc71" : m.pnl < 0 ? "#ff5c5c" : "#8a94a7"});
+    MARKS.push(m);
+  }
+  return out;
+}
+
+function markNote(shown, total) {
+  const picked = MARKS.find(m => markKey(m) === markPicked);
+  return '<span class="key" style="color:#8a94a7">▲ entry (▼ short) · ● exit, green a win, red a loss</span>' +
+    (total > shown ? `<div class="note">Showing ${fmt(shown, 0)} of ${fmt(total, 0)} trade marks: thinned to one per agent per stretch of time, the largest result kept.</div>` : "") +
+    `<div class="note mk-detail" id="mk-detail">${picked ? esc(markText(picked)) : "Point at a mark (or tap it) to see the trade."}</div>`;
+}
+
+function showMark(i) {
+  const m = MARKS[i];
+  if (!m) return;
+  markPicked = markKey(m);
+  const box = document.getElementById("mk-detail");
+  if (box) box.innerHTML = esc(markText(m));
 }
 
 function xRange(d) {
@@ -718,12 +1145,39 @@ function chart(d) {
   const x = xRange(d);
   if (!x) return '<div class="empty">No hours recorded yet. The first point appears within a few minutes of the start.</div>';
   const lines = linesOf(d, d.series);
+  const marks = d.markers || [];
   const svg = lineChart({lines, dashed: d.benchmark_series, x, baseline: d.starting_balance,
-                         yFmt: v => fmt(v, 0), height: 320, stroke: 2.2, label: "Equity by hour"});
+                         yFmt: v => fmt(v, 0), height: 320, stroke: 2.2, label: "Equity by hour",
+                         markers: markersOn(marks, lines)});
   const legend = lines.map(l => swatch(l.color, esc(l.name))).join("") +
     '<span class="key" style="color:#8a94a7">– – BTC buy &amp; hold</span><span class="key" style="color:#8a94a7">··· start</span>' +
-    `<span class="key" style="color:#8a94a7">times in ${zoneLabel()}</span>`;
+    `<span class="key" style="color:#8a94a7">times in ${zoneLabel()}</span>` +
+    (marks.length ? markNote(marks.length, d.markers_total ?? marks.length) : "");
   return svg + `<div class="note">${legend}</div>` + thinNote(d);
+}
+
+// The equity of one agent against BTC, with its own trades marked.
+function agentChart(d, name) {
+  const x = xRange(d);
+  if (!x) return '<div class="empty">No hours recorded yet.</div>';
+  const lines = linesOf(d, {[name]: d.series[name] || []});
+  const marks = d.drill.markers || [];
+  const svg = lineChart({lines, dashed: d.benchmark_series, x, baseline: d.starting_balance,
+                         yFmt: v => fmt(v, 0), height: 280, stroke: 2.2, label: "Equity by hour, " + name,
+                         markers: markersOn(marks, lines)});
+  return svg + `<div class="note">${swatch(lines[0].color, esc(name))}<span class="key" style="color:#8a94a7">– – BTC buy &amp; hold</span>` +
+    `<span class="key" style="color:#8a94a7">times in ${zoneLabel()}</span>` +
+    (marks.length ? markNote(marks.length, d.drill.markers_total ?? marks.length) : "") + "</div>" + thinNote(d);
+}
+
+function agentDdChart(d, name) {
+  const x = xRange(d);
+  const pts = (d.drawdown_series || {})[name] || [];
+  if (!x || !pts.length) return '<div class="empty">Nothing recorded yet.</div>';
+  const lines = linesOf(d, {[name]: pts});
+  const svg = lineChart({lines, dashed: d.benchmark_drawdown || [], x, baseline: 0, ceiling: 0,
+                         yFmt: v => fmt(v, 1) + "%", height: 170, stroke: 1.8, label: "Drawdown from peak, " + name});
+  return svg + `<div class="note">Now ${fmt(pts[pts.length - 1][1], 1)}% · worst ${fmt(extent([pts], 1)[0], 1)}% below its own peak; BTC dashed.</div>`;
 }
 
 function ddChart(d) {
@@ -756,10 +1210,97 @@ const dd = v => v ? "-" + fmt(v) + "%" : "0%";
 // An agent without a rank (a Claude agent that has not run yet) shows "–".
 const place = r => r.rank == null ? "–" : Number(r.rank) + ".";
 
+// A link to one agent's own view (or, with no name, back to the arena).
+function agentHref(name) {
+  const q = new URLSearchParams();
+  if (chosen) q.set("a", chosen);
+  if (name) q.set("agent", name);
+  return location.pathname + (q.toString() ? "?" + q.toString() : "");
+}
+const agentLink = name => `<a class="name" href="${esc(agentHref(name))}" data-agent="${esc(name)}" title="Open ${esc(name)}'s own view"><b>${esc(name)}</b></a>`;
+const exportLink = what => `<a class="dl" href="${esc(location.pathname.replace(/\/+$/, "") + "/export/" + what + ".csv" + (chosen ? "?a=" + encodeURIComponent(chosen) : ""))}" download title="Download every row as CSV">CSV</a>`;
+
+// ── Head to head, after AI cost ──
+const VERDICT = {"ahead": "up", "likely ahead": "up", "behind": "down", "likely behind": "down", "unclear": "warn"};
+
+function h2hCell(c, col) {
+  const gap = c.gap_pct == null ? "–" : signed(c.gap_pct) + " pts";
+  const ahead = c.hours_ahead_pct == null ? "" : `ahead ${fmt(c.hours_ahead_pct, 0)}% of ${fmt(c.hours, 0)} h`;
+  const p = c.p_ahead == null ? "" : ` · p ${fmt(c.p_ahead, 2)}`;
+  return `<td data-label="vs ${esc(col ? col.name : c.vs)}" title="${esc(c.read)}"><span class="${cls(c.gap_pct)}">${gap}</span>
+    <div class="note" style="margin:2px 0 3px">${ahead}${p}</div><span class="tag ${VERDICT[c.verdict] || ""}">${esc(c.verdict)}</span></td>`;
+}
+
+function h2hNote(h) {
+  const m = h.minimums || {};
+  return `<div class="note">After AI cost (estimated from tokens; rule bots are free). Each cell: the agent's return minus the other's, in points, on the hours both were recorded; how often it was ahead; and a verdict from day-block bootstrap resamples (p: the share above zero, completed hours). A verdict needs more than ${num(m.hours_together_more_than)} h together and ${num(m.closed_trades)} closed trades: "too early" until then. "ahead" or "behind" needs p beyond ${fmt(h.bar_for_strong * 100, 1)}% (the bar rises with the number of cells). Beta 1 moves like holding BTC, 0 not at all (hourly returns before AI cost).</div>` +
+    (h.note ? `<div class="note warn">${esc(h.note)}</div>` : "");
+}
+
+function headToHead(d, only) {
+  const h = d.head_to_head;
+  if (!h) return '<div class="empty">Not sent by this server.</div>';
+  if (h.error) return `<div class="note warn">${esc(h.error)}</div>`;
+  const rows = (h.rows || []).filter(r => !only || r.agent === only);
+  if (!rows.length) return `<div class="empty">${esc(only ? "Head to head is for Claude agents; this one is a rule bot." : h.note || "No Claude agents to compare yet.")}</div>`;
+  const color = name => COLORS[Object.keys(d.series).indexOf(name) % COLORS.length];
+  const head = h.columns.map(c => `<th title="${esc(c.kind)}">${esc(c.name)}</th>`).join("");
+  const body = rows.map(r => `<tr><td><span class="swatch" style="background:${color(r.agent)}"></span>${agentLink(r.agent)}
+      <div class="note" style="margin:2px 0 0">${fmt(r.closed_trades, 0)} closed trade${r.closed_trades === 1 ? "" : "s"} · AI ${money(r.ai_cost_usd)}</div></td>
+    ${r.cells.map((c, i) => h2hCell(c, h.columns[i])).join("")}
+    <td data-label="Beta to BTC" title="${esc(r.beta_note || "")}">${r.beta_to_btc == null ? '<span class="tag">too early</span>' : fmt(r.beta_to_btc)}</td>
+    <td data-label="Corr. to BTC">${r.correlation_to_btc == null ? "–" : fmt(r.correlation_to_btc)}</td></tr>`).join("");
+  return `<div class="scroll" data-scroll="h2h${only ? "-one" : ""}"><table class="stack h2h"><thead><tr><th>Claude agent</th>${head}
+    <th title="How much its hourly return moves with BTC's">Beta to BTC</th><th title="Correlation of hourly returns with BTC">Corr. to BTC</th></tr></thead>
+    <tbody>${body}</tbody></table></div>` + h2hNote(h);
+}
+
+// ── Closed-trade results ──
+// A small bar chart of results: bins centred on multiples of the step,
+// green above zero, red below.
+function histo(res, big) {
+  const bins = (res && res.bins) || [];
+  if (!bins.length) return '<div class="note">No closed trades yet.</div>';
+  const W = big ? 440 : 300, H = big ? 130 : 96, P = {l: 4, r: 4, t: 16, b: 18};
+  let top = 1;
+  for (const b of bins) if (b.count > top) top = b.count;
+  const bw = (W - P.l - P.r) / bins.length, unit = res.unit === "R" ? "R" : "%";
+  const label = b => (b.or_less ? "≤ " : b.or_more ? "≥ " : "") + (b.at > 0 ? "+" : "") + num(b.at) + unit;
+  let g = "";
+  bins.forEach((b, i) => {
+    const h = (H - P.t - P.b) * b.count / top, x = P.l + i * bw, y = H - P.b - h;
+    const fill = b.at > 0 ? "#2ecc71" : b.at < 0 ? "#ff5c5c" : "#8a94a7";
+    g += `<g><title>${esc(label(b))}: ${b.count} trade${b.count === 1 ? "" : "s"}</title>` +
+      `<rect x="${(x + 1).toFixed(1)}" y="${y.toFixed(1)}" width="${Math.max(1, bw - 2).toFixed(1)}" height="${h.toFixed(1)}" fill="${fill}" opacity=".85"/>` +
+      (b.count ? `<text x="${(x + bw / 2).toFixed(1)}" y="${(y - 3).toFixed(1)}" text-anchor="middle">${b.count}</text>` : "") + "</g>";
+  });
+  const zero = bins.findIndex(b => b.at === 0);
+  for (const i of [...new Set([0, zero, bins.length - 1])].filter(i => i >= 0))
+    g += `<text x="${(P.l + (i + .5) * bw).toFixed(1)}" y="${H - 4}" text-anchor="${i === 0 && bins.length > 1 ? "start" : i === bins.length - 1 && bins.length > 1 ? "end" : "middle"}">${esc(label(bins[i]))}</text>`;
+  return `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Closed-trade results in ${unit}">${g}</svg>`;
+}
+
+function resultLine(res) {
+  if (!res || !res.trades) return "No closed trades yet.";
+  const u = res.unit === "R" ? "R" : "%";
+  return `${fmt(res.counted, 0)} trade${res.counted === 1 ? "" : "s"} · ${fmt(res.wins, 0)} won · average ${signed(res.average)}${u} · best ${signed(res.best)}${u} · worst ${signed(res.worst)}${u}` +
+    (res.left_out ? ` · ${fmt(res.left_out, 0)} with no first stop left out` : "");
+}
+
+const RESULTS_NOTE = '<div class="note">R: the net result over the risk at the first stop (a full stop-out is about -1R, fees included). Trades with no first stop are shown in % of their size instead.</div>';
+
+function resultsPanel(d) {
+  const color = name => COLORS[Object.keys(d.series).indexOf(name) % COLORS.length];
+  const items = Object.keys(d.series).filter(n => d.results && d.results[n] && d.results[n].trades).map(n =>
+    `<div class="hist">${swatch(color(n), agentLink(n))}<span class="tag">${d.results[n].unit === "R" ? "in R" : "in % of size"}</span>
+      ${histo(d.results[n], false)}<div class="note" style="margin-top:2px">${resultLine(d.results[n])}</div></div>`).join("");
+  return items ? `<div class="hists">${items}</div>` + RESULTS_NOTE : '<div class="empty">No closed trades yet.</div>';
+}
+
 function board(d) {
   const color = name => COLORS[Object.keys(d.series).indexOf(name) % COLORS.length];
   const rows = d.leaderboard.map(r => `<tr>
-    <td class="agent">${place(r)} <span class="swatch" style="background:${color(r.agent)}"></span><b>${esc(r.agent)}</b>${statusTag(r)}
+    <td class="agent">${place(r)} <span class="swatch" style="background:${color(r.agent)}"></span>${agentLink(r.agent)}${statusTag(r)}
       <div class="note" style="margin:2px 0 0 0">${esc(r.model || "")}${r.edge && r.edge.p_beats_buy_and_hold != null ? ` · beats BTC in ${fmt(r.edge.p_beats_buy_and_hold * 100, 0)}% of resamples: ${esc(r.edge.read)}` : ""}</div>
       ${r.joined_late_hours > 0 ? `<div class="note" style="margin:2px 0 0 0">joined ${fmt(r.joined_late_hours, 1)} h after the start; compared with BTC from then</div>` : ""}</td>
     <td data-label="Return" class="${cls(r.return_pct)}">${pct(r.return_pct)}</td>
@@ -849,7 +1390,7 @@ function trades(d) {
 }
 
 function agents(d) {
-  return d.agents.map(a => `<div class="trade"><div class="top"><b>${esc(a.name)}</b>
+  return d.agents.map(a => `<div class="trade"><div class="top">${agentLink(a.name)}
     <span class="tag">${esc(a.model || "")}</span><span class="note" style="margin:0">every ${a.runs_every_minutes} min</span></div>
     <div class="why">${esc(a.strategy)}</div>
     ${a.runs.length ? a.runs.map(r => `<div class="note">${when(r.started_at)} · ${r.seconds ?? "…"}s · ${r.tool_calls ?? 0} tools · ${fmt(r.tokens, 0)} tokens${r.cost_usd != null ? " · $" + fmt(r.cost_usd, 3) : ""}${r.error ? ` · <span class="down">${esc(r.error)}</span>` : ""}${r.summary ? `<div class="why">${esc(r.summary)}</div>` : ""}</div>`).join("")
@@ -864,6 +1405,95 @@ function journalHtml(j, name) {
     ${j.plan ? item("plan", j.plan) : ""}
     ${j.theses.map(t => item("thesis " + (t.symbol || ""), t)).join("")}
     ${j.lessons.map(l => item("lesson", l)).join("")}</details>`;
+}
+
+// ── One agent's own view ──
+function levelsLine(t) {
+  const stops = (t.levels || []).filter(l => l.kind === "stop"), targets = (t.levels || []).filter(l => l.kind === "target");
+  const lv = l => `<span title="${esc(l.note || "")}">${price(l.price)}</span>`;
+  if (!stops.length)  // a wallet from before stops were dated
+    return `stop ${price(t.stop_loss)}${t.initial_stop != null && t.initial_stop !== t.stop_loss ? " (first " + price(t.initial_stop) + ")" : ""} · target ${price(t.take_profit)}`;
+  const hidden = (t.stop_moves || 0) + 1 - stops.length;
+  const path = stops.map((l, i) => (i ? lv(l) + ` <span class="note">(${esc(when(l.from))})</span>` : (stops.length > 1 || hidden > 0 ? "first " : "") + lv(l)) +
+    (i === 0 && hidden > 0 ? ` → … ${fmt(hidden, 0)} more …` : "")).join(" → ");
+  const tgt = targets.length ? targets.map(lv).join(" → ") : price(t.take_profit);
+  return `stop: ${path}${t.stop_moves ? ` <span class="tag">moved ${fmt(t.stop_moves, 0)}×</span>` : ""} · target: ${tgt}`;
+}
+
+function drillTrades(dr) {
+  if (!dr.trades.length) return '<div class="empty">No trades yet.</div>';
+  const head = dr.trades_total > dr.trades.length
+    ? `<div class="note" style="margin:0 0 6px">Showing the newest ${fmt(dr.trades.length, 0)} of ${fmt(dr.trades_total, 0)} trades; the CSV has them all.</div>` : "";
+  return head + '<div class="feed" data-scroll="drill-trades">' + dr.trades.map(t => {
+    const res = t.status === "closed"
+      ? `<span class="${cls(t.realised_pnl)}">${signed(t.realised_pnl)}</span>${t.r_multiple != null ? ` <span class="${cls(t.r_multiple)}">(${signed(t.r_multiple)}R)</span>` : t.pct_of_size != null ? ` <span class="note">(${signed(t.pct_of_size)}% of size)</span>` : ""} <span class="tag">${esc(t.close_reason)}</span> at ${price(t.exit_price)}`
+      : '<span class="tag" style="color:#4ea1ff">open</span>';
+    return `<div class="trade"><div class="top"><b>${esc(String(t.side).toUpperCase())} ${esc(t.symbol)}</b>
+      <span class="note" style="margin:0">${fmt(t.notional)} @ ${price(t.entry_price)} · ${lev(t.leverage)}${t.fees ? " · fees " + fmt(t.fees) : ""}</span>
+      <span style="margin-left:auto">${res}</span></div>
+      <div class="note" style="margin:2px 0 0">${when(t.opened_at)}${t.closed_at ? " → " + when(t.closed_at) : ""} · held ${dur(t.held_minutes)}</div>
+      <div class="levels">${levelsLine(t)}</div>
+      ${t.reasoning ? `<div class="why">${esc(t.reasoning)}</div>` : ""}
+      ${t.status === "closed" && t.close_note ? `<div class="why"><span class="tag">exit note</span> ${esc(t.close_note)}</div>` : ""}</div>`;
+  }).join("") + "</div>";
+}
+
+function drillNumbers(s) {
+  const r = (label, value) => `<tr><td>${label}</td><td>${value}</td></tr>`;
+  const R = v => v == null ? "–" : signed(v) + "R";
+  return `<table><tbody>
+    ${r("Closed trades", fmt(s.trades, 0) + (s.trades ? ` · ${fmt(s.wins, 0)} won · ${fmt(s.losses, 0)} lost` : ""))}
+    ${r("Win rate", s.win_rate_pct == null ? "–" : fmt(s.win_rate_pct, 0) + "%")}
+    ${r("Profit factor", s.profit_factor == null ? "–" : fmt(s.profit_factor))}
+    ${r("Average win / loss", signed(s.avg_win) + " / " + signed(s.avg_loss))}
+    ${r("Best / worst trade", signed(s.best) + " / " + signed(s.worst))}
+    ${r("Fees paid", money(s.fees_paid))}
+    ${r("Expectancy", s.trades_in_r ? R(s.expectancy_r) + ` over ${fmt(s.trades_in_r, 0)} trade${s.trades_in_r === 1 ? "" : "s"} with a first stop` : "– (no trade with a first stop)")}
+    ${r("Average win / loss in R", R(s.avg_win_r) + " / " + R(s.avg_loss_r))}
+    ${r("Best / worst in R", R(s.best_r) + " / " + R(s.worst_r))}
+    ${r("Longest losing streak", fmt(s.longest_losing_streak ?? 0, 0) + " trades")}
+    ${r("Average time in a trade", s.avg_hold_hours == null ? "–" : fmt(s.avg_hold_hours, 1) + " h")}
+  </tbody></table><div class="note">Measured from the closed trades in its wallet; P&amp;L is net of fees and funding.</div>`;
+}
+
+function drillJournal(notes) {
+  if (!notes || !notes.length) return '<div class="empty">Nothing written yet.</div>';
+  return '<div class="feed" data-scroll="drill-journal">' + notes.map(n =>
+    `<div class="note"><span class="tag">${esc(n.kind)}${n.symbol ? " " + esc(n.symbol) : ""}</span> ${when(n.at)}<div class="why">${esc(n.text)}</div></div>`).join("") + "</div>";
+}
+
+function drillRuns(runs) {
+  if (!runs || !runs.length) return '<div class="empty">Not run yet.</div>';
+  return '<div class="feed" data-scroll="drill-runs">' + runs.map(r => r.skipped
+    ? `<div class="note">${when(r.started_at)} · <span class="warn">skipped: ${esc(r.skipped)}${r.skip_count > 1 ? " (" + fmt(r.skip_count, 0) + " turns)" : ""}</span></div>`
+    : `<div class="note">${when(r.started_at)} · ${r.seconds ?? "…"}s · ${r.tool_calls ?? 0} tools · ${fmt(r.tokens, 0)} tokens${r.cost_usd != null ? " · $" + fmt(r.cost_usd, 3) : ""}${r.answered_by ? " · answered by " + esc(r.answered_by) : ""}
+      ${r.error ? `<div class="down">error: ${esc(r.error)}</div>` : ""}${r.summary ? `<div class="why">${esc(r.summary)}</div>` : ""}</div>`).join("") + "</div>";
+}
+
+function drill(d) {
+  const dr = d.drill, name = dr.agent;
+  const r = d.leaderboard.find(x => x.agent === name) || {};
+  const color = COLORS[Object.keys(d.series).indexOf(name) % COLORS.length];
+  const card = (label, value) => `<div class="panel card w3"><div class="label">${label}</div><div class="value">${value}</div></div>`;
+  const ai = !dr.rule_bot && r.runs;
+  return `<div class="panel w12"><a class="back" href="${esc(agentHref(null))}" data-agent="">← All agents</a>
+      <div class="top" style="display:flex;gap:10px;align-items:baseline;flex-wrap:wrap;margin-top:6px">
+        <span class="swatch" style="background:${color}"></span><b style="font-size:17px">${esc(name)}</b>
+        <span class="tag">${esc(dr.model || "")}</span>${statusTag(r)}${dr.retired ? ' <span class="tag warn">retired</span>' : ""}
+        <span class="note" style="margin:0">${dr.runs_every_minutes ? "runs every " + num(dr.runs_every_minutes) + " min · " : ""}joined ${when(dr.joined_at)}</span></div>
+      ${dr.strategy ? `<div class="why">${esc(dr.strategy)}</div>` : ""}</div>
+    ${card(ai ? "Return after AI cost" : "Return", `<span class="${cls(ai ? r.return_after_ai_cost_pct : r.return_pct)}">${pct(ai ? r.return_after_ai_cost_pct : r.return_pct)}</span>`)}
+    ${card("vs holding BTC since it joined", `<span class="${cls(r.vs_buy_and_hold_pct)}">${pct(r.vs_buy_and_hold_pct)}</span>`)}
+    ${card("Max drawdown", dd(r.max_drawdown_pct))}
+    ${card(dr.rule_bot ? "AI cost" : "AI cost (estimated)", dr.rule_bot ? "free" : r.runs ? money(r.ai_cost_usd) : "–")}
+    <div class="panel w12"><h2>Equity by hour ${exportLink("equity")}</h2>${agentChart(d, name)}</div>
+    <div class="panel w12"><h2>Drawdown from peak</h2>${agentDdChart(d, name)}</div>
+    <div class="panel w6"><h2>Numbers</h2>${drillNumbers(dr.stats)}</div>
+    <div class="panel w6"><h2>Trade results</h2>${dr.results && dr.results.trades ? `<span class="tag">${dr.results.unit === "R" ? "in R" : "in % of size"}</span>` + histo(dr.results, true) + `<div class="note">${resultLine(dr.results)}</div>` + RESULTS_NOTE : '<div class="empty">No closed trades yet.</div>'}</div>
+    ${dr.rule_bot ? "" : `<div class="panel w12"><h2>Head to head, after AI cost</h2>${headToHead(d, name)}</div>`}
+    <div class="panel w12"><h2>Trades ${exportLink("trades")}</h2>${drillTrades(dr)}</div>
+    <div class="panel w6"><h2>Journal</h2>${drillJournal(dr.journal)}</div>
+    <div class="panel w6"><h2>Last runs</h2>${drillRuns(dr.runs)}</div>`;
 }
 
 function pausedNote(p) {
@@ -921,19 +1551,28 @@ function render(d) {
       (d.runner.daily_cap_usd != null ? " of " + money(d.runner.daily_cap_usd) : "") + " (estimated from tokens)" +
       (d.runner.exhausted ? ' · <span class="down">daily budget reached: runs paused until 00:00 UTC</span>' : "")
     : d.runner ? `Claude agents are off (${esc(d.runner.reason)}); rule bots still run` : "";
-  document.getElementById("main").innerHTML = freshNote + `
+  MARKS = [];
+  if (agentView && d.drill) {
+    document.getElementById("main").innerHTML = freshNote + drill(d);
+    return;
+  }
+  const missing = d.drill_missing
+    ? `<div class="panel w12 note warn" style="margin:0">No agent named ${esc(d.drill_missing)} in this arena; showing every agent.</div>` : "";
+  document.getElementById("main").innerHTML = freshNote + missing + `
     <div class="panel card w3"><div class="label">Leader</div><div class="value">${lead ? esc(lead.agent) + ` <span class="${cls(lead.return_pct)}" style="font-size:16px">${pct(lead.return_pct)}</span>` : "–"}</div></div>
     <div class="panel card w3"><div class="label">BTC buy &amp; hold</div><div class="value ${cls(bh.return_pct)}">${pct(bh.return_pct)}</div></div>
     <div class="panel card w3"><div class="label">${d.arena.state === "upcoming" ? "Starts" : "Time left"}</div><div class="value">${d.arena.state === "upcoming" ? when(d.arena.starts_at) : left == null ? "no end" : left > 48 ? fmt(left / 24, 1) + " days" : fmt(left, 1) + " h"}</div></div>
     <div class="panel card w3"><div class="label">Rules</div><div class="note" style="margin-top:6px">stop required: ${R.require_stop ? "yes" : "no"} · risk ≤ ${num(R.max_risk_pct)}% · size ≤ ${num(R.max_position_pct)}% · ≤ ${num(R.max_open)} open · day loss stop ${num(R.max_daily_loss_pct)}%${R.max_total_drawdown_pct != null ? ` · total loss stop ${num(R.max_total_drawdown_pct)}%` : ""} · lev ≤ ${lev(d.arena.max_leverage)} · fee ${num(d.arena.fee_pct_per_side)}%</div></div>
     <div class="panel w12 note" style="margin:0">${spend}${pausedNote(d.paused)}</div>
-    <div class="panel w12"><h2>Equity by hour</h2>${chart(d)}</div>
+    <div class="panel w12"><h2>Equity by hour ${exportLink("equity")}</h2>${chart(d)}</div>
     <div class="panel w12"><h2>Drawdown from peak</h2>${ddChart(d)}</div>
     <div class="panel w12"><h2>Leaderboard</h2>${board(d)}</div>
+    <div class="panel w12"><h2>Head to head, after AI cost</h2>${headToHead(d)}</div>
     <div class="panel w12"><h2>Open positions</h2>${openPositions(d)}</div>
+    <div class="panel w12"><h2>Trade results</h2>${resultsPanel(d)}</div>
     <div class="panel w6"><h2>P&amp;L by day</h2>${pnlTable(d.daily_pnl, "Day (UTC)", dayLabel, "day")}</div>
     <div class="panel w6"><h2>P&amp;L by hour, last 24</h2>${pnlTable(d.hourly_pnl, "Hour (" + zoneLabel() + ")", hourLabel, "hour")}</div>
-    <div class="panel w8"><h2>Trades</h2>${trades(d)}</div>
+    <div class="panel w8"><h2>Trades ${exportLink("trades")}</h2>${trades(d)}</div>
     <div class="panel w4"><h2>Agents</h2><div class="feed" data-scroll="agents">${agents(d)}</div></div>`;
 }
 
@@ -955,17 +1594,20 @@ function restoreView(v) {
   window.scrollTo(0, v.y);
 }
 
-// The page's own address carries the arena and how many trades to show,
-// so a reload or a bookmark comes back to the same view.
+// The page's own address carries the arena, how many trades to show and the
+// agent whose view is open, so a reload or a bookmark comes back to it.
 function query() {
   const q = new URLSearchParams();
   if (chosen) q.set("a", chosen);
   if (tradesWanted !== TRADES_DEFAULT) q.set("trades", tradesWanted);
+  if (agentView) q.set("agent", agentView);
   const s = q.toString();
   return s ? "?" + s : "";
 }
 
-let shownKey = null, drawn = false, failingSince = null, lastData = null;
+let shownKey = null, drawn = false, failingSince = null, lastData = null, shownView = null;
+// Which view a drawing is of: scroll positions are kept only within one.
+const viewOf = d => (d.arena ? d.arena.name : "") + "|" + (agentView && d.drill ? d.drill.agent : "");
 
 // Everything but as_of (the server's clock, new on every request): when
 // that is all that changed, the page keeps what is on screen.
@@ -1018,10 +1660,12 @@ async function load() {
   try {
     const key = dataKey(d);
     if (key !== shownKey) {
-      const view = drawn ? saveView() : null;
+      const same = viewOf(d) === shownView;
+      const view = drawn && same ? saveView() : null;
       render(d);
       if (view) restoreView(view);
-      shownKey = key; lastData = d;
+      else if (drawn && !same) window.scrollTo(0, 0);
+      shownKey = key; lastData = d; shownView = viewOf(d);
     } else {
       stamp(d);
     }
@@ -1059,11 +1703,38 @@ tzPick.addEventListener("change", e => {
   if (lastData) { const view = saveView(); render(lastData); restoreView(view); }
 });
 document.getElementById("pick").addEventListener("change", e => {
-  chosen = e.target.value; tradesWanted = TRADES_DEFAULT;
+  chosen = e.target.value; tradesWanted = TRADES_DEFAULT; agentView = null;
   history.replaceState(null, "", location.pathname + query()); load();
+});
+// Opening an agent's view (or going back) is a step in the browser's
+// history, so Back returns to where the visitor was.
+function openAgent(name) {
+  agentView = name || null; markPicked = null;
+  if (history.pushState) history.pushState(null, "", location.pathname + query());
+  else history.replaceState(null, "", location.pathname + query());
+  load();
+}
+if (window.addEventListener) window.addEventListener("popstate", () => {
+  const q = new URLSearchParams(location.search);
+  agentView = q.get("agent") || null;
+  if (q.get("a")) chosen = q.get("a");
+  load();
+});
+document.addEventListener("mouseover", e => {
+  const mk = e.target && e.target.closest ? e.target.closest("[data-mk]") : null;
+  if (mk) showMark(Number(mk.dataset.mk));
 });
 document.addEventListener("click", e => {
   if (e.target.closest("[data-retry]")) { load(); return; }
+  const mk = e.target.closest("[data-mk]");
+  if (mk) { showMark(Number(mk.dataset.mk)); return; }
+  const who = e.target.closest("[data-agent]");
+  if (who) {
+    if (e.ctrlKey || e.metaKey || e.shiftKey || e.button === 1) return;  // a new tab: the browser's
+    if (e.preventDefault) e.preventDefault();
+    openAgent(who.dataset.agent);
+    return;
+  }
   const more = e.target.closest("[data-more]");
   if (!more) return;
   tradesWanted = Math.min(TRADES_MAX, tradesWanted + Number(more.dataset.more));
