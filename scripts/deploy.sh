@@ -12,9 +12,21 @@
 #   IMAGE        image the service runs                (default tradingview-mcp:local)
 #   BRANCH       branch to deploy                      (default: the checkout's)
 #   WAIT         seconds to wait for "healthy"         (default 120)
+#   DATA_DIR     host folder with the server's data    (default: the folder the
+#                running container has mounted at DATA_MOUNT, /data by default)
+#   BACKUP_DIR   folder of the nightly backups         (default: backups/tradingview-mcp
+#                beside DATA_DIR); pre-deploy copies go in its pre-deploy/ folder
+#   KEEP_BACKUPS pre-deploy copies kept                (default 5)
+#
+# Before building, the data folder is copied (SQLite's backup API, checked)
+# to BACKUP_DIR/pre-deploy/<date>, so a deploy that goes wrong between two
+# nightly backups loses nothing. If that copy fails, nothing is deployed.
 #
 # Before switching, the running image is tagged <name>:previous, so
 # "rollback" (or the automatic one) restarts exactly what ran before.
+# After a healthy deploy, this project's other images are removed: those
+# labelled app=tradingview-mcp or named <name>, other than :local and
+# :previous. Other projects' images and the build cache are never touched.
 set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -23,6 +35,9 @@ SERVICE="${SERVICE:-tradingview-mcp}"
 IMAGE="${IMAGE:-tradingview-mcp:local}"
 PREVIOUS="${IMAGE%%:*}:previous"
 WAIT="${WAIT:-120}"
+DATA_MOUNT="${DATA_MOUNT:-/data}"
+KEEP_BACKUPS="${KEEP_BACKUPS:-5}"
+LABEL="app=tradingview-mcp"
 
 say() { printf '[deploy] %s\n' "$*"; }
 
@@ -54,7 +69,69 @@ rollback() {
   if wait_healthy; then say "rolled back to the previous image: healthy"; else say "rolled back, but it is $(health)"; exit 1; fi
 }
 
+# The host folder behind the container's data mount, or DATA_DIR if set.
+data_dir() {
+  if [ -n "${DATA_DIR:-}" ]; then echo "$DATA_DIR"; return; fi
+  local id; id="$(container 2>/dev/null || true)"
+  [ -n "$id" ] || return 0
+  docker inspect -f "{{range .Mounts}}{{if eq .Destination \"$DATA_MOUNT\"}}{{.Source}}{{end}}{{end}}" "$id" 2>/dev/null || true
+}
+
+backup_data() {
+  local data dest
+  data="$(data_dir)"
+  if [ -z "$data" ] || [ ! -d "$data" ]; then
+    say "no data folder found (set DATA_DIR): no pre-deploy backup"
+    return 0
+  fi
+  if [ -z "$(find "$data" -type f -print -quit)" ]; then
+    say "data folder $data is empty: nothing to back up"
+    return 0
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    say "python3 is not installed here: no pre-deploy backup"
+    return 0
+  fi
+  dest="${BACKUP_DIR:-$(dirname "$data")/backups/tradingview-mcp}/pre-deploy"
+  # Its own folder, so the nightly job's --keep never counts these copies
+  # and these never push out a nightly one.
+  if ! python3 "$APP_DIR/scripts/backup_data.py" "$data" "$dest" --keep "$KEEP_BACKUPS" >/dev/null; then
+    say "pre-deploy backup of $data failed: nothing was deployed"
+    exit 1
+  fi
+  say "data backed up to $dest (newest $KEEP_BACKUPS kept)"
+}
+
+# This project's images other than :local and :previous. Each is removed
+# without force: one a container still uses, or one tagged in another
+# repository too, is refused by docker and stays.
+cleanup_images() {
+  local keep
+  keep="$(docker image inspect -f '{{.Id}}' "$IMAGE" "$PREVIOUS" 2>/dev/null || true)"
+  {
+    docker image ls -q --no-trunc --filter "label=$LABEL"
+    docker image ls -q --no-trunc "${IMAGE%%:*}"
+    # Untagged builds from before the label existed, known by this
+    # project's entrypoint.
+    docker image ls -q --no-trunc --filter dangling=true | while read -r id; do
+      if [ "$(docker image inspect -f '{{json .Config.Entrypoint}}' "$id" 2>/dev/null)" = '["tradingview-mcp"]' ]; then
+        echo "$id"
+      fi
+    done
+  } | sort -u | {
+    removed=0   # a subshell of its own: nothing leaks out
+    while read -r id; do
+      [ -n "$id" ] || continue
+      if printf '%s\n' "$keep" | grep -qxF "$id"; then continue; fi
+      if docker image rm "$id" >/dev/null 2>&1; then removed=$((removed + 1)); fi
+    done
+    say "removed $removed old image(s) of this project"
+  }
+}
+
 if [ "${1:-}" = rollback ]; then rollback; exit 0; fi
+
+backup_data
 
 cd "$APP_DIR"
 BRANCH="${BRANCH:-$(git rev-parse --abbrev-ref HEAD)}"
@@ -70,11 +147,12 @@ if docker image inspect "$IMAGE" >/dev/null 2>&1; then
 fi
 
 say "building"
-docker build -q -t "$IMAGE" . >/dev/null
+docker build -q --build-arg GIT_SHA="$after" -t "$IMAGE" . >/dev/null
 restart
 if wait_healthy; then
   say "healthy on $after"
   (cd "$COMPOSE_DIR" && docker compose logs --since 2m "$SERVICE" 2>&1 | grep -E "Traceback|ERROR" | head -5) || true
+  cleanup_images || say "old images were not cleaned up this time"
 else
   say "new version is $(health); putting the previous one back"
   rollback

@@ -12,14 +12,23 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl \
 
 WORKDIR /app
 
-# Copy everything (needed for editable install)
-COPY . .
+# Dependencies first, in a layer of their own: it is rebuilt only when
+# pyproject.toml changes, so a code change does not reinstall every package
+# and leave another few hundred MB of image layers on the server.
+COPY pyproject.toml ./
+RUN uv pip install --system -r pyproject.toml
 
-# Install the package and its dependencies into the system Python
-RUN uv pip install --system .
+# Then the code (needed for coinlist data files etc.), and the package itself
+# without touching the dependencies installed above.
+COPY . .
+RUN uv pip install --system --no-deps .
 
 # ---- Stage 2: Runtime ----
 FROM python:3.11-slim
+
+# deploy.sh finds this project's old images by this label when it cleans up,
+# and never touches an image without it.
+LABEL app=tradingview-mcp
 
 WORKDIR /app
 
@@ -44,6 +53,13 @@ EXPOSE 8000
 # Health check
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')" || exit 1
+
+# The commit this image was built from, so the server can say which code is
+# live. deploy.sh passes it; a plain "docker build" says "unknown". Last, so
+# a new commit changes no layer above.
+ARG GIT_SHA=unknown
+ENV TRADINGVIEW_MCP_BUILD_SHA=$GIT_SHA
+LABEL org.opencontainers.image.revision=$GIT_SHA
 
 # Run the MCP server over streamable-http (ideal for Docker/remote deployments)
 ENTRYPOINT ["tradingview-mcp"]
