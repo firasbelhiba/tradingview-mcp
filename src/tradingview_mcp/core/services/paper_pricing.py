@@ -74,27 +74,37 @@ def mark_price(symbol: str, market: str) -> Tuple[float, str]:
     Futures use Binance's own mark price — the number the exchange liquidates
     against — rather than the last trade, so a simulated liquidation triggers
     on the same input a real one would.
+
+    Never a price from minutes ago (``stale_ok=False``): while Binance is
+    paused or out of reach this raises ``BinanceUnavailable``, which callers
+    report as a failure to retry, not as an unknown symbol.
     """
     sym = normalise_symbol(symbol)
+    unreachable: Optional[Exception] = None
     if market == "futures":
         try:
-            price = _f((bn.get_premium_index(sym) or {}).get("markPrice"))
+            price = _f((bn.get_premium_index(sym, stale_ok=False) or {}).get("markPrice"))
             if price:
                 return price, "Binance futures mark price"
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            if getattr(exc, "transient", False):
+                unreachable = exc
     for mkt, label in (("futures", "Binance futures last close"),
                        ("spot", "Binance spot last close")):
         if market == "spot" and mkt == "futures":
             continue  # a spot order should not be priced off the perp
         try:
-            candles = bn.get_klines(sym, "1m", 2, mkt)
+            candles = bn.get_klines(sym, "1m", 2, mkt, stale_ok=False)
             if candles:
                 price = candles[-1].get("close")
                 if price:
                     return float(price), label
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            if getattr(exc, "transient", False):
+                unreachable = exc
             continue
+    if unreachable is not None:
+        raise unreachable
     raise PriceUnavailable(
         f"No live price for {sym} on {market}. Check the symbol lists on "
         "Binance (spot or perpetual)."

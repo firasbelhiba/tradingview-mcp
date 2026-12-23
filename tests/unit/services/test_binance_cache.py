@@ -6,7 +6,10 @@ What matters:
     used go first;
   * history pages are never cached, and settle ticks share one cache key;
   * a 429 or 418 pauses every call for as long as Binance asked, serving
-    stale answers meanwhile, and is never retried into a ban.
+    stale answers meanwhile, and is never retried into a ban, even by a call
+    that was already waiting to retry;
+  * a price to fill a paper trade at is never an old one: the weight pause
+    does not hold it back, and while Binance refuses it fails, to be retried.
 """
 import json
 import time
@@ -15,6 +18,7 @@ import urllib.error
 import pytest
 
 from tradingview_mcp.core.services import binance_service as bn
+from tradingview_mcp.core.services import paper_pricing as px
 
 
 @pytest.fixture(autouse=True)
@@ -32,6 +36,8 @@ def _clean(monkeypatch):
         bn._cache.clear()
         bn._blocked_until = 0.0
         bn._block_reason = ""
+        bn._soft_until = 0.0
+        bn._soft_reason = ""
         bn._last_weight.clear()
 
     reset()
@@ -293,3 +299,154 @@ def test_ordinary_weight_does_not_pause(monkeypatch):
         lambda req, timeout=None: _Resp({"ok": 1}, {"X-MBX-USED-WEIGHT-1M": "40"}))
     bn._fetch("/fapi/v1/test")
     assert bn.blocked_for() == 0
+
+
+def test_a_weight_pause_never_shortens_a_refusal(monkeypatch):
+    calls = []
+    monkeypatch.setattr(bn.urllib.request, "urlopen",
+                        lambda req, timeout=None: calls.append(1) or _Resp({"ok": 1}))
+    bn._block(50, "used weight 2200 of 2400 this minute", hard=False)
+    bn._block(10, "HTTP 429")
+    with pytest.raises(bn.BinanceUnavailable) as err:
+        bn._fetch("/fapi/v1/depth", {"symbol": "BTCUSDT"}, stale_ok=False)
+    assert "HTTP 429" in str(err.value)
+    assert calls == [], "a refusal holds back every call, fresh or not"
+
+
+def test_a_call_waiting_to_retry_does_not_go_out_once_another_was_refused(monkeypatch):
+    sent = []
+
+    def times_out(req, timeout=None):
+        sent.append(bn.blocked_for() > 0)
+        raise urllib.error.URLError("timed out")
+
+    def sleep_while_another_call_gets_a_429(seconds):
+        bn._block(60, "HTTP 429")
+
+    monkeypatch.setattr(bn.urllib.request, "urlopen", times_out)
+    monkeypatch.setattr(bn.time, "sleep", sleep_while_another_call_gets_a_429)
+    with pytest.raises(bn.BinanceUnavailable) as err:
+        bn._fetch("/fapi/v1/premiumIndex", {"symbol": "BTCUSDT"})
+    assert sent == [False], "the retries never go out after the 429"
+    assert "resume in" in str(err.value)
+
+
+def test_a_retry_that_finds_a_pause_serves_the_stale_answer(monkeypatch):
+    key = ("binance", bn._BASE, "/fapi/v1/test", "")
+    bn._cache_put(key, {"stale": True})
+    ts, value = bn._cache[key]
+    bn._cache[key] = (ts - 300, value)
+    sent = []
+
+    def times_out(req, timeout=None):
+        sent.append(1)
+        raise urllib.error.URLError("timed out")
+
+    monkeypatch.setattr(bn.urllib.request, "urlopen", times_out)
+    monkeypatch.setattr(bn.time, "sleep", lambda s: bn._block(60, "HTTP 418"))
+    assert bn._fetch("/fapi/v1/test") == {"stale": True}
+    assert sent == [1]
+
+
+def test_refusals_of_the_request_itself_are_not_worth_retrying(monkeypatch):
+    monkeypatch.setattr(bn.urllib.request, "urlopen",
+                        lambda req, timeout=None: (_ for _ in ()).throw(_http_error(400)))
+    with pytest.raises(bn.BinanceUnavailable) as err:
+        bn._fetch("/fapi/v1/premiumIndex", {"symbol": "NOPEUSDT"})
+    assert err.value.transient is False
+
+    monkeypatch.setattr(bn.urllib.request, "urlopen",
+                        lambda req, timeout=None: (_ for _ in ()).throw(_http_error(502)))
+    with pytest.raises(bn.BinanceUnavailable) as err:
+        bn._fetch("/fapi/v1/premiumIndex", {"symbol": "BTCUSDT"})
+    assert err.value.transient is True
+
+
+# ── A price to fill at is never an old one ────────────────────────────────────
+
+_MARK_KEY = ("binance", bn._BASE, "/fapi/v1/premiumIndex", "symbol=BTCUSDT")
+
+
+def _stale_mark(price="50000", age_s=1200):
+    """BTC's mark price as read ``age_s`` ago: past the fresh window, still
+    inside the stale one."""
+    with bn._cache_lock:
+        bn._cache[_MARK_KEY] = (time.time() - age_s,
+                                {"symbol": "BTCUSDT", "markPrice": price})
+
+
+def test_the_weight_pause_never_fills_a_trade_at_an_old_price(monkeypatch):
+    calls = []
+
+    def binance(req, timeout=None):
+        url = req.full_url
+        calls.append(url)
+        if "premiumIndex" in url:
+            return _Resp({"symbol": "BTCUSDT", "markPrice": "51000"},
+                         {"X-MBX-USED-WEIGHT-1M": "2205"})
+        # A heavy history page brings the minute's weight near the limit.
+        # Binance has refused nothing.
+        return _Resp([_kline(0)] * 1500, {"X-MBX-USED-WEIGHT-1M": "2200"})
+
+    monkeypatch.setattr(bn.urllib.request, "urlopen", binance)
+    _stale_mark("50000")
+    bn.get_klines("ETHUSDT", "1h", 1500, end_ms=1_700_000_000_000)
+    assert bn.blocked_for() > 0, "the weight pause is on"
+
+    price, source = px.mark_price("BTC", "futures")
+    assert price == 51000.0, "the price now, not the one cached 20 minutes ago"
+    assert source == "Binance futures mark price"
+    assert sum("premiumIndex" in u for u in calls) == 1
+
+
+def test_the_weight_pause_still_answers_scans_from_the_cache(monkeypatch):
+    calls = []
+    monkeypatch.setattr(bn.urllib.request, "urlopen",
+                        lambda req, timeout=None: calls.append(1) or _Resp({"x": 1}))
+    _stale_mark("50000")
+    bn._block(30, "used weight 2200 of 2400 this minute", hard=False)
+    assert bn.get_premium_index("BTCUSDT")["markPrice"] == "50000"
+    assert calls == [], "funding for a scan may be minutes old: nothing is sent"
+    assert bn.cache_stats()["refused"] is False
+
+
+def test_while_binance_refuses_a_fill_price_fails_instead_of_going_stale(monkeypatch):
+    calls = []
+    monkeypatch.setattr(bn.urllib.request, "urlopen",
+                        lambda req, timeout=None: calls.append(1) or _Resp({}))
+    _stale_mark("50000")
+    bn._block(45, "HTTP 429")
+    with pytest.raises(bn.BinanceUnavailable) as err:
+        px.mark_price("BTC", "futures")
+    assert err.value.transient, "a failure to retry, not an unknown symbol"
+    assert "resume in" in str(err.value)
+    assert calls == [], "nothing goes out while Binance refuses"
+    assert bn.cache_stats()["refused"] is True
+
+
+def test_an_unknown_symbol_is_still_reported_as_one(monkeypatch):
+    monkeypatch.setattr(bn.urllib.request, "urlopen",
+                        lambda req, timeout=None: (_ for _ in ()).throw(_http_error(400)))
+    with pytest.raises(px.PriceUnavailable):
+        px.mark_price("NOPE", "futures")
+
+
+def test_opening_a_trade_while_binance_refuses_says_to_try_again(monkeypatch, tmp_path):
+    from tradingview_mcp.core.services import paper_store as store
+    from tradingview_mcp.core.services import paper_trading_service as svc
+
+    monkeypatch.setenv("TRADINGVIEW_MCP_PAPER_DB", str(tmp_path / "paper.sqlite3"))
+    monkeypatch.setattr(bn.urllib.request, "urlopen",
+                        lambda req, timeout=None: _Resp({}))
+    store._initialised.clear()
+    try:
+        svc.reset_wallet(10000.0)
+        _stale_mark("50000")
+        bn._block(45, "HTTP 429")
+        out = svc.open_trade("BTC", "long", 100.0)
+        assert store.list_positions(store.OPEN) == [], "nothing was filled"
+    finally:
+        store._initialised.clear()
+    assert out["error"]["code"] == "UPSTREAM_ERROR"
+    assert out["error"]["retryable"] is True
+    assert "resume in" in out["error"]["message"]
