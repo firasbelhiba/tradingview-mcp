@@ -503,13 +503,24 @@ def final_report(record: Dict[str, Any]) -> str:
                 if (r.get("joined_late_hours") or 0) >= 1 else "")
         lines.append(f"{place} {r['agent']} {r['return_pct']:+.2f}%{after} · "
                      f"{r['trades']} trades · max drawdown {r['max_drawdown_pct']:.1f}%{late}")
+    ranked = [r for r in rows if r.get("rank")]
     if hold is not None:
         lines.append(f"BTC buy & hold {hold:+.2f}%")
-        # Each agent against BTC over its own window (a late joiner's is shorter).
-        net = [r for r in rows if r.get("vs_buy_and_hold_after_ai_cost_pct",
-                                         r["return_pct"] - hold) > 0]
-        lines.append(f"{len(net)} of {len(rows)} beat holding BTC after AI cost."
-                     if net else "Nobody beat holding BTC after AI cost.")
+        # Each ranked agent against BTC over its own window (a late joiner's
+        # is shorter). One that never ran or traded beat nothing: it sat out.
+        net = [r for r in ranked if r.get("vs_buy_and_hold_after_ai_cost_pct",
+                                           r["return_pct"] - hold) > 0]
+        if not ranked:
+            lines.append("No agent ran or traded, so none is compared with BTC.")
+        else:
+            lines.append(f"{len(net)} of {len(ranked)} ranked agents beat holding "
+                         "BTC after AI cost." if net
+                         else "Nobody beat holding BTC after AI cost.")
+    idle = len(rows) - len(ranked)
+    if idle == 1:
+        lines.append("1 Claude agent never ran or traded and is not ranked.")
+    elif idle:
+        lines.append(f"{idle} Claude agents never ran or traded and are not ranked.")
     winner = next((r for r in rows if r.get("rank") == 1), None)
     edge = winner and ((winner.get("edge_after_ai_cost") or winner.get("edge") or {})
                        .get("read"))

@@ -328,7 +328,38 @@ def test_the_closing_report_names_the_winner_after_ai_cost(monkeypatch):
     assert "1. net" in text and "2. rich" in text
     assert "– never" in text, "an agent that never ran is listed without a rank"
     assert "Winner after AI cost: net," in text
-    assert "2 of 3 beat holding BTC after AI cost." in text
+    assert "2 of 2 ranked agents beat holding BTC after AI cost." in text
+    assert "1 Claude agent never ran or traded and is not ranked." in text
+
+
+def test_the_closing_report_does_not_count_idle_agents_as_beating_btc(monkeypatch):
+    # BTC falls 10%: two Claude agents that never ran sit at 0%, which is
+    # not beating BTC, it is sitting out.
+    _runner(monkeypatch, on=False)
+    arena = _arena(starting_balance=10_000)
+    a, b = _agent(name="cl1"), _agent(name="cl2")
+    free = _agent(name="free", model="rule:rsi-dip", strategy=None)
+    now = store.now_ms()
+    store.record_equity(arena["id"], 0, now, 9_000, price=90)
+    for agent in (a, b):
+        store.record_equity(arena["id"], agent["id"], now, 10_000)
+    store.record_equity(arena["id"], free["id"], now, 9_500)
+    text = service.final_report(store.get_arena("war"))
+    assert "1 of 1 ranked agents beat holding BTC after AI cost." in text
+    assert "3 of 3" not in text
+    assert "2 Claude agents never ran or traded and are not ranked." in text
+
+
+def test_the_closing_report_with_nobody_ranked_compares_nobody(monkeypatch):
+    _runner(monkeypatch, on=False)
+    arena = _arena(starting_balance=10_000)
+    bot = _agent()
+    now = store.now_ms()
+    store.record_equity(arena["id"], 0, now, 9_000, price=90)
+    store.record_equity(arena["id"], bot["id"], now, 10_000)
+    text = service.final_report(store.get_arena("war"))
+    assert "No agent ran or traded, so none is compared with BTC." in text
+    assert "beat holding BTC" not in text
 
 
 # ── What each agent is doing ──────────────────────────────────────────────────
