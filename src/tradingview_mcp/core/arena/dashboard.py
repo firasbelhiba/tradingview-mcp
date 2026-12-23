@@ -479,6 +479,8 @@ def data(arena_name: Optional[str] = None, trades: Any = None) -> Dict[str, Any]
                    "arena": store.get_setting(f"paused-arena-{chosen['id']}") == "1"},
         "arena": board.get("arena"),
         "leaderboard": board.get("leaderboard", []),
+        # How the standings rank, when they say (rank by return otherwise).
+        "ranking": board.get("ranking"),
         "benchmarks": board.get("benchmarks"),
         "reliability": board.get("reliability"),
         "runner": _runner_state(),
@@ -751,10 +753,13 @@ function statusTag(r) {
 
 const dd = v => v ? "-" + fmt(v) + "%" : "0%";
 
+// An agent without a rank (a Claude agent that has not run yet) shows "–".
+const place = r => r.rank == null ? "–" : Number(r.rank) + ".";
+
 function board(d) {
   const color = name => COLORS[Object.keys(d.series).indexOf(name) % COLORS.length];
   const rows = d.leaderboard.map(r => `<tr>
-    <td class="agent">${Number(r.rank)}. <span class="swatch" style="background:${color(r.agent)}"></span><b>${esc(r.agent)}</b>${statusTag(r)}
+    <td class="agent">${place(r)} <span class="swatch" style="background:${color(r.agent)}"></span><b>${esc(r.agent)}</b>${statusTag(r)}
       <div class="note" style="margin:2px 0 0 0">${esc(r.model || "")}${r.edge && r.edge.p_beats_buy_and_hold != null ? ` · beats BTC in ${fmt(r.edge.p_beats_buy_and_hold * 100, 0)}% of resamples: ${esc(r.edge.read)}` : ""}</div>
       ${r.joined_late_hours > 0 ? `<div class="note" style="margin:2px 0 0 0">joined ${fmt(r.joined_late_hours, 1)} h after the start; compared with BTC from then</div>` : ""}</td>
     <td data-label="Return" class="${cls(r.return_pct)}">${pct(r.return_pct)}</td>
@@ -775,7 +780,9 @@ function board(d) {
       <td data-label="Equity">${fmt(bh.equity)}</td><td data-label="Max DD">${dd(bh.max_drawdown_pct)}</td><td colspan="8"></td></tr>
     <tr class="bench"><td class="agent">Do nothing</td><td data-label="Return">0.00%</td><td data-label="vs hold BTC">–</td>
       <td data-label="Equity">${fmt(d.starting_balance)}</td><td colspan="9"></td></tr>
-    </tbody></table></div>${d.reliability ? `<div class="note">⚠ ${esc(d.reliability)}</div>` : ""}`;
+    </tbody></table></div><div class="note">${d.ranking
+      ? "Ranked by return after AI cost (rule bots cost nothing); Claude agents that have not run yet are not ranked."
+      : "Ranked by return."}</div>${d.reliability ? `<div class="note">⚠ ${esc(d.reliability)}</div>` : ""}`;
 }
 
 function pnlTable(byAgent, label, keyFmt, key) {
@@ -896,7 +903,8 @@ function render(d) {
   const stale = document.getElementById("stale");
   stale.hidden = !f.stale; stale.title = (f.reasons || []).join("; ");
   stamp(d);
-  const lead = d.leaderboard[0], bh = (d.benchmarks || {}).buy_and_hold || {};
+  // The leader is whoever is ranked first; nobody until someone is ranked.
+  const lead = d.leaderboard.find(r => r.rank === 1), bh = (d.benchmarks || {}).buy_and_hold || {};
   const end = d.arena.ends_at ? new Date(d.arena.ends_at) : null;
   const left = end ? Math.max(0, (end - new Date(d.as_of)) / 3.6e6) : null;
   const R = d.arena.rules || {};

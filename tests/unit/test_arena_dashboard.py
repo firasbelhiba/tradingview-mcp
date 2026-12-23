@@ -660,12 +660,37 @@ def test_standings_without_the_new_fields_still_work(monkeypatch):
             for key in ("status", "joined_late_hours"):
                 row.pop(key, None)
         out.pop("heartbeats", None)
+        out.pop("ranking", None)
         return out
     monkeypatch.setattr(service, "standings", as_before)
     d = dashboard.data("war")
     json.dumps(d, allow_nan=False)
     assert [r["agent"] for r in d["leaderboard"]] == ["alpha", "beta"]
     assert 'r.status || (r.retired ? "retired" : "")' in dashboard.page()
+    assert d["ranking"] is None
+
+
+def _unranked(monkeypatch, ranks):
+    """Standings as the arena-core package sends them: an agent that has not
+    run yet has rank None, and the result says how it ranks."""
+    real = service.standings
+
+    def standings(name):
+        out = real(name)
+        for row, rank in zip(out["leaderboard"], ranks):
+            row.update(rank=rank, status="never run" if rank is None else "running")
+        out["ranking"] = "Ranked by return after AI cost (rule bots cost nothing)."
+        return out
+    monkeypatch.setattr(service, "standings", standings)
+
+
+def test_the_ranking_rule_reaches_the_page(monkeypatch):
+    _war()
+    _unranked(monkeypatch, [None, None])
+    d = dashboard.data("war")
+    assert d["ranking"].startswith("Ranked by return after AI cost")
+    assert [r["rank"] for r in d["leaderboard"]] == [None, None]
+
 
 
 # ── The page itself, run in node against real data ───────────────────────────
@@ -846,6 +871,43 @@ def test_after_a_failed_first_load_the_next_good_one_draws(tmp_path, monkeypatch
                                              {"status": 200, "body": d}])
     assert "could not load" in failed["main"]
     assert "Leaderboard" in good["main"] and good["banner"] is None
+
+
+# ── Unranked agents on the board ──────────────────────────────────────────────
+
+def _leader_card(html):
+    m = re.search(r'Leader</div><div class="value">(.*?)</div></div>', html, re.S)
+    return re.sub(r"<[^>]+>", "", m.group(1)).strip()
+
+
+@needs_node
+def test_agents_that_have_not_run_show_no_rank_and_no_leader(tmp_path, monkeypatch):
+    _busy_war(monkeypatch)
+    _unranked(monkeypatch, [None, None])
+    [first, _] = _run_page(tmp_path, [{"status": 200, "body": dashboard.data("war")}])
+    html = first["main"]
+    assert "0." not in re.findall(r'<td class="agent">(\S+) ', html)
+    assert re.findall(r'<td class="agent">(\S+) <span class="swatch"', html) == ["–", "–"]
+    assert _leader_card(html) == "–", "nobody leads before anyone is ranked"
+    assert "Ranked by return after AI cost" in html and "not ranked" in html
+
+
+@needs_node
+def test_the_leader_card_names_the_agent_ranked_first(tmp_path, monkeypatch):
+    _busy_war(monkeypatch)
+    _unranked(monkeypatch, [None, 1])  # alpha listed first but not ranked
+    [first, _] = _run_page(tmp_path, [{"status": 200, "body": dashboard.data("war")}])
+    assert _leader_card(first["main"]).startswith("beta")
+    assert re.findall(r'<td class="agent">(\S+) <span class="swatch"', first["main"]) == ["–", "1."]
+
+
+@needs_node
+def test_without_a_ranking_rule_the_board_says_it_ranks_by_return(tmp_path, monkeypatch):
+    _busy_war(monkeypatch)
+    d = {**dashboard.data("war"), "ranking": None}  # standings from before the rule
+    d["leaderboard"] = [{**r, "rank": i} for i, r in enumerate(d["leaderboard"], 1)]
+    [first, _] = _run_page(tmp_path, [{"status": 200, "body": d}])
+    assert "Ranked by return." in first["main"] and _leader_card(first["main"]).startswith("alpha")
 
 
 @needs_node
