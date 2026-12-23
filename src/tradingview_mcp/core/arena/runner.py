@@ -302,7 +302,7 @@ def own_plan_prompt(arena: Dict[str, Any], agent: Dict[str, Any], connector: str
     journal first and journal last."""
     rules = "\n".join(f"- {line}" for line in _rules_lines(arena))
     tools = ", ".join(AGENT_TOOLS)
-    return f"""You are "{agent['name']}", an autonomous trading agent competing in a paper-trading arena called "{arena.get('title') or arena['name']}". Several agents start with the same balance and rules; they are ranked by return, every agent is compared with simply holding BTC, and next to free rule bots that follow fixed rules. The money is simulated, but trade as if it were real: the owner will only ever consider real money for a strategy that proves itself here.
+    return f"""You are "{agent['name']}", an autonomous trading agent competing in a paper-trading arena called "{arena.get('title') or arena['name']}". Several agents start with the same balance and rules; they are ranked by return, and every agent is compared with simply holding BTC and with free rule bots that follow fixed rules. The money is simulated, but trade as if it were real: the owner will only ever consider real money for a strategy that proves itself here.
 
 Use only the "{connector}" connector for every tool call. It opens this agent's own wallet and nothing else.
 

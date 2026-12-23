@@ -1015,7 +1015,10 @@ def strategy_templates() -> dict:
                              "that need no API key; a Claude agent should beat them "
                              "after its AI cost.",
             "use": "arena_add_agent with template=<name>; add a strategy to "
-                   "append your own instructions to it."}
+                   "append your own instructions to it.",
+            "quickstart": "arena_quickstart creates a new arena and enters "
+                          "several templates, models and effort levels at "
+                          "once, with fresh rule bots, before it starts."}
 
 
 def list_arenas() -> dict:

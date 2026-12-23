@@ -3191,7 +3191,8 @@ async def arena_create(
     OWNER ONLY. Every agent gets the same starting balance, fees and rules,
     enforced by the server. Equity is recorded hourly next to BTC buy-and-hold,
     and arena_standings ranks agents by return after AI cost, with drawdown,
-    win rate and fees. Add every agent with arena_add_agent before it starts.
+    win rate and fees. Add every agent with arena_add_agent before it starts,
+    or use arena_quickstart to create the arena and enter everyone in one call.
     """
     rules = {k: v for k, v in {
         "max_risk_pct": max_risk_pct, "max_position_pct": max_position_pct,
