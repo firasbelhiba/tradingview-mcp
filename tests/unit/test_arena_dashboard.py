@@ -445,3 +445,67 @@ async def test_the_data_route_passes_the_trades_count():
     key = store.dashboard_key()
     out = (await _get(f"/arena/{key}/data?a=war&trades=1")).json()
     assert len(out["trades"]) == 1 and out["trades_total"] == 2
+
+
+# ── Charts: drawdown, and long arenas ─────────────────────────────────────────
+
+def test_drawdown_is_the_fall_from_the_running_peak():
+    pts = [[1, 10_100.0], [2, 9_999.0], [3, 10_200.0], [4, 9_180.0]]
+    assert dashboard.drawdown(pts, 10_000.0) == [[1, 0.0], [2, -1.0], [3, 0.0], [4, -10.0]]
+    assert dashboard.drawdown([[1, 9_000.0]], 10_000.0) == [[1, -10.0]], "peak starts at the balance"
+
+
+def test_short_series_are_sent_whole():
+    h = 3_600_000
+    assert dashboard.chart_step_ms(0, 500 * h) == h
+    pts = [[i * h, float(i)] for i in range(500)]
+    assert dashboard.thin(pts, h) is pts
+
+
+def test_a_year_of_hours_is_thinned_to_about_600_points_keeping_the_extremes():
+    h = 3_600_000
+    n = 8_761
+    step = dashboard.chart_step_ms(0, (n - 1) * h)
+    assert step % h == 0 and step > h
+    pts = [[i * h, 10_000.0 + (i % 50)] for i in range(n)]
+    pts[4_321][1] = 5_000.0  # one deep hour in the middle
+    thinned = dashboard.thin(pts, step)
+    assert len(thinned) <= dashboard.MAX_POINTS + 2
+    assert thinned[0] == pts[0] and thinned[-1] == pts[-1]
+    dd = dashboard.thin(dashboard.drawdown(pts, 10_000.0), step, deepest=True)
+    assert len(dd) <= dashboard.MAX_POINTS + 2
+    assert min(v for _, v in dd) == min(v for _, v in dashboard.drawdown(pts, 10_000.0))
+
+
+def test_a_long_arena_sends_thinned_aligned_series_and_drawdowns():
+    service.create_arena("war", starting_balance=10_000, days=None)
+    service.add_agent("war", "alpha", "trend")
+    arena = store.get_arena("war")
+    alpha = store.agent_by_name(arena["id"], "alpha")
+    h = 3_600_000
+    first = (store.now_ms() // h - 1999) * h
+    rows = []
+    for i in range(2000):
+        rows.append((arena["id"], alpha["id"], first + i * h, first + i * h,
+                     9_000.0 if i == 1234 else 10_000.0 + i))
+        rows.append((arena["id"], 0, first + i * h, first + i * h, 10_000.0 - i))
+    with store._connect() as conn:  # one transaction: 4,000 rows
+        conn.executemany("INSERT INTO equity (arena_id, agent_id, hour_ms, at_ms, equity) "
+                         "VALUES (?, ?, ?, ?, ?)", rows)
+    d = dashboard.data("war")
+    json.dumps(d, allow_nan=False)
+    assert d["chart_step_hours"] == 4
+    assert len(d["series"]["alpha"]) <= dashboard.MAX_POINTS + 2
+    assert len(d["benchmark_series"]) <= dashboard.MAX_POINTS + 2
+    assert d["series"]["alpha"][-1] == [first + 1999 * h, 11_999.0]
+    assert min(v for _, v in d["drawdown_series"]["alpha"]) == pytest.approx(
+        (9_000 / 11_233 - 1) * 100, abs=0.01), "the one deep hour survives thinning"
+    assert d["benchmark_drawdown"][-1][1] == pytest.approx((8_001 / 10_000 - 1) * 100, abs=0.01)
+    assert d["daily_pnl"]["alpha"], "the P&L tables still use every hour"
+
+
+def test_the_chart_finds_its_range_with_a_loop_not_a_spread():
+    page = dashboard.page()
+    assert "Math.min(..." not in page and "Math.max(..." not in page
+    assert "function extent" in page and "function ddChart" in page
+    assert "Drawdown from peak" in page

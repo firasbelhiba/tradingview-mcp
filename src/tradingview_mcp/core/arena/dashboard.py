@@ -261,6 +261,55 @@ def trade_row(agent: str, p: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+# ── Chart series ──────────────────────────────────────────────────────────────
+
+# Points per line on the charts. A year-long arena has 8,760 hours per agent:
+# sent whole, that is a heavy payload every minute and more points than the
+# chart has pixels. Longer series are thinned to one point per window.
+MAX_POINTS = 600
+_HOUR_MS = 3_600_000
+
+
+def chart_step_ms(first_ms: Optional[int], last_ms: Optional[int]) -> int:
+    """The window for thinning: one hour, or as many hours as keep every
+    line under MAX_POINTS. The same for every line, so they stay aligned."""
+    if first_ms is None or last_ms is None:
+        return _HOUR_MS
+    hours = (last_ms - first_ms) // _HOUR_MS + 1
+    return _HOUR_MS * max(1, -(-hours // (MAX_POINTS - 2)))
+
+
+def thin(points: List[List[float]], step_ms: int, deepest: bool = False) -> List[List[float]]:
+    """At most one point per ``step_ms`` window, plus the first and the last.
+
+    Equity keeps each window's last value (its close). A drawdown keeps the
+    window's deepest value, so thinning never hides how far a line fell."""
+    if step_ms <= _HOUR_MS or len(points) <= 2:
+        return points
+    out = [points[0]]
+    window = None
+    for p in points[1:-1]:
+        w = p[0] - p[0] % step_ms
+        if w != window:
+            out.append(p)
+            window = w
+        elif not deepest or p[1] < out[-1][1]:
+            out[-1] = p
+    out.append(points[-1])
+    return out
+
+
+def drawdown(points: List[List[float]], start: float) -> List[List[float]]:
+    """Each hour's fall from the running peak, in % (0 or negative). The
+    peak starts at the starting balance, as in the leaderboard's max DD."""
+    peak = start
+    out = []
+    for t, v in points:
+        peak = max(peak, v)
+        out.append([t, round((v / peak - 1) * 100, 2) if peak > 0 else 0.0])
+    return out
+
+
 def _runner_state() -> Dict[str, Any]:
     from tradingview_mcp.core.arena import runner
 
@@ -343,10 +392,15 @@ def data(arena_name: Optional[str] = None, trades: Any = None) -> Dict[str, Any]
              "error": r.get("error")}
             for r in store.list_runs(agent["id"], 5)
         ]
+    bench = store.equity_series(chosen["id"], 0)
+    bench_points = [[r["hour_ms"], round(r["equity"], 2)] for r in bench]
+    hours = [p[0] for pts in [*series.values(), bench_points] for p in pts[:1] + pts[-1:]]
+    step = chart_step_ms(min(hours, default=None), max(hours, default=None))
+    dd = {name: thin(drawdown(pts, start), step, deepest=True) for name, pts in series.items()}
+    series = {name: thin(pts, step) for name, pts in series.items()}
     feed = sorted((trade_row(name, p) for name, rows in positions.items() for p in rows),
                   key=lambda t: (t["opened_ms"], t["position_id"]), reverse=True)
     limit = trades_limit(trades)
-    bench = store.equity_series(chosen["id"], 0)
     bench_name = f"{str(chosen.get('benchmark') or 'BTC').replace('USDT', '')} buy & hold"
     last_at[bench_name] = max((r["at_ms"] for r in bench), default=None)
     since[bench_name] = chosen["starts_ms"]
@@ -362,7 +416,10 @@ def data(arena_name: Optional[str] = None, trades: Any = None) -> Dict[str, Any]
         "hours_recorded": board.get("hours_recorded"),
         "starting_balance": start,
         "series": series,
-        "benchmark_series": [[r["hour_ms"], round(r["equity"], 2)] for r in bench],
+        "benchmark_series": thin(bench_points, step),
+        "drawdown_series": dd,
+        "benchmark_drawdown": thin(drawdown(bench_points, start), step, deepest=True),
+        "chart_step_hours": step // _HOUR_MS,
         "daily_pnl": daily,
         "hourly_pnl": hourly,
         "trades": feed[:limit],
@@ -485,6 +542,7 @@ function dur(minutes) {
   const m = Math.floor(minutes % 60), h = Math.floor(minutes / 60) % 24, days = Math.floor(minutes / 1440);
   return days ? days + " d " + h + " h" : h ? h + " h " + m + " min" : m + " min";
 }
+const axisTime = t => new Date(t).toLocaleString(undefined, {month: "short", day: "numeric", hour: "2-digit"});
 // "2 h 10 min": the time between two instants (ISO strings or epoch ms).
 function ago(later, earlier) {
   const m = Math.max(0, Math.floor((new Date(later) - new Date(earlier)) / 60000));
@@ -493,15 +551,20 @@ function ago(later, earlier) {
   return h < 48 ? h + " h" + (m % 60 ? " " + (m % 60) + " min" : "") : (h / 24).toFixed(1) + " days";
 }
 
-function chart(d) {
-  const W = 900, H = 320, P = {l: 64, r: 16, t: 12, b: 28};
-  const lines = Object.entries(d.series).map(([name, pts], i) =>
-    ({name, pts, color: COLORS[i % COLORS.length]}));
-  const all = lines.flatMap(l => l.pts).concat(d.benchmark_series);
-  if (!all.length) return '<div class="empty">No hours recorded yet. The first point appears within a few minutes of the start.</div>';
-  const xs = all.map(p => p[0]), ys = all.map(p => p[1]).concat([d.starting_balance]);
-  let x0 = Math.min(...xs), x1 = Math.max(...xs); if (x0 === x1) { x0 -= 3.6e6; x1 += 3.6e6; }
-  let y0 = Math.min(...ys), y1 = Math.max(...ys); const pad = (y1 - y0) * .08 || y1 * .01;
+// Smallest and largest of one coordinate over many point lists. A loop on
+// purpose: spreading 100k+ values into Math.min overflows the call stack.
+function extent(lists, k) {
+  let lo = Infinity, hi = -Infinity;
+  for (const pts of lists) for (const p of pts) { const v = p[k]; if (v < lo) lo = v; if (v > hi) hi = v; }
+  return [lo, hi];
+}
+
+function lineChart(o) {
+  const W = 900, H = o.height, P = {l: 64, r: 16, t: 12, b: 28};
+  const [x0, x1] = o.x;
+  const lists = o.lines.map(l => l.pts).concat([o.dashed, [[x0, o.baseline]]]);
+  let [y0, y1] = extent(lists, 1);
+  const pad = (y1 - y0) * .08 || Math.abs(y1) * .01 || 1;
   y0 -= pad; y1 += pad;
   const X = t => P.l + (t - x0) / (x1 - x0) * (W - P.l - P.r);
   const Y = v => P.t + (1 - (v - y0) / (y1 - y0)) * (H - P.t - P.b);
@@ -510,22 +573,66 @@ function chart(d) {
   for (let i = 0; i <= 4; i++) {
     const v = y0 + (y1 - y0) * i / 4, y = Y(v);
     g += `<line x1="${P.l}" x2="${W - P.r}" y1="${y}" y2="${y}" stroke="#1e2633"/>` +
-         `<text x="${P.l - 8}" y="${y + 4}" text-anchor="end">${fmt(v, 0)}</text>`;
+         `<text x="${P.l - 8}" y="${y + 4}" text-anchor="end">${o.yFmt(v)}</text>`;
   }
   for (let i = 0; i <= 4; i++) {
     const t = x0 + (x1 - x0) * i / 4;
-    g += `<text x="${X(t)}" y="${H - 8}" text-anchor="${i === 0 ? "start" : i === 4 ? "end" : "middle"}">${new Date(t).toLocaleString(undefined, {month: "short", day: "numeric", hour: "2-digit"})}</text>`;
+    g += `<text x="${X(t)}" y="${H - 8}" text-anchor="${i === 0 ? "start" : i === 4 ? "end" : "middle"}">${esc(axisTime(t))}</text>`;
   }
-  g += `<line x1="${P.l}" x2="${W - P.r}" y1="${Y(d.starting_balance)}" y2="${Y(d.starting_balance)}" stroke="#8a94a7" stroke-dasharray="2 4"/>`;
-  if (d.benchmark_series.length > 1)
-    g += `<path d="${path(d.benchmark_series)}" fill="none" stroke="#e6e9ef" stroke-width="1.5" stroke-dasharray="6 5" opacity=".7"/>`;
-  for (const l of lines) {
-    if (l.pts.length > 1) g += `<path d="${path(l.pts)}" fill="none" stroke="${l.color}" stroke-width="2.2"/>`;
+  g += `<line x1="${P.l}" x2="${W - P.r}" y1="${Y(o.baseline)}" y2="${Y(o.baseline)}" stroke="#8a94a7" stroke-dasharray="2 4"/>`;
+  if (o.dashed.length > 1)
+    g += `<path d="${path(o.dashed)}" fill="none" stroke="#e6e9ef" stroke-width="1.5" stroke-dasharray="6 5" opacity=".7"/>`;
+  for (const l of o.lines) {
+    if (l.pts.length > 1) g += `<path d="${path(l.pts)}" fill="none" stroke="${l.color}" stroke-width="${o.stroke}"/>`;
     for (const p of l.pts.slice(-1)) g += `<circle cx="${X(p[0])}" cy="${Y(p[1])}" r="3.5" fill="${l.color}"/>`;
   }
-  const legend = lines.map(l => `<span style="margin-right:14px"><span class="swatch" style="background:${l.color}"></span>${esc(l.name)}</span>`).join("") +
+  return `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="${esc(o.label)}">${g}</svg>`;
+}
+
+function xRange(d) {
+  let [x0, x1] = extent(Object.values(d.series).concat([d.benchmark_series]), 0);
+  if (x0 === Infinity) return null;
+  if (x0 === x1) { x0 -= 3.6e6; x1 += 3.6e6; }
+  return [x0, x1];
+}
+
+function linesOf(d, byAgent) {
+  const names = Object.keys(d.series);
+  return Object.entries(byAgent || {}).map(([name, pts]) =>
+    ({name, pts, color: COLORS[names.indexOf(name) % COLORS.length]}));
+}
+
+const swatch = (color, text) => `<span style="margin-right:14px"><span class="swatch" style="background:${color}"></span>${text}</span>`;
+
+function thinNote(d) {
+  return d.chart_step_hours > 1
+    ? `<div class="note">Long arena: one point per ${d.chart_step_hours} h on the charts (equity shows each window's last value, drawdown its deepest).</div>` : "";
+}
+
+function chart(d) {
+  const x = xRange(d);
+  if (!x) return '<div class="empty">No hours recorded yet. The first point appears within a few minutes of the start.</div>';
+  const lines = linesOf(d, d.series);
+  const svg = lineChart({lines, dashed: d.benchmark_series, x, baseline: d.starting_balance,
+                         yFmt: v => fmt(v, 0), height: 320, stroke: 2.2, label: "Equity by hour"});
+  const legend = lines.map(l => swatch(l.color, esc(l.name))).join("") +
     '<span style="margin-right:14px;color:#8a94a7">– – BTC buy &amp; hold</span><span style="color:#8a94a7">··· start</span>';
-  return `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Equity by hour">${g}</svg><div class="note">${legend}</div>`;
+  return svg + `<div class="note">${legend}</div>` + thinNote(d);
+}
+
+function ddChart(d) {
+  const x = xRange(d);
+  if (!x) return '<div class="empty">Nothing recorded yet.</div>';
+  const lines = linesOf(d, d.drawdown_series);
+  const bench = d.benchmark_drawdown || [];
+  const svg = lineChart({lines, dashed: bench, x, baseline: 0, yFmt: v => fmt(v, 1) + "%",
+                         height: 200, stroke: 1.8, label: "Drawdown from peak by hour"});
+  const now = pts => pts.length ? pts[pts.length - 1][1] : null;
+  const worst = pts => pts.length ? extent([pts], 1)[0] : null;
+  const read = pts => pts.length ? ` now ${fmt(now(pts), 1)}% · worst ${fmt(worst(pts), 1)}%` : " (nothing recorded)";
+  const legend = lines.map(l => swatch(l.color, esc(l.name) + read(l.pts))).join("") +
+    `<span style="color:#8a94a7">– – BTC buy &amp; hold${read(bench)}</span>`;
+  return svg + `<div class="note">${legend}</div><div class="note">How far each line is below its own highest value so far, in %. 0 means at a new high.</div>`;
 }
 
 function board(d) {
@@ -666,6 +773,7 @@ function render(d) {
     <div class="panel card w3"><div class="label">Rules</div><div class="note" style="margin-top:6px">stop required: ${R.require_stop ? "yes" : "no"} · risk ≤ ${R.max_risk_pct}% · size ≤ ${R.max_position_pct}% · ≤ ${R.max_open} open · day loss stop ${R.max_daily_loss_pct}% · lev ≤ ${d.arena.max_leverage}x · fee ${d.arena.fee_pct_per_side}%</div></div>
     <div class="panel w12 note" style="margin:0">${d.runner ? (d.runner.on ? `Claude agents on · AI spend today $${fmt(d.runner.spent_today_usd)}${d.runner.daily_cap_usd != null ? " of $" + fmt(d.runner.daily_cap_usd) : ""}${d.runner.exhausted ? ' · <span class="down">daily budget reached: runs paused until 00:00 UTC</span>' : ""}` : `Claude agents are off (${esc(d.runner.reason)}); rule bots still run`) : ""}${pausedNote(d.paused)}</div>
     <div class="panel w12"><h2>Equity by hour</h2>${chart(d)}</div>
+    <div class="panel w12"><h2>Drawdown from peak</h2>${ddChart(d)}</div>
     <div class="panel w12"><h2>Leaderboard</h2>${board(d)}</div>
     <div class="panel w12"><h2>Open positions</h2>${openPositions(d)}</div>
     <div class="panel w6"><h2>P&amp;L by day</h2>${pnlTable(d.daily_pnl, "Day (UTC)", p => new Date(p).toLocaleDateString(undefined, {month: "short", day: "numeric", timeZone: "UTC"}))}</div>
