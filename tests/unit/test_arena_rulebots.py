@@ -151,8 +151,53 @@ def test_backtest_validates_and_explains(monkeypatch):
     from tradingview_mcp.core.services import binance_service as bn
 
     closes = [100 - i * 0.05 + math.sin(i / 3) for i in range(1500)]
-    monkeypatch.setattr(bn, "fetch_candles", lambda s, tf, n: (_dated(closes[:n]), "test"))
+    monkeypatch.setattr(bn, "fetch_history", lambda s, tf, n: (_dated(closes[:n]), "test"))
     out = rulebots.backtest("btc", 60)
     assert out["symbol"] == "BTCUSDT" and len(out["results"]) == 3
-    assert all("read" in r for r in out["results"])
+    assert all("read" in r and "edge" in r for r in out["results"])
+    assert all("r_multiples" not in r for r in out["results"])
     assert "error" in rulebots.backtest("btc", 60, "rule:nope")
+
+
+def test_a_basket_pools_trades_into_one_edge_read_per_bot(monkeypatch):
+    from tradingview_mcp.core.services import binance_service as bn
+
+    seen = []
+
+    def hist(sym, tf, n):
+        seen.append(sym)
+        if sym == "XRPUSDT":
+            raise bn.BinanceUnavailable("gone")
+        closes = [100 - i * 0.05 + math.sin(i / 3 + len(sym)) for i in range(2000)]
+        return _dated(closes[:n]), "test"
+
+    monkeypatch.setattr(bn, "fetch_history", hist)
+    out = rulebots.backtest("basket", 60)
+    assert out["symbols"] == rulebots.BASKET
+    assert {"BTCUSDT", "ETHUSDT", "XRPUSDT"} <= set(seen)
+    assert any("XRPUSDT" in n for n in out["notes"])
+    rows = {r["bot"]: r for r in out["summary"]}
+    assert set(rows) == set(rulebots.BOTS)
+    per = out["per_coin"]
+    for name, row in rows.items():
+        assert row["coins"] == 4
+        assert row["trades"] == sum(r["trades"] for rs in per.values() for r in rs if r["bot"] == name)
+        assert "edge" in row
+    assert rulebots.backtest("btc, eth ,btc", 30)["symbols"] == ["BTCUSDT", "ETHUSDT"]
+
+
+def test_r_stats_and_the_edge_read():
+    assert rulebots.r_stats([]) == {"avg_r": None, "t_stat": None}
+    st = rulebots.r_stats([1.0, -1.0] * 20 + [2.0] * 10)
+    assert st["avg_r"] == 0.4 and st["t_stat"] > 0
+    assert "too few" in rulebots.edge_read(10, 1.0, 5.0)
+    assert "unlikely to be luck" in rulebots.edge_read(40, 0.5, 2.5)
+    assert "loses reliably" in rulebots.edge_read(40, -0.5, -2.5)
+    assert "no clear edge" in rulebots.edge_read(40, 0.1, 0.8)
+
+
+def test_each_trade_is_measured_in_risk_units():
+    closes = [50 + i * 0.25 for i in range(300)]
+    crash = {"open": 20.0, "high": 20.5, "low": 19.5, "close": 20.0, "date": "crash"}
+    r = rulebots.simulate("rule:ema-trend", _dated(closes) + [crash])
+    assert r["r_multiples"][-1] < -1, "a gap through the stop loses more than 1R"

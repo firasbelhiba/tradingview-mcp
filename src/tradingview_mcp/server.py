@@ -3107,8 +3107,8 @@ async def economic_calendar(
 
 @mcp.tool(annotations=ToolAnnotations(title="Rule Bot Backtest", readOnlyHint=True, destructiveHint=False, openWorldHint=True))
 async def rule_bot_backtest(
-    symbol: Annotated[str, Field(description="Coin or pair, e.g. BTC")] = "BTC",
-    days: Annotated[int, Field(description="Days to replay, 7-365 (1h bots reach about 50)")] = 90,
+    symbol: Annotated[str, Field(description="Coin or pair (BTC), a comma list (BTC,ETH,SOL) or 'basket' (BTC ETH SOL BNB XRP)")] = "BTC",
+    days: Annotated[int, Field(description="Days to replay, 7-730 (1h bots reach about 365)")] = 90,
     bot: Annotated[Optional[str], Field(description="One rule bot (rule:ema-trend, rule:rsi-dip, rule:breakout); omit for all")] = None,
 ) -> dict:
     """Replay the arena's free rule bots on past candles.
@@ -3116,7 +3116,9 @@ async def rule_bot_backtest(
     The same decisions as the live bots, bar by bar: decided on a close,
     filled at the next open, stops at the stop or the gap, 1% risk, fees.
     Return, drawdown, trades, win rate and time in the market, against
-    holding the coin over the same window. One past sample, not a forecast.
+    holding the coin over the same window, plus the average trade in R and
+    its t-statistic. Several coins pool their trades into one edge read per
+    bot (30 trades minimum). One past sample, not a forecast.
     """
     try:
         from tradingview_mcp.core.arena import rulebots

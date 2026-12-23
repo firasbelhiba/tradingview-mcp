@@ -26,6 +26,10 @@ def _isolated(tmp_path, monkeypatch):
                 "TRADINGVIEW_MCP_WATCH_MINUTES"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("TRADINGVIEW_MCP_DATA_DIR", str(tmp_path))
+    # The morning summary has its own tests; left live here, it adds a
+    # message to every check made after 08:00 Paris.
+    from tradingview_mcp.core import daily_summary
+    monkeypatch.setattr(daily_summary, "maybe_queue", lambda *a, **k: False)
     store._initialised.clear()
     alert_store._initialised.clear()
     notify._initialised.clear()

@@ -250,7 +250,7 @@ def spot_symbols() -> List[str]:
 
 
 def get_klines(symbol: str, timeframe: str = "4h", limit: int = 500,
-               market: str = "futures") -> List[dict]:
+               market: str = "futures", end_ms: Optional[int] = None) -> List[dict]:
     """Native OHLC candles for ``symbol``.
 
     Returns oldest-first dicts shaped like the rest of the package's candles
@@ -269,11 +269,11 @@ def get_klines(symbol: str, timeframe: str = "4h", limit: int = 500,
     base, path = (
         (_SPOT_BASE, "/api/v3/klines") if market == "spot" else (_BASE, "/fapi/v1/klines")
     )
-    raw = _fetch(
-        path,
-        {"symbol": symbol, "interval": interval, "limit": max(2, min(limit, _MAX_KLINES))},
-        base=base,
-    )
+    params: Dict[str, Any] = {"symbol": symbol, "interval": interval,
+                              "limit": max(2, min(limit, _MAX_KLINES))}
+    if end_ms is not None:
+        params["endTime"] = int(end_ms)
+    raw = _fetch(path, params, base=base)
     if not isinstance(raw, list):
         raise BinanceUnavailable(f"unexpected klines payload for {symbol}")
 
@@ -337,6 +337,30 @@ def fetch_candles(symbol: str, timeframe: str = "4h",
         f"{symbol} is not listed on Binance futures or spot"
         + (f" ({last})" if last else "")
     )
+
+
+def fetch_history(symbol: str, timeframe: str, bars: int,
+                  max_bars: int = 20_000) -> Tuple[List[dict], str]:
+    """More candles than one request allows: pages back in time.
+
+    Same books and order as ``fetch_candles`` (oldest first, the last bar
+    still forming). Stops early when the coin's listing is reached, so the
+    result can be shorter than asked.
+    """
+    bars = max(2, min(int(bars), max_bars))
+    candles, label = fetch_candles(symbol, timeframe, min(bars, _MAX_KLINES))
+    market = "spot" if "spot" in label else "futures"
+    while len(candles) < bars and candles:
+        oldest = candles[0].get("open_ms")
+        if oldest is None:
+            break
+        page = get_klines(symbol, timeframe, min(bars - len(candles), _MAX_KLINES),
+                          market, end_ms=int(oldest) - 1)
+        page = [dict(c, complete=True) for c in page if c.get("open_ms", oldest) < oldest]
+        if not page:
+            break
+        candles = page + candles
+    return candles, label
 
 
 # ── Raw reads ─────────────────────────────────────────────────────────────────

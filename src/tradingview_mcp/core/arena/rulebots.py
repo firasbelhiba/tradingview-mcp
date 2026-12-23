@@ -209,7 +209,8 @@ def simulate(name: str, candles: List[Dict[str, float]], starting: float = 10_00
         cash += value - value * fee
         pnl = (price - pos["entry"]) * pos["qty"] - pos["fees"] - value * fee
         trades.append({"entry_date": pos["date"], "exit_date": candles[i].get("date"),
-                       "entry": pos["entry"], "exit": price, "pnl": pnl, "why": why})
+                       "entry": pos["entry"], "exit": price, "pnl": pnl,
+                       "r": pnl / pos["risk"] if pos["risk"] > 0 else 0.0, "why": why})
         pos = None
 
     for i in range(warmup, len(candles)):
@@ -225,7 +226,7 @@ def simulate(name: str, candles: List[Dict[str, float]], starting: float = 10_00
                     cost = qty * entry
                     cash -= cost + cost * fee
                     pos = {"qty": qty, "entry": entry, "stop": stop, "fees": cost * fee,
-                           "date": bar.get("date")}
+                           "risk": qty * (entry - stop), "date": bar.get("date")}
             elif pending["action"] == "exit" and pos is not None:
                 close_at(bar["open"], i, pending["reason"])
             pending = None
@@ -250,6 +251,7 @@ def simulate(name: str, candles: List[Dict[str, float]], starting: float = 10_00
     bars = len(candles) - warmup
     first, last = candles[warmup]["open"], candles[-1]["close"]
     ts = stats.trade_stats([{"realised_pnl": t["pnl"], "fees_paid": 0.0} for t in trades])
+    rs = [t["r"] for t in trades]
     return {
         "bot": name,
         "from": candles[warmup].get("date"), "to": candles[-1].get("date"),
@@ -261,51 +263,152 @@ def simulate(name: str, candles: List[Dict[str, float]], starting: float = 10_00
         "win_rate_pct": ts.get("win_rate_pct"),
         "profit_factor": ts.get("profit_factor"),
         "time_in_market_pct": round(in_market / bars * 100, 1) if bars else 0.0,
+        **r_stats(rs),
+        "r_multiples": [round(r, 3) for r in rs],
         "last_trades": [{k: (round(v, 2) if isinstance(v, float) else v) for k, v in t.items()}
                         for t in trades[-5:]],
     }
 
 
-def backtest(symbol: str = "BTCUSDT", days: int = 90, bot: Optional[str] = None) -> Dict[str, Any]:
-    """Every rule bot (or one) over the last ``days`` on ``symbol``."""
-    from tradingview_mcp.core.errors import ErrorCode, make_error
-    from tradingview_mcp.core.services import binance_service as bn
+MIN_EDGE_TRADES = 30
+BASKET = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT"]
+MAX_DAYS = 730
+_MAX_BARS = {"1h": 9_000, "4h": 4_500}  # about 375 and 750 days
+
+
+def r_stats(rs: List[float]) -> Dict[str, Any]:
+    """Average trade in R (the loss if the stop is hit = -1R) and its
+    t-statistic: how many standard errors the average sits from zero."""
+    n = len(rs)
+    if n == 0:
+        return {"avg_r": None, "t_stat": None}
+    mean = sum(rs) / n
+    if n < 2:
+        return {"avg_r": round(mean, 3), "t_stat": None}
+    var = sum((r - mean) ** 2 for r in rs) / (n - 1)
+    t = mean / (var ** 0.5 / n ** 0.5) if var > 0 else None
+    return {"avg_r": round(mean, 3), "t_stat": round(t, 2) if t is not None else None}
+
+
+def edge_read(n: int, avg_r: Optional[float], t: Optional[float]) -> str:
+    if n < MIN_EDGE_TRADES:
+        return (f"{n} trade(s): too few to tell an edge from luck "
+                f"(needs {MIN_EDGE_TRADES}; test more coins or more days)")
+    if t is None or avg_r is None:
+        return "no spread in the results to measure"
+    if t >= 2:
+        return (f"average trade {avg_r:+.2f}R over {n} trades, t={t:.1f}: unlikely to be "
+                "luck alone in this sample, though one period and these coins only")
+    if t <= -2:
+        return f"average trade {avg_r:+.2f}R over {n} trades, t={t:.1f}: loses reliably here"
+    return (f"average trade {avg_r:+.2f}R over {n} trades, t={t:.1f}: "
+            "no clear edge either way (|t| under 2)")
+
+
+def _symbols(symbol: str) -> List[str]:
     from tradingview_mcp.core.services.paper_pricing import normalise_symbol
 
-    sym = normalise_symbol(symbol)
+    raw = (symbol or "BTC").strip()
+    if raw.lower() == "basket":
+        return list(BASKET)
+    out: List[str] = []
+    for part in raw.replace(";", ",").split(","):
+        if part.strip():
+            sym = normalise_symbol(part.strip())
+            if sym not in out:
+                out.append(sym)
+    return out[:10]
+
+
+def _read(r: Dict[str, Any]) -> str:
+    if r["buy_and_hold_pct"] < -10 and r["return_pct"] > r["buy_and_hold_pct"]:
+        return ("beat holding mostly by being out of a falling market "
+                f"({r['time_in_market_pct']}% of the time in); not proof of an edge")
+    if r["return_pct"] > max(0.0, r["buy_and_hold_pct"]):
+        return "made money and beat holding over this window"
+    return "did not beat holding over this window"
+
+
+def backtest(symbol: str = "BTCUSDT", days: int = 90, bot: Optional[str] = None) -> Dict[str, Any]:
+    """Every rule bot (or one) over the last ``days`` on one coin, a comma
+    list of coins, or ``basket``. Several coins add up to more trades, which
+    is what it takes to separate an edge from luck."""
+    from tradingview_mcp.core.errors import ErrorCode, make_error
+    from tradingview_mcp.core.services import binance_service as bn
+
+    syms = _symbols(symbol)
+    if not syms:
+        return make_error(ErrorCode.INVALID_PARAMETER, "Name a coin, a comma list, or 'basket'.")
     names = [bot] if bot else list(BOTS)
     for n in names:
         if n not in BOTS:
             return make_error(ErrorCode.INVALID_PARAMETER,
                               f"No rule bot {n!r}. Rule bots: {', '.join(BOTS)}.")
-    days = max(7, min(int(days or 90), 365))
-    results, notes, cache = [], [], {}
-    for n in names:
-        tf = BOTS[n]["timeframe"]
-        if tf not in cache:
-            want = min(days * _BARS_PER_DAY[tf] + 210, 1500)
-            cache[tf] = bn.fetch_candles(sym, tf, want)[0][:-1]
-        candles = cache[tf]
-        tested_days = (len(candles) - 210) / _BARS_PER_DAY[tf]
-        if tested_days < days - 1:
-            notes.append(f"{n}: only {tested_days:.0f} days of {tf} bars available")
-        if len(candles) < 260:
-            notes.append(f"{n}: not enough history")
-            continue
-        results.append(simulate(n, candles))
-    results.sort(key=lambda r: -r["return_pct"])
-    for r in results:
-        if r["buy_and_hold_pct"] < -10 and r["return_pct"] > r["buy_and_hold_pct"]:
-            r["read"] = ("beat holding mostly by being out of a falling market "
-                         f"({r['time_in_market_pct']}% of the time in); not proof of an edge")
-        elif r["return_pct"] > max(0.0, r["buy_and_hold_pct"]):
-            r["read"] = "made money and beat holding over this window"
-        else:
-            r["read"] = "did not beat holding over this window"
-    return {
-        "symbol": sym, "days": days, "results": results, "notes": notes or None,
-        "assumptions": "Long only, 1% risk per trade capped at 50% of equity, 0.05% fee "
-                       "per side, fills at the next bar's open, stops at the stop or "
-                       "the gap. No funding, no slippage beyond gaps. The past is one "
-                       "sample: a rule that won here can lose next month.",
-    }
+    days = max(7, min(int(days or 90), MAX_DAYS))
+    per_coin: Dict[str, List[Dict[str, Any]]] = {}
+    notes: List[str] = []
+    for sym in syms:
+        cache: Dict[str, List[Dict[str, float]]] = {}
+        results = []
+        for n in names:
+            tf = BOTS[n]["timeframe"]
+            if tf not in cache:
+                want = min(days * _BARS_PER_DAY[tf] + 210, _MAX_BARS[tf])
+                try:
+                    cache[tf] = bn.fetch_history(sym, tf, want)[0][:-1]
+                except Exception as exc:  # noqa: BLE001 - one coin failing is a note
+                    notes.append(f"{sym}: no {tf} candles ({str(exc)[:120]})")
+                    cache[tf] = []
+            candles = cache[tf]
+            if len(candles) < 260:
+                if candles:
+                    notes.append(f"{sym} {n}: not enough history")
+                continue
+            tested_days = (len(candles) - 210) / _BARS_PER_DAY[tf]
+            if tested_days < days - 1:
+                notes.append(f"{sym} {n}: {tested_days:.0f} days of {tf} bars tested")
+            r = simulate(n, candles)
+            r["read"] = _read(r)
+            results.append(r)
+        results.sort(key=lambda r: -r["return_pct"])
+        per_coin[sym] = results
+
+    out: Dict[str, Any] = {"days": days, "notes": notes or None}
+    if len(syms) == 1:
+        rows = per_coin[syms[0]]
+        for r in rows:
+            r["edge"] = edge_read(r["trades"], r["avg_r"], r["t_stat"])
+            r.pop("r_multiples", None)
+        out.update({"symbol": syms[0], "results": rows})
+    else:
+        summary = []
+        for n in names:
+            rows = [r for rs in per_coin.values() for r in rs if r["bot"] == n]
+            if not rows:
+                continue
+            rs = [x for r in rows for x in r["r_multiples"]]
+            st = r_stats(rs)
+            k = len(rows)
+            summary.append({
+                "bot": n, "coins": k, "trades": len(rs),
+                "win_rate_pct": round(sum(1 for x in rs if x > 0) / len(rs) * 100, 1) if rs else None,
+                **st,
+                "avg_return_pct": round(sum(r["return_pct"] for r in rows) / k, 2),
+                "avg_buy_and_hold_pct": round(sum(r["buy_and_hold_pct"] for r in rows) / k, 2),
+                "worst_drawdown_pct": max(r["max_drawdown_pct"] for r in rows),
+                "beat_holding_on": sum(1 for r in rows if r["return_pct"] > r["buy_and_hold_pct"]),
+                "edge": edge_read(len(rs), st["avg_r"], st["t_stat"]),
+            })
+        summary.sort(key=lambda x: -(x["avg_r"] if x["avg_r"] is not None else -99))
+        compact = {sym: [{k2: r[k2] for k2 in ("bot", "return_pct", "buy_and_hold_pct",
+                                                "max_drawdown_pct", "trades", "win_rate_pct",
+                                                "avg_r", "time_in_market_pct")}
+                         for r in rs] for sym, rs in per_coin.items()}
+        out.update({"symbols": syms, "summary": summary, "per_coin": compact})
+    out["assumptions"] = (
+        "Long only, 1% risk per trade capped at 50% of equity, 0.05% fee per side, "
+        "fills at the next bar's open, stops at the stop or the gap. No funding, no "
+        "slippage beyond gaps. R: a trade that hits its stop is about -1R. The t-statistic "
+        "treats trades as independent, which they are not quite. The past is one sample: "
+        "a rule that won here can lose next month.")
+    return out
