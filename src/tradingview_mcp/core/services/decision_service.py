@@ -450,6 +450,15 @@ def _my_book(symbol: str) -> dict:
     return out
 
 
+def _macro_brief() -> dict:
+    from tradingview_mcp.core.services import calendar_service
+
+    cal = calendar_service.upcoming(48, "High", ["USD"])
+    if cal.get("error"):
+        raise RuntimeError(cal["error"].get("message", "calendar unavailable"))
+    return {"next_high_impact_usd": cal.get("next"), "warning": cal.get("warning")}
+
+
 def trade_context(symbol: str, side: Optional[str] = None) -> dict:
     """Regime on three timeframes, the order book, perp positioning and the
     caller's own exposure on one coin, gathered at once, plus the checks a
@@ -467,6 +476,7 @@ def trade_context(symbol: str, side: Optional[str] = None) -> dict:
         "order_book": lambda: _book_brief(sym),
         "positioning": lambda: _positioning_brief(sym),
         "mine": lambda: _my_book(sym),
+        "macro": lambda: _macro_brief(),
     }
     results: Dict[str, Any] = {}
     unavailable: Dict[str, str] = {}
@@ -494,6 +504,7 @@ def trade_context(symbol: str, side: Optional[str] = None) -> dict:
         "order_book": results.get("order_book"),
         "positioning": results.get("positioning"),
         "your_exposure": results.get("mine"),
+        "macro": results.get("macro"),
     }
     f4 = frames.get("4h") or {}
     if f4.get("atr") and out["price"]:
@@ -544,6 +555,12 @@ def trade_context(symbol: str, side: Optional[str] = None) -> dict:
             check("entry location", not stretched,
                   f"price is at {rng:.0f}% of its 50-bar 1h range"
                   + (": chasing an extended move" if stretched else ""))
+        nxt = (results.get("macro") or {}).get("next_high_impact_usd")
+        if nxt is not None:
+            soon = 0 <= nxt["in_hours"] <= 6
+            check("macro calendar", not soon,
+                  f"{nxt['title']} in {nxt['in_hours']} h"
+                  + (": a release this close can run a tight stop either way" if soon else ""))
         out["checks_for"] = side
         out["checks"] = checks
         out["checks_against"] = sum(1 for c in checks if c["result"] == "against")

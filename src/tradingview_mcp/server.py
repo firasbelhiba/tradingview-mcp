@@ -3086,6 +3086,25 @@ async def trade_context(
         return exception_to_envelope(e, context="trade_context")
 
 
+@mcp.tool(annotations=ToolAnnotations(title="Economic Calendar", readOnlyHint=True, destructiveHint=False, openWorldHint=True))
+async def economic_calendar(
+    hours: Annotated[float, Field(description="How far ahead to look, in hours (the feed covers this week, and next week once published)")] = 72,
+    min_impact: Annotated[str, Field(description="Low, Medium or High")] = "High",
+    countries: Annotated[Optional[List[str]], Field(description="Currency codes, e.g. [\"USD\"] (default), [\"USD\",\"EUR\"], or [\"ALL\"]")] = None,
+) -> dict:
+    """Scheduled macro releases (CPI, PCE, payrolls, FOMC...) coming up.
+
+    US releases regularly move BTC several percent in minutes. Returns each
+    event in UTC with hours until it, forecast and previous, the next one,
+    and a warning when a high-impact one is within 24 hours.
+    """
+    try:
+        from tradingview_mcp.core.services import calendar_service as cal
+        return await asyncio.to_thread(cal.upcoming, hours, min_impact, countries)
+    except Exception as e:
+        return exception_to_envelope(e, context="economic_calendar")
+
+
 @mcp.tool(annotations=ToolAnnotations(title="Rule Bot Backtest", readOnlyHint=True, destructiveHint=False, openWorldHint=True))
 async def rule_bot_backtest(
     symbol: Annotated[str, Field(description="Coin or pair, e.g. BTC")] = "BTC",

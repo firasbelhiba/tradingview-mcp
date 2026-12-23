@@ -227,6 +227,23 @@ def _alerts_block() -> List[str]:
     return lines
 
 
+def _calendar_block() -> List[str]:
+    """Today's high-impact US releases, in the summary's time zone."""
+    from tradingview_mcp.core.services import calendar_service
+
+    cal = calendar_service.upcoming(24, "High", ["USD"])
+    rows = [e for e in (cal.get("events") or []) if e["in_hours"] >= 0]
+    if not rows:
+        return []
+    lines = ["📅 Market-moving releases in the next 24 h:"]
+    for e in rows[:6]:
+        local = datetime.fromisoformat(e["at_utc"]).astimezone(zone())
+        lines.append(f"• {local:%H:%M} {e['title']}"
+                     + (f" (forecast {e['forecast']}, previous {e['previous']})"
+                        if e.get("forecast") else ""))
+    return lines
+
+
 def _arena_blocks() -> List[List[str]]:
     """The owner's arenas: running ones, and any that ended in the last day."""
     from tradingview_mcp.core import spaces
@@ -302,6 +319,13 @@ def build(today: Optional[str] = None, remember: bool = True) -> str:
     alerts = _alerts_block()
     if alerts:
         sections.append(alerts)
+
+    try:
+        calendar = _calendar_block()
+        if calendar:
+            sections.append(calendar)
+    except Exception:  # noqa: BLE001 - the calendar is a nice-to-have
+        pass
 
     try:
         sections.extend(_arena_blocks())

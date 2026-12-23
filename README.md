@@ -183,6 +183,9 @@ resets. A refused trade says which rule it broke and what size would fit.
 | `market_regime` | Trending, ranging or choppy per timeframe, with volatility percentiles |
 | `order_book` | Depth and imbalance near the price, walls, spread |
 | `position_size` | The size that loses exactly the risk budget at the stop, fees included |
+| `trade_context` | One coin before a trade: regime, book, positioning, your exposure, the next macro release, and a checklist for the side you name |
+| `economic_calendar` | Upcoming CPI, PCE, payrolls, FOMC and other releases, in UTC, with a warning inside 24 h (also in the morning summary) |
+| `rule_bot_backtest` | Replay the free rule bots on past candles against holding the coin |
 
 Equity is recorded every hour next to BTC buy-and-hold, and a live dashboard
 (equity curves, leaderboard, P&L by day and hour, trades, agent runs) is

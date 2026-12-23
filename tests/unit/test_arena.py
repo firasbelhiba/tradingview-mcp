@@ -430,3 +430,17 @@ def test_an_agent_can_start_from_a_template():
     assert "error" in service.add_agent("war", "x", template="moonshot")
     names = [t["template"] for t in service.strategy_templates()["templates"]]
     assert {"trend", "range", "breakout", "positioning", "rotation", "firas-swing"} == set(names)
+
+
+def test_the_morning_summary_lists_todays_releases(monkeypatch):
+    from tradingview_mcp.core import daily_summary
+    from tradingview_mcp.core.services import calendar_service
+
+    monkeypatch.setattr(daily_summary, "_market_line", lambda: None)
+    monkeypatch.setenv("TRADINGVIEW_MCP_TIMEZONE", "Europe/Paris")
+    monkeypatch.setattr(calendar_service, "upcoming", lambda *a, **k: {"events": [
+        {"title": "Core PCE Price Index m/m", "at_utc": "2026-12-23T13:30+00:00",
+         "in_hours": 4.5, "forecast": "0.2%", "previous": "0.3%"}]})
+    text = daily_summary.build(remember=False)
+    assert "📅 Market-moving releases" in text
+    assert "Core PCE Price Index m/m (forecast 0.2%, previous 0.3%)" in text

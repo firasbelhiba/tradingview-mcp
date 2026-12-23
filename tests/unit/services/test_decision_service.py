@@ -187,6 +187,7 @@ def test_trade_context_checks_a_long_against_the_market(monkeypatch, tmp_path):
     monkeypatch.setattr(d, "_positioning_brief", lambda s: {
         "crowding": "CROWDED_LONG", "funding_payer": "longs pay shorts",
         "funding_pct_per_day": 0.03})
+    monkeypatch.setattr(d, "_macro_brief", lambda: {"next_high_impact_usd": None})
     out = d.trade_context("btc", "long")
     got = {c["check"]: c["result"] for c in out["checks"]}
     assert got == {"4h trend": "pass", "1d trend": "against", "crowd": "against",
@@ -206,7 +207,21 @@ def test_trade_context_survives_a_dead_feed(monkeypatch, tmp_path):
     def dead(s):
         raise RuntimeError("binance down")
     monkeypatch.setattr(d, "_positioning_brief", dead)
+    monkeypatch.setattr(d, "_macro_brief", dead)
     out = d.trade_context("sol")
     assert "binance down" in out["unavailable"]["positioning"]
     assert "checks" not in out
     assert "error" in d.trade_context("sol", "sideways")
+
+
+def test_trade_context_flags_a_release_in_the_next_hours(monkeypatch, tmp_path):
+    monkeypatch.setenv("TRADINGVIEW_MCP_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(d, "market_regime", lambda s, tfs=None: {"timeframes": []})
+    monkeypatch.setattr(d, "_book_brief", lambda s: {"mid": 1.0})
+    monkeypatch.setattr(d, "_positioning_brief", lambda s: {})
+    monkeypatch.setattr(d, "_macro_brief", lambda: {"next_high_impact_usd": {
+        "title": "CPI m/m", "in_hours": 2.0}, "warning": "CPI soon"})
+    out = d.trade_context("btc", "short")
+    macro = [c for c in out["checks"] if c["check"] == "macro calendar"][0]
+    assert macro["result"] == "against" and "CPI m/m in 2.0 h" in macro["detail"]
+    assert out["macro"]["warning"] == "CPI soon"
