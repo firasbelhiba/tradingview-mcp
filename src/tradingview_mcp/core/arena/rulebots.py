@@ -10,6 +10,7 @@ and goes through the same tools, rules and wallet as any agent.
 
 Each decision function reads closed candles only and returns what to do;
 ``run`` does it. Decisions are pure so they can be tested without a market.
+The scheduler runs each bot just after its timeframe's UTC candle close.
 """
 from __future__ import annotations
 
@@ -129,7 +130,12 @@ def run(agent: Dict[str, Any], arena: Dict[str, Any],
 
         def candles_for(sym: str, tf: str) -> List[Dict[str, float]]:
             return bn.fetch_candles(sym, tf, 300)[0]
-    candles = candles_for(symbol, bot["timeframe"])[:-1]  # closed bars only
+    try:
+        candles = candles_for(symbol, bot["timeframe"])[:-1]  # closed bars only
+    except Exception as exc:  # noqa: BLE001 - a feed outage is the run's error
+        return {"summary": None, "tool_calls": 0,
+                "error": f"no {bot['timeframe']} candles for {symbol}: "
+                         f"{type(exc).__name__}: {str(exc)[:200]}"}
     if len(candles) < 60:
         return {"summary": None, "tool_calls": 0, "error": f"only {len(candles)} closed bars"}
 
