@@ -412,6 +412,15 @@ def test_everything_down_is_an_error_not_an_empty_answer(gamma, monkeypatch):
     assert "search: fed decision" in out["error"]["unavailable_sources"]
 
 
+def test_odds_fall_back_to_the_last_good_ladder_while_gamma_fails(gamma):
+    pm.crypto_odds(now=NOW)
+    gamma.fail["gamma-api"] = urllib.error.URLError("timed out")
+    later = pm.crypto_odds(now=NOW + 400)  # past the 5-minute freshness window
+    assert later["assets"]["BTC"]["expiries"], "the cached ladder stands in"
+    assert later["sources"]["BTC above-strikes"].startswith("stale")
+    assert later["macro"]["fed_next_meeting"]["event"] == "Fed Decision in January?"
+
+
 def test_spot_failure_leaves_the_odds_intact(gamma, monkeypatch):
     monkeypatch.setattr(pm, "_spot", lambda perp: (_ for _ in ()).throw(OSError("geo")))
     out = pm.crypto_odds(now=NOW)

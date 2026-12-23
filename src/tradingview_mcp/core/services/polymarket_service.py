@@ -458,8 +458,8 @@ def _search_events(query: str, active_only: bool, per_type: int,
 
 def _series_events(slugs: Tuple[str, ...], now: float,
                    limit: int = 8) -> Tuple[List[dict], Optional[float]]:
-    # Rounded to the cache window so the key repeats; the exact horizon is
-    # applied to the answer afterwards.
+    # The key leaves the time out, so an older copy can stand in while Gamma
+    # fails; the exact horizon is applied to whatever comes back.
     floor = int(now // 300 * 300)
     end_min = datetime.fromtimestamp(floor, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     params = {"series_slug": list(slugs), "closed": "false", "end_date_min": end_min,
@@ -468,7 +468,7 @@ def _series_events(slugs: Tuple[str, ...], now: float,
     def produce() -> List[dict]:
         return _events_payload(_fetch(_GAMMA, "/events", params))
 
-    return _cached(("series", slugs, floor, limit), _TTL_S["events"], produce, now)
+    return _cached(("series", slugs, limit), _TTL_S["events"], produce, now)
 
 
 def _lookup_markets(field: str, value: str,
@@ -511,8 +511,7 @@ def _history(token: str, days: int, now: float) -> Tuple[List[Tuple[int, float]]
                 points.append((int(ts), price))
         return sorted(points)
 
-    key = ("history", token, days, int(now // 900))
-    return _cached(key, _TTL_S["history"], produce, now)
+    return _cached(("history", token, days), _TTL_S["history"], produce, now)
 
 
 # ── 1. Search ─────────────────────────────────────────────────────────────────
