@@ -325,10 +325,12 @@ def histogram(values: Sequence[float], step: float, lo: Optional[float] = None,
 # ── Head to head, after AI cost ───────────────────────────────────────────────
 #
 # Firas's question: does a Claude agent beat a free rule bot once it has paid
-# for the model? Each Claude agent is set against each rule bot, BTC
-# buy-and-hold and doing nothing, on the hours both were recorded.
+# for the model? Each Claude agent is set against the other Claude agents,
+# each rule bot, BTC buy-and-hold and doing nothing, on the hours both were
+# recorded, measured from when the later of the two joined.
 
 _HOUR_MS = 3_600_000
+_DAY_MS = 24 * _HOUR_MS
 # A resample costs one step per day-block; long series get fewer resamples
 # (never under 500) so a year-long arena stays quick.
 H2H_DRAWS = 2000
@@ -449,31 +451,69 @@ def _pct(new: float, old: float) -> Optional[float]:
     return round((new / old - 1) * 100, 2) if old > 0 else None
 
 
+def _days_ahead(hours: Sequence[int], a: Sequence[float], b: Sequence[float],
+                now_ms: int) -> Tuple[int, int]:
+    """Completed UTC days compared, and on how many ``a`` gained more than
+    ``b``. ``a`` and ``b`` hold the starting pair at index 0, then one value
+    per hour in ``hours``; a day runs from the value before it (the start,
+    for the first) to its own last hour. The day in progress is left out."""
+    days = ahead = prev = i = 0
+    while i < len(hours):
+        day = hours[i] // _DAY_MS
+        while i + 1 < len(hours) and hours[i + 1] // _DAY_MS == day:
+            i += 1
+        if (day + 1) * _DAY_MS > now_ms:
+            break
+        end = i + 1
+        if a[prev] > 0 and b[prev] > 0:
+            days += 1
+            ahead += 1 if a[end] / a[prev] > b[end] / b[prev] * (1 + 1e-12) else 0
+        prev, i = end, i + 1
+    return days, ahead
+
+
 def compare(mine: Dict[str, Any], theirs: Dict[str, Any], vs: str, trades: int,
-            bar: float, now_ms: int, flat: bool = False) -> Dict[str, Any]:
+            bar: float, now_ms: int, flat: bool = False,
+            base: Optional[Dict[str, Any]] = None,
+            trades_who: Optional[str] = None) -> Dict[str, Any]:
     """One cell: an agent (``mine``) against one opponent (``theirs``) on the
     hours both were recorded. Each is ``{"net": {hour: equity after AI cost},
     "raw": {hour: equity}}``; ``flat`` marks doing nothing (no returns to
-    correlate). ``vs`` names the opponent in the read ("holding BTC")."""
+    correlate). ``vs`` names the opponent in the read ("holding BTC").
+
+    ``base`` is where both stood when the comparison starts, ``{"mine",
+    "theirs", "at_ms"}``: for an agent at its join, the starting balance with
+    no AI cost yet. Its first recorded hour already holds that hour's moves,
+    fees and runs, so measuring from there would drop them. Without a base,
+    the first common hour is the start. ``trades_who`` names whose closed
+    trades ``trades`` counts, when not the agent's own."""
     from tradingview_mcp.core.arena import store
 
     hours = sorted(h for h in mine["net"] if h in theirs["net"])
     n = len(hours)
     cell: Dict[str, Any] = {"hours": n}
-    if n < 2:
+    a = [mine["net"][h] for h in hours]
+    b = [theirs["net"][h] for h in hours]
+    if base is not None:  # index 0 is the start, then one value per hour
+        a, b, timed, start_ms = ([float(base["mine"])] + a, [float(base["theirs"])] + b,
+                                 hours, int(base["at_ms"]))
+    else:
+        timed, start_ms = hours[1:], (hours[0] if hours else None)
+    if len(a) < 2:
         cell.update(verdict="too early", p_ahead=None,
                     read=f"too early: {n} h together, needs more than {MIN_EDGE_HOURS}")
         return cell
-    a = [mine["net"][h] for h in hours]
-    b = [theirs["net"][h] for h in hours]
     ar, br = _pct(a[-1], a[0]), _pct(b[-1], b[0])
-    ahead = sum(1 for i in range(1, n) if a[0] > 0 and b[0] > 0
+    ahead = sum(1 for i in range(1, len(a)) if a[0] > 0 and b[0] > 0
                 and a[i] / a[0] > b[i] / b[0] * (1 + 1e-12))
+    days, days_ahead = _days_ahead(timed, a, b, now_ms)
     cell.update({
-        "from": store.iso(hours[0]), "to": store.iso(hours[-1]),
+        "from": store.iso(start_ms), "to": store.iso(hours[-1]),
         "agent_return_pct": ar, "opponent_return_pct": br,
         "gap_pct": round(ar - br, 2) if ar is not None and br is not None else None,
-        "hours_ahead_pct": round(ahead / (n - 1) * 100, 1),
+        "hours_ahead_pct": round(ahead / (len(a) - 1) * 100, 1),
+        "days_compared": days,
+        "days_ahead_pct": round(days_ahead / days * 100, 1) if days else None,
         "correlation": None, "p_ahead": None,
     })
     if n <= MIN_EDGE_HOURS:
@@ -485,13 +525,15 @@ def compare(mine: Dict[str, Any], theirs: Dict[str, Any], vs: str, trades: int,
             [mine["raw"][h] for h in hours], [theirs["raw"][h] for h in hours], log=False))
         cell["correlation"] = _r2(corr)
     # Completed hours only: the newest hour is rewritten on every tick until
-    # it closes, and leaving it out keeps the read (and its cache) still.
-    settled = n if hours[-1] + _HOUR_MS <= now_ms else n - 1
-    ra, rb = _paired_returns(a[:settled], b[:settled], log=True)
+    # it closes, and leaving it out keeps the read (and its cache) still. The
+    # step from the start to the first hour counts: it holds the first fees.
+    settled = len(timed) if timed[-1] + _HOUR_MS <= now_ms else len(timed) - 1
+    ra, rb = _paired_returns(a[:settled + 1], b[:settled + 1], log=True)
     p = block_bootstrap_beats([x - y for x, y in zip(ra, rb)])
     if trades < MIN_EDGE_TRADES:
+        who = f"{trades_who} has " if trades_who else ""
         cell.update(verdict="too early",
-                    read=f"too early: {trades} closed trade(s), needs {MIN_EDGE_TRADES}")
+                    read=f"too early: {who}{trades} closed trade(s), needs {MIN_EDGE_TRADES}")
         return cell
     if p is None:
         cell.update(verdict="too early", read="too early: not enough completed hours")
@@ -518,15 +560,52 @@ def _closed_count(space: str) -> int:
         return 0
 
 
+def _joined_ms(record: Dict[str, Any], agent: Dict[str, Any],
+               rows: Sequence[Dict[str, Any]]) -> int:
+    """When an agent's race began: its join, or the arena's start if it
+    joined before. Never after its first recorded value (a record that says
+    otherwise is read from the hour of that value)."""
+    joined = max(int(agent.get("created_ms") or 0), int(record["starts_ms"]))
+    if rows and joined > int(rows[0]["at_ms"]):
+        joined = int(rows[0]["hour_ms"])
+    return joined
+
+
+def _value_at(line: Dict[str, Any], at_ms: int, start: float) -> float:
+    """A line's equity after AI cost at ``at_ms``: its last value recorded by
+    then, or the starting balance if it had none."""
+    value = start
+    for row in line["rows"]:
+        if row["at_ms"] > at_ms:
+            break
+        value = row["equity"]
+    return value
+
+
+def _pair_base(mine: Dict[str, Any], theirs: Dict[str, Any],
+               start: float) -> Dict[str, Any]:
+    """Where two agents stood when the later of them joined: that one at the
+    starting balance, the other at its value then. Both are measured from
+    the same moment, and the newcomer's first hour (fees, first move, first
+    runs) counts."""
+    at = max(mine["joined"], theirs["joined"])
+
+    def base(line: Dict[str, Any]) -> float:
+        return start if line["joined"] >= at else _value_at(line, at, start)
+    return {"mine": base(mine), "theirs": base(theirs), "at_ms": at}
+
+
 def head_to_head(arena: Any, trade_counts: Optional[Dict[str, int]] = None,
                  now_ms: Optional[int] = None) -> Dict[str, Any]:
-    """Each Claude agent against each rule bot, BTC buy-and-hold and doing
-    nothing, after AI cost, from the arena's recorded hours.
+    """Each Claude agent against the other Claude agents, each rule bot, BTC
+    buy-and-hold and doing nothing, after AI cost, from the arena's recorded
+    hours. Each pair is measured from when the later of the two joined, the
+    same start the leaderboard uses.
 
     ``arena`` is a name or an arena record; ``trade_counts`` maps agent names
     to closed trades when the caller has them (otherwise each wallet is read).
     """
-    from tradingview_mcp.core.arena import rulebots, store
+    from tradingview_mcp.core.arena import rulebots, service, store
     from tradingview_mcp.core.errors import ErrorCode, make_error
 
     record = arena if isinstance(arena, dict) else (
@@ -544,6 +623,8 @@ def head_to_head(arena: Any, trade_counts: Optional[Dict[str, int]] = None,
         lines[agent["name"]] = {
             "net": {r["hour_ms"]: r["equity"] for r in rows},
             "raw": {r["hour_ms"]: r["equity_before_cost"] for r in rows},
+            "rows": rows,
+            "joined": _joined_ms(record, agent, rows),
             "ai_cost": sum(float(r.get("cost_usd") or 0.0) for r in runs),
         }
     bench_rows = store.equity_series(record["id"], 0)
@@ -551,27 +632,60 @@ def head_to_head(arena: Any, trade_counts: Optional[Dict[str, int]] = None,
     bench["raw"] = bench["net"]
     claude = [a for a in agents if not rulebots.is_rule(a.get("model"))]
     bots = [a for a in agents if rulebots.is_rule(a.get("model"))]
-    columns = ([{"name": b["name"], "kind": "rule bot", "model": b.get("model")} for b in bots]
+    # With two Claude agents or more, they are columns too: which model wins
+    # after paying for itself. A lone agent gets no column for itself.
+    rivals = claude if len(claude) > 1 else []
+    columns = ([{"name": a["name"], "kind": "claude agent", "model": a.get("model")}
+                for a in rivals]
+               + [{"name": b["name"], "kind": "rule bot", "model": b.get("model")} for b in bots]
                + [{"name": "BTC buy & hold", "kind": "benchmark"},
                   {"name": "Do nothing", "kind": "benchmark"}])
     # Every cell is a test: with many, one looks good by chance alone, so the
-    # bar for "strong" rises with their number (Bonferroni), as in edge().
-    bar = 1 - 0.05 / max(1, len(claude) * len(columns))
+    # bar for "strong" rises with their number (Bonferroni), as in edge(). A
+    # pair of Claude agents is one test, read from either side.
+    tests = len(claude) * (len(bots) + 2) + len(rivals) * (len(rivals) - 1) // 2
+    bar = 1 - 0.05 / max(1, tests)
+    counts: Dict[str, int] = {}
+    for agent in claude:
+        name = agent["name"]
+        if trade_counts is not None and name in trade_counts:
+            counts[name] = int(trade_counts[name] or 0)
+        else:
+            counts[name] = _closed_count(agent["space"])
     rows_out = []
     for agent in claude:
         name = agent["name"]
         mine = lines[name]
-        if trade_counts is not None and name in trade_counts:
-            trades = int(trade_counts[name] or 0)
-        else:
-            trades = _closed_count(agent["space"])
+        trades = counts[name]
         flat = {"net": {h: start for h in mine["net"]}}
         flat["raw"] = flat["net"]
-        opponents = ([(b["name"], lines[b["name"]], b["name"], False) for b in bots]
-                     + [("BTC buy & hold", bench, "holding BTC", False),
-                        ("Do nothing", flat, "doing nothing", True)])
-        cells = [{"vs": col, **compare(mine, theirs, said, trades, bar, now, flat=is_flat)}
-                 for col, theirs, said, is_flat in opponents]
+        at_join = {"mine": start, "at_ms": mine["joined"]}
+        btc_base = service._join_baseline(record, {**agent, "created_ms": mine["joined"]},
+                                          bench_rows)
+        cells = []
+        for rival in rivals:
+            other = rival["name"]
+            if other == name:
+                cells.append({"vs": other, "self": True, "verdict": None,
+                              "read": "the agent itself"})
+                continue
+            # Both sides after AI cost; the verdict waits for the thinner of
+            # the two records, so the mirror cell reads the same.
+            fewer = min(trades, counts[other])
+            cells.append({"vs": other, **compare(
+                mine, lines[other], other, fewer, bar, now,
+                base=_pair_base(mine, lines[other], start),
+                trades_who=other if counts[other] < trades else None)})
+        for bot in bots:
+            cells.append({"vs": bot["name"], **compare(
+                mine, lines[bot["name"]], bot["name"], trades, bar, now,
+                base=_pair_base(mine, lines[bot["name"]], start))})
+        cells.append({"vs": "BTC buy & hold", **compare(
+            mine, bench, "holding BTC", trades, bar, now,
+            base={**at_join, "theirs": btc_base})})
+        cells.append({"vs": "Do nothing", **compare(
+            mine, flat, "doing nothing", trades, bar, now, flat=True,
+            base={**at_join, "theirs": start})})
         hours = sorted(h for h in mine["raw"] if h in bench["raw"])
         beta = corr = None
         if len(hours) > MIN_EDGE_HOURS:
@@ -601,24 +715,27 @@ def head_to_head(arena: Any, trade_counts: Optional[Dict[str, int]] = None,
         "how_to_read": (
             "Each Claude agent's equity has the AI cost of every run started by "
             "that hour taken off (estimated from token counts; rule bots cost "
-            "nothing). On the hours both were recorded: gap_pct is the agent's "
-            "return minus the other's, in points; hours_ahead_pct the share of "
-            "those hours it was ahead; p_ahead the share of day-block bootstrap "
-            "resamples of the hourly difference that come out above zero "
-            "(completed hours). p_ahead needs more than "
-            f"{MIN_EDGE_HOURS} hours together and {MIN_EDGE_TRADES} closed trades; "
+            "nothing). Each pair is measured from when the later of the two "
+            "joined (from the starting balance, as on the leaderboard), then on "
+            "the hours both were recorded: gap_pct is the agent's return minus "
+            "the other's, in points; hours_ahead_pct the share of those hours "
+            "it was ahead; days_ahead_pct the share of completed UTC days it "
+            "gained more; p_ahead the share of day-block bootstrap resamples of "
+            "the hourly difference that come out above zero (completed hours). "
+            f"p_ahead needs more than {MIN_EDGE_HOURS} hours together and "
+            f"{MIN_EDGE_TRADES} closed trades (for two Claude agents, each); "
             "before that the cell says too early. 'Strong' needs p_ahead above "
-            "bar_for_strong, which rises with the number of cells. Beta and "
-            "correlation use hourly returns before AI cost: beta 1 moves like "
-            "holding BTC, 0 not at all."
+            "bar_for_strong, which rises with the number of comparisons. Beta "
+            "and correlation use hourly returns before AI cost: beta 1 moves "
+            "like holding BTC, 0 not at all."
         ),
         "as_of": store.iso(now),
         "display_hint": (
             "If the person is looking at this, draw a matrix: Claude agents as "
-            "rows; rule bots, BTC buy & hold and doing nothing as columns; each "
-            "cell the gap after AI cost, green or red, with its verdict. Say "
-            "'too early' plainly where it applies, and give each agent's beta "
-            "to BTC."
+            "rows; the other Claude agents, rule bots, BTC buy & hold and doing "
+            "nothing as columns (an agent's own cell is '–'); each cell the gap "
+            "after AI cost, green or red, with its verdict. Say 'too early' "
+            "plainly where it applies, and give each agent's beta to BTC."
         ),
     }
     if not claude:

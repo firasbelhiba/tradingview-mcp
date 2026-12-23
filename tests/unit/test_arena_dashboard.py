@@ -1142,10 +1142,13 @@ def test_the_data_carries_head_to_head_without_its_clock(monkeypatch):
     d = dashboard.data("war")
     json.dumps(d, allow_nan=False)
     h = d["head_to_head"]
-    assert [c["name"] for c in h["columns"]] == ["ema", "BTC buy & hold", "Do nothing"]
+    assert [c["name"] for c in h["columns"]] == ["alpha", "beta", "ema", "BTC buy & hold",
+                                                 "Do nothing"], "each other too"
     assert [r["agent"] for r in h["rows"]] == ["alpha", "beta"], "the rule bot is a column"
     assert h["rows"][0]["closed_trades"] == 1, "counted from the wallets the page read"
-    assert all(c["verdict"] == "too early" for r in h["rows"] for c in r["cells"])
+    assert [c.get("self") for c in h["rows"][0]["cells"]] == [True, None, None, None, None]
+    assert all(c["verdict"] == "too early" for r in h["rows"] for c in r["cells"]
+               if not c.get("self"))
     assert "as_of" not in h and "display_hint" not in h, "the page redraws only on new data"
 
 

@@ -3304,11 +3304,12 @@ async def arena_head_to_head(
 ) -> dict:
     """Does each Claude agent beat the free rule bots once it pays for the model?
 
-    Each Claude agent against each rule bot, BTC buy-and-hold and doing
-    nothing, after its AI cost (estimated from tokens), on the hours both
-    were recorded: the return gap, the share of hours ahead, a bootstrap read
-    of whether the gap is more than luck ("too early" under 72 hours together
-    or 10 closed trades), and each agent's beta and correlation to BTC.
+    Each Claude agent against the other Claude agents, each rule bot, BTC
+    buy-and-hold and doing nothing, after AI cost (estimated from tokens),
+    from when the later of the two joined, on the hours both were recorded:
+    the return gap, the share of hours and of days ahead, a bootstrap read of
+    whether the gap is more than luck ("too early" under 72 hours together or
+    10 closed trades), and each agent's beta and correlation to BTC.
     """
     try:
         from tradingview_mcp.core.arena import stats

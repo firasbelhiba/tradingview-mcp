@@ -16,8 +16,9 @@ The page shows, refreshed every minute while the tab is open:
     own peak;
   * the leaderboard, with both benchmarks as rows so "did anyone beat
     simply holding BTC?" is answered at a glance;
-  * head to head after AI cost: each Claude agent against each rule bot,
-    BTC buy-and-hold and doing nothing, with its beta to BTC;
+  * head to head after AI cost: each Claude agent against the other
+    Claude agents, each rule bot, BTC buy-and-hold and doing nothing, each
+    pair from when the later of the two joined, with its beta to BTC;
   * open positions marked at live prices: unrealised P&L, room to the stop
     and the target, time in the trade (unpriced ones listed, not hidden);
   * the spread of each agent's closed-trade results, in R (or % of size
@@ -1224,16 +1225,19 @@ const exportLink = what => `<a class="dl" href="${esc(location.pathname.replace(
 const VERDICT = {"ahead": "up", "likely ahead": "up", "behind": "down", "likely behind": "down", "unclear": "warn"};
 
 function h2hCell(c, col) {
+  const label = `data-label="vs ${esc(col ? col.name : c.vs)}"`;
+  if (c.self) return `<td ${label} class="self" title="${esc(c.read)}"><span class="note">–</span></td>`;
   const gap = c.gap_pct == null ? "–" : signed(c.gap_pct) + " pts";
   const ahead = c.hours_ahead_pct == null ? "" : `ahead ${fmt(c.hours_ahead_pct, 0)}% of ${fmt(c.hours, 0)} h`;
+  const days = c.days_compared ? ` · ${fmt(c.days_ahead_pct, 0)}% of ${fmt(c.days_compared, 0)} day${c.days_compared === 1 ? "" : "s"}` : "";
   const p = c.p_ahead == null ? "" : ` · p ${fmt(c.p_ahead, 2)}`;
-  return `<td data-label="vs ${esc(col ? col.name : c.vs)}" title="${esc(c.read)}"><span class="${cls(c.gap_pct)}">${gap}</span>
-    <div class="note" style="margin:2px 0 3px">${ahead}${p}</div><span class="tag ${VERDICT[c.verdict] || ""}">${esc(c.verdict)}</span></td>`;
+  return `<td ${label} title="${esc(c.read)}"><span class="${cls(c.gap_pct)}">${gap}</span>
+    <div class="note" style="margin:2px 0 3px">${ahead}${days}${p}</div><span class="tag ${VERDICT[c.verdict] || ""}">${esc(c.verdict)}</span></td>`;
 }
 
 function h2hNote(h) {
   const m = h.minimums || {};
-  return `<div class="note">After AI cost (estimated from tokens; rule bots are free). Each cell: the agent's return minus the other's, in points, on the hours both were recorded; how often it was ahead; and a verdict from day-block bootstrap resamples (p: the share above zero, completed hours). A verdict needs more than ${num(m.hours_together_more_than)} h together and ${num(m.closed_trades)} closed trades: "too early" until then. "ahead" or "behind" needs p beyond ${fmt(h.bar_for_strong * 100, 1)}% (the bar rises with the number of cells). Beta 1 moves like holding BTC, 0 not at all (hourly returns before AI cost).</div>` +
+  return `<div class="note">After AI cost (estimated from tokens; rule bots are free). Each pair is measured from when the later of the two joined, from the starting balance as on the leaderboard. Each cell: the agent's return minus the other's, in points; the share of hours it was ahead, and of completed days (UTC) it gained more; and a verdict from day-block bootstrap resamples (p: the share above zero, completed hours). A verdict needs more than ${num(m.hours_together_more_than)} h together and ${num(m.closed_trades)} closed trades (for two Claude agents, each): "too early" until then. "ahead" or "behind" needs p beyond ${fmt(h.bar_for_strong * 100, 1)}% (the bar rises with the number of comparisons). Beta 1 moves like holding BTC, 0 not at all (hourly returns before AI cost).</div>` +
     (h.note ? `<div class="note warn">${esc(h.note)}</div>` : "");
 }
 

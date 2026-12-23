@@ -40,22 +40,31 @@ def _walk(seed, hours, sd=0.004, drift=0.0, start=10_000.0):
 
 def _arena(agents, bench, hours, start_hour=None):
     """An arena with recorded hours: ``agents`` maps name to (model, values,
-    first hour index); ``bench`` is BTC buy-and-hold's values."""
+    first hour index); ``bench`` is BTC buy-and-hold's values. As the
+    recorder writes them: the arena starts at the first hour, an agent at
+    index 0 was there from the start, a later one joined 30 s into its first
+    hour, and each hour's value is taken a minute in."""
     service.create_arena("war", starting_balance=10_000)
     arena = store.get_arena("war")
     first = start_hour if start_hour is not None else (store.now_ms() // H - hours) * H
     rows = [(arena["id"], 0, first + i * H, first + i * H + 60_000, v)
             for i, v in enumerate(bench)]
     ids = {}
+    joins = []
     for name, (model, values, offset) in agents.items():
         service.add_agent("war", name, "test", model)
         agent = store.agent_by_name(arena["id"], name)
-        ids[name] = agent
+        joins.append((first + offset * H + (30_000 if offset else 0), agent["id"]))
         rows += [(arena["id"], agent["id"], first + (offset + i) * H,
                   first + (offset + i) * H + 60_000, v) for i, v in enumerate(values)]
     with store._connect() as conn:
         conn.executemany("INSERT INTO equity (arena_id, agent_id, hour_ms, at_ms, equity) "
                          "VALUES (?, ?, ?, ?, ?)", rows)
+        conn.execute("UPDATE arenas SET starts_ms = ? WHERE id = ?", (first, arena["id"]))
+        conn.executemany("UPDATE agents SET created_ms = ? WHERE id = ?", joins)
+    arena = store.get_arena("war")
+    for name in agents:
+        ids[name] = store.agent_by_name(arena["id"], name)
     return arena, ids, first
 
 
@@ -80,7 +89,9 @@ def test_a_steady_edge_after_cost_is_called_ahead_of_the_rule_bot_btc_and_nothin
         assert cell["hours"] == 200
         assert cell["verdict"] == "ahead", (vs, cell)
         assert cell["gap_pct"] > 0 and cell["p_ahead"] >= out["bar_for_strong"]
-    assert _cell(out, "opus", "BTC buy & hold")["hours_ahead_pct"] == 100.0
+    # Every hour but the first, where both still stood at the start.
+    assert _cell(out, "opus", "BTC buy & hold")["hours_ahead_pct"] == 99.5
+    assert _cell(out, "opus", "BTC buy & hold")["days_ahead_pct"] == 100.0
     assert "beats holding BTC after AI cost" in _cell(out, "opus", "BTC buy & hold")["read"]
     assert out["bar_for_strong"] == pytest.approx(1 - 0.05 / 3, abs=1e-4)
     assert out["minimums"] == {"hours_together_more_than": 72, "closed_trades": 10}
@@ -154,9 +165,124 @@ def test_only_the_hours_both_were_recorded_are_compared():
                                 "ema": ("rule:ema-trend", late, 100)}, btc, 200)
     cell = _cell(stats.head_to_head("war", trade_counts={"opus": 20}), "opus", "ema")
     assert cell["hours"] == 100
-    assert cell["from"] == store.iso(first + 100 * H)
-    # Its return is measured from its first common hour, not from the start.
-    assert cell["agent_return_pct"] == pytest.approx((btc[-1] / btc[100] - 1) * 100, abs=0.01)
+    assert cell["from"] == store.iso(first + 100 * H + 30_000), "from the bot's join"
+    # The agent from its value when the bot joined (the hour before), the bot
+    # from the starting balance: its own first hour counts.
+    assert cell["agent_return_pct"] == pytest.approx((btc[-1] / btc[99] - 1) * 100, abs=0.01)
+    assert cell["opponent_return_pct"] == pytest.approx((late[-1] / 10_000 - 1) * 100, abs=0.01)
+
+
+def _runs(agent_id, first, costs):
+    """One run per (hour index, cost), started 30 s into that hour."""
+    with store._connect() as conn:
+        conn.executemany("INSERT INTO runs (agent_id, started_ms, finished_ms, cost_usd) "
+                         "VALUES (?, ?, ?, ?)",
+                         [(agent_id, first + i * H + 30_000, first + i * H + 40_000, c)
+                          for i, c in costs])
+
+
+@pytest.mark.parametrize("first_loss, first_run, expected", [
+    # Then +0.9 an hour and a $0.60 run an hour for 120 hours, so by hand:
+    # (-first loss - first run + 119 x 0.3) / 10,000.
+    (40.0, 1.20, -0.055),   # 0.4% lost in the first hour, a $1.20 first run
+    (300.0, 20.0, -2.843),  # 3% lost in the first hour, a $20 first run
+])
+def test_the_first_hour_and_first_run_count_as_on_the_leaderboard(first_loss, first_run,
+                                                                   expected):
+    """Regression: each cell was measured from the agent's first recorded
+    hour, which already held its first-hour loss and first run. An agent
+    that lost money after AI cost was called ahead of doing nothing."""
+    opus = [10_000 - first_loss + 0.9 * i for i in range(120)]
+    arena, ids, first = _arena({"opus": ("claude-opus-5-6", opus, 0),
+                                "ema": ("rule:ema-trend", [10_000.0] * 120, 0)},
+                               [10_000.0] * 120, 120)
+    _runs(ids["opus"]["id"], first, [(0, first_run)] + [(i, 0.60) for i in range(1, 120)])
+    board = next(r for r in service.standings("war")["leaderboard"] if r["agent"] == "opus")
+    out = stats.head_to_head("war", trade_counts={"opus": 12})
+    nothing = _cell(out, "opus", "Do nothing")
+    assert nothing["agent_return_pct"] == pytest.approx(expected, abs=0.006)
+    assert nothing["agent_return_pct"] == pytest.approx(board["return_after_ai_cost_pct"],
+                                                        abs=0.011)
+    assert nothing["gap_pct"] < 0 and nothing["verdict"] not in ("ahead", "likely ahead"), nothing
+    assert nothing["hours_ahead_pct"] == 0.0, "never above the starting balance after cost"
+    assert nothing["from"] == store.iso(first), "from its join, here the arena's start"
+    flat_bot = _cell(out, "opus", "ema")
+    assert flat_bot["gap_pct"] == nothing["gap_pct"] and flat_bot["verdict"] == nothing["verdict"]
+
+
+def test_btc_is_measured_from_the_agents_join_as_on_the_leaderboard():
+    btc = [10_000 * 1.001 ** i for i in range(150)]
+    late = [10_000.0 + i for i in range(100)]  # joined 50 hours in
+    _arena({"opus": ("claude-opus-5-6", late, 50)}, btc, 150)
+    board = next(r for r in service.standings("war")["leaderboard"] if r["agent"] == "opus")
+    cell = _cell(stats.head_to_head("war", trade_counts={"opus": 12}), "opus", "BTC buy & hold")
+    # BTC from its last value before the join (hour 49), like the leaderboard.
+    assert cell["opponent_return_pct"] == pytest.approx((btc[-1] / btc[49] - 1) * 100, abs=0.01)
+    assert cell["opponent_return_pct"] == pytest.approx(board["benchmark_return_pct"], abs=0.011)
+    assert cell["agent_return_pct"] == pytest.approx(board["return_after_ai_cost_pct"], abs=0.011)
+
+
+def test_a_late_agent_is_compared_with_a_rule_bot_from_its_own_join():
+    bot = [10_000.0 + 10 * i for i in range(150)]
+    late = [9_990.0] * 100  # joined 50 h in and lost 10 at once
+    _arena({"opus": ("claude-opus-5-6", late, 50), "ema": ("rule:ema-trend", bot, 0)},
+           [10_000.0] * 150, 150)
+    cell = _cell(stats.head_to_head("war", trade_counts={"opus": 12}), "opus", "ema")
+    assert cell["agent_return_pct"] == -0.1, "from the starting balance"
+    # The bot from where it stood when the agent joined: its hour-49 value.
+    assert cell["opponent_return_pct"] == pytest.approx((bot[-1] / bot[49] - 1) * 100, abs=0.01)
+
+
+# ── Claude agents against each other ──────────────────────────────────────────
+
+def test_two_claude_agents_are_compared_with_each_other_after_cost():
+    btc = _walk(21, 200)
+    sonnet = _walk(22, 200, sd=0.002)
+    opus = [v * 1.002 ** i for i, v in enumerate(sonnet)]  # a steady edge, gross
+    arena, ids, first = _arena({"opus": ("claude-opus-5-6", opus, 0),
+                                "sonnet": ("claude-sonnet-5-6", sonnet, 0),
+                                "ema": ("rule:ema-trend", _walk(23, 200, sd=0.002), 0)},
+                               btc, 200)
+    _runs(ids["opus"]["id"], first, [(i, 1.0) for i in range(200)])  # about 2%: less than its edge
+    out = stats.head_to_head("war", trade_counts={"opus": 20, "sonnet": 20})
+    json.dumps(out, allow_nan=False)
+    assert [(c["name"], c["kind"]) for c in out["columns"]] == [
+        ("opus", "claude agent"), ("sonnet", "claude agent"), ("ema", "rule bot"),
+        ("BTC buy & hold", "benchmark"), ("Do nothing", "benchmark")]
+    assert [r["agent"] for r in out["rows"]] == ["opus", "sonnet"]
+    own = _cell(out, "opus", "opus")
+    assert own["self"] is True and own["verdict"] is None and "gap_pct" not in own
+    win, loss = _cell(out, "opus", "sonnet"), _cell(out, "sonnet", "opus")
+    assert win["verdict"] == "ahead" and "beats sonnet after AI cost" in win["read"], win
+    assert loss["verdict"] == "behind" and "does worse than opus after AI cost" in loss["read"]
+    assert win["gap_pct"] == -loss["gap_pct"] > 0, "the same pair read from either side"
+    assert win["agent_return_pct"] < (opus[-1] / 10_000 - 1) * 100, "after its AI bill"
+    assert win["correlation"] is not None and win["days_compared"] >= 7
+    # 2 agents x (1 bot + BTC + nothing) + one pair of agents = 7 comparisons.
+    assert out["bar_for_strong"] == pytest.approx(1 - 0.05 / 7, abs=1e-4)
+
+
+def test_a_pair_of_agents_waits_for_the_thinner_record():
+    a, b = _walk(24, 100), _walk(25, 100)
+    _arena({"opus": ("claude-opus-5-6", a, 0), "sonnet": ("claude-sonnet-5-6", b, 0)},
+           _walk(26, 100), 100)
+    out = stats.head_to_head("war", trade_counts={"opus": 30, "sonnet": 4})
+    for agent, vs in (("opus", "sonnet"), ("sonnet", "opus")):
+        cell = _cell(out, agent, vs)
+        assert cell["verdict"] == "too early" and cell["p_ahead"] is None
+    assert _cell(out, "opus", "sonnet")["read"] == "too early: sonnet has 4 closed trade(s), needs 10"
+    assert _cell(out, "sonnet", "opus")["read"] == "too early: 4 closed trade(s), needs 10"
+    assert _cell(out, "opus", "Do nothing")["verdict"] != "too early", "its own record is enough"
+
+
+def test_days_ahead_counts_completed_utc_days_from_the_start():
+    day = 24 * H
+    hours = [day * 10 + i * H for i in range(72)]  # three whole days
+    a = [100.0] + [100.0 + i for i in range(1, 73)]           # up every day
+    b = [100.0] + [100.0] * 24 + [130.0] * 24 + [130.0] * 24  # one big day
+    assert stats._days_ahead(hours, a, b, now_ms=day * 13) == (3, 2)
+    assert stats._days_ahead(hours, a, b, now_ms=day * 13 - 1) == (2, 1), "today is left out"
+    assert stats._days_ahead([], [100.0], [100.0], now_ms=day * 13) == (0, 0)
 
 
 def test_beta_and_correlation_to_btc():
