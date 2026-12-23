@@ -308,7 +308,7 @@ ALL = [t.name for t in server.mcp._tool_manager.list_tools()]
 
 def test_with_no_tool_set_named_every_tool_is_offered():
     assert server.hidden_tools("", False, ALL) == set()
-    assert server._HIDDEN_TOOL_COUNT == 0 and len(ALL) == 102
+    assert server._HIDDEN_TOOL_COUNT == 0 and len(ALL) == 105
 
 
 def test_the_crypto_set_leaves_out_stocks_and_exchange_futures():
