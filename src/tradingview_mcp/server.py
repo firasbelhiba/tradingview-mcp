@@ -3599,7 +3599,8 @@ async def _arena_data(request):
 
     if not await asyncio.to_thread(dashboard.key_ok, request.path_params.get("key", "")):
         return PlainTextResponse("Not Found", status_code=404)
-    payload = await asyncio.to_thread(dashboard.data, request.query_params.get("a"))
+    payload = await asyncio.to_thread(dashboard.data, request.query_params.get("a"),
+                                      request.query_params.get("trades"))
     return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
 
