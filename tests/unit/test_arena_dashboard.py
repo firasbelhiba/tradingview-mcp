@@ -233,6 +233,51 @@ def test_one_frozen_series_is_named_without_calling_everything_stale():
     assert f["lagging"] == ["beta", "BTC buy & hold"]
 
 
+def test_values_that_stop_while_the_recorder_still_beats_are_stale_after_a_few_ticks():
+    """The price feed fails, the recorder thread lives: its heartbeat stays
+    fresh but no new values come in. A few ticks (15 min at the default 5),
+    not 2 h, before the page says so."""
+    arena = _running_since(10)
+    store.set_setting("heartbeat-recorder", str(store.now_ms() - 60_000))
+    for who in ("alpha", "beta", 0):
+        _record(arena, who, 20)
+    f = dashboard.data("war")["freshness"]
+    assert f["stale"] is True and f["reasons"] == ["the newest value is 20 min old"]
+    assert f["lagging"] == ["alpha", "beta", "BTC buy & hold"]
+    assert f["stale_after_minutes"] == 15
+    for who in ("alpha", "beta", 0):
+        _record(arena, who, 10)
+    f = dashboard.data("war")["freshness"]
+    assert f["stale"] is False and f["lagging"] == []
+
+
+def test_a_flat_agent_still_recorded_does_not_hide_the_frozen_ones():
+    arena = _running_since(10)
+    store.set_setting("heartbeat-recorder", str(store.now_ms() - 60_000))
+    _record(arena, "alpha", 2)   # flat: valued without a price
+    _record(arena, "beta", 25)   # holds a coin the feed cannot price
+    _record(arena, 0, 25)
+    f = dashboard.data("war")["freshness"]
+    assert f["stale"] is False
+    assert f["lagging"] == ["beta", "BTC buy & hold"]
+
+
+def test_the_value_limit_follows_the_recorder_tick(monkeypatch):
+    monkeypatch.setenv("TRADINGVIEW_MCP_ARENA_TICK_MINUTES", "60")
+    arena = _running_since(10)
+    for who in ("alpha", "beta", 0):
+        _record(arena, who, 100)
+    f = dashboard.data("war")["freshness"]
+    assert f["stale_after_minutes"] == 180 and f["stale"] is False and f["lagging"] == []
+    assert dashboard.stale_after_ms(1) == 15 * 60_000, "never under 15 min"
+
+
+def test_a_new_arena_gets_its_grace_before_nothing_recorded_is_stale():
+    _running_since(1)
+    f = dashboard.data("war")["freshness"]
+    assert f["stale"] is False and f["reasons"] == []
+
+
 def test_a_finished_arena_is_never_stale():
     arena = _running_since(30)
     for who in ("alpha", "beta", 0):
@@ -247,6 +292,7 @@ def test_the_page_shows_the_stale_badge_and_the_newest_value():
     page = dashboard.page()
     assert 'id="stale"' in page and "data stale" in page
     assert "Newest value" in page and "f.reasons" in page
+    assert "over 2 h" not in page and "f.stale_after_minutes" in page
 
 
 def test_paused_flags_reach_the_page():
@@ -800,3 +846,13 @@ def test_after_a_failed_first_load_the_next_good_one_draws(tmp_path, monkeypatch
                                              {"status": 200, "body": d}])
     assert "could not load" in failed["main"]
     assert "Leaderboard" in good["main"] and good["banner"] is None
+
+
+@needs_node
+def test_the_lagging_note_gives_the_real_limit(tmp_path, monkeypatch):
+    _busy_war(monkeypatch)
+    d = dashboard.data("war")
+    d["freshness"] = {**d["freshness"], "stale": False, "lagging": ["beta"],
+                      "stale_after_minutes": 15}
+    [first, _] = _run_page(tmp_path, [{"status": 200, "body": d}])
+    assert "No new value for over 15 min: beta" in first["main"]

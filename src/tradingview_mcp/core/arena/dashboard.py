@@ -47,11 +47,19 @@ def key_ok(key: str) -> bool:
                                store.dashboard_key().encode("utf-8"))
 
 
-# A running arena whose newest value is older than this is not being
-# recorded: the recorder writes the current hour every few minutes.
-STALE_VALUE_MS = 2 * 3_600_000
-# The recorder's heartbeat may lag this many ticks before the page says so.
+# The recorder's heartbeat, and each line's newest value, may lag this many
+# ticks before the page says so. The recorder rewrites the current hour on
+# every tick, so a value that stops moving while the heartbeat is fresh
+# means it could not value that wallet (the price feed failed, say).
 STALE_TICKS = 3
+STALE_MIN_MINUTES = 15
+# A running arena with nothing recorded at all gets this long after its start.
+STALE_START_MS = 2 * 3_600_000
+
+
+def stale_after_ms(tick_minutes: float) -> int:
+    """How old a running arena's newest value may get: a few ticks."""
+    return int(max(STALE_TICKS * tick_minutes, STALE_MIN_MINUTES) * 60_000)
 
 
 def _ms_setting(key: str) -> Optional[int]:
@@ -89,20 +97,21 @@ def freshness(arena: Dict[str, Any], last_at: Dict[str, Optional[int]],
     beat = _ms_setting("heartbeat-recorder")
     runner_beat = _ms_setting("heartbeat-runner")
     newest = max((t for t in last_at.values() if t is not None), default=None)
+    limit = stale_after_ms(tick)
     reasons: List[str] = []
     lagging: List[str] = []
     if store.arena_state(arena, now) == "running":
         if beat is not None and now - beat > STALE_TICKS * tick * 60_000:
             reasons.append(f"the recorder last ran {_ago(now - beat)} ago "
                            f"(it should run every {tick:g} min)")
-        reference = newest if newest is not None else arena["starts_ms"]
-        if now - reference > STALE_VALUE_MS:
-            reasons.append(f"the newest value is {_ago(now - reference)} old"
-                           if newest is not None else
-                           f"nothing recorded in the {_ago(now - reference)} since the start")
+        if newest is not None and now - newest > limit:
+            reasons.append(f"the newest value is {_ago(now - newest)} old")
+        elif newest is None and now - arena["starts_ms"] > STALE_START_MS:
+            reasons.append(f"nothing recorded in the {_ago(now - arena['starts_ms'])} "
+                           "since the start")
         for name, at in last_at.items():
             reference = at if at is not None else since.get(name, arena["starts_ms"])
-            if now - max(reference, arena["starts_ms"]) > STALE_VALUE_MS:
+            if now - max(reference, arena["starts_ms"]) > limit:
                 lagging.append(name)
     return {
         "stale": bool(reasons),
@@ -112,6 +121,7 @@ def freshness(arena: Dict[str, Any], last_at: Dict[str, Optional[int]],
         "recorder_ran_at": store.iso(beat),
         "runner_ran_at": store.iso(runner_beat),
         "tick_minutes": tick,
+        "stale_after_minutes": limit // 60_000,
     }
 
 
@@ -893,7 +903,7 @@ function render(d) {
   const freshNote = f.stale
     ? `<div class="panel w12 alert"><b>Data stale:</b> ${esc((f.reasons || []).join("; "))}. The numbers below are the last ones recorded.</div>`
     : (f.lagging || []).length
-    ? `<div class="panel w12 note warn" style="margin:0">No new value for over 2 h: ${esc(f.lagging.join(", "))}. Their numbers below are the last ones recorded.</div>`
+    ? `<div class="panel w12 note warn" style="margin:0">No new value for over ${ago((f.stale_after_minutes || 15) * 60000, 0)}: ${esc(f.lagging.join(", "))}. Their numbers below are the last ones recorded.</div>`
     : "";
   const spend = d.runner && d.runner.on
     ? "Claude agents on · AI spend today " + money(d.runner.spent_today_usd) +
