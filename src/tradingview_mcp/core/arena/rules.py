@@ -15,7 +15,11 @@ Inside one, the arena's rules apply:
   * the position's value within ``max_position_pct`` of equity;
   * leverage within the arena's maximum;
   * at most ``max_open`` positions plus resting orders;
-  * no new trade once the day's loss passes ``max_daily_loss_pct``.
+  * no new trade once the day's loss passes ``max_daily_loss_pct``;
+  * no new trade once equity is ``max_total_drawdown_pct`` below the
+    starting balance (arenas created before this rule have it off);
+  * no new trade while an open position cannot be priced, because every
+    limit above is a share of an equity that is then unknown.
 
 Each refusal says which rule, the numbers, and what would be allowed, so an
 agent can correct the trade rather than guess.
@@ -71,26 +75,70 @@ def check_reset() -> Optional[dict]:
     )
 
 
-def wallet_equity() -> Optional[float]:
-    """The current wallet's equity at live marks, or None if unreadable."""
-    from tradingview_mcp.core.services import paper_pricing as px
+def wallet_equity_detail() -> Optional[Dict[str, Any]]:
+    """The current wallet's equity at live marks, and whether it is complete.
+
+    ``{"equity", "unpriced", "complete"}``. A position whose price cannot be
+    read is counted at its margin, which keeps the number continuous but is
+    a placeholder: ``unpriced`` lists those positions so a reader can flag
+    the figure (or an equity row) instead of trusting it. None if there is
+    no wallet.
+    """
     from tradingview_mcp.core.services import paper_store as wallet_store
 
     wallet = wallet_store.get_wallet()
     if not wallet:
         return None
     equity = wallet["cash"]
-    for position in wallet_store.list_positions(wallet_store.OPEN):
+    unpriced = []
+    for position, mark, error in _marked_positions():
         equity += position["margin"]
-        try:
-            mark, _ = px.mark_price(position["symbol"], position["market"])
-        except Exception:  # noqa: BLE001
+        if mark is None:
+            unpriced.append({"position_id": position["id"],
+                             "symbol": position["symbol"], "error": error})
             continue  # unmarked: counted at its margin
-        equity += px.position_pnl(position["side"], position["entry_price"],
-                                  mark, position["quantity"])
+        equity += _pnl_at(position, mark)
     for order in wallet_store.list_orders(wallet_store.PENDING):
         equity += order["margin_held"]
-    return equity
+    return {"equity": equity, "unpriced": unpriced, "complete": not unpriced}
+
+
+def _marked_positions():
+    """``(position, mark or None, error or None)`` for each open position."""
+    from tradingview_mcp.core.services import paper_pricing as px
+    from tradingview_mcp.core.services import paper_store as wallet_store
+
+    out = []
+    for position in wallet_store.list_positions(wallet_store.OPEN):
+        try:
+            mark, _ = px.mark_price(position["symbol"], position["market"])
+            out.append((position, mark, None))
+        except Exception as exc:  # noqa: BLE001
+            out.append((position, None, str(exc)[:80]))
+    return out
+
+
+def _pnl_at(position: Dict[str, Any], mark: float) -> float:
+    from tradingview_mcp.core.services import paper_pricing as px
+
+    return px.position_pnl(position["side"], position["entry_price"], mark,
+                           position["quantity"])
+
+
+def unpriced_positions() -> list:
+    """Open positions of this call's wallet that cannot be priced right now."""
+    return [{"position_id": p["id"], "symbol": p["symbol"], "error": error}
+            for p, mark, error in _marked_positions() if mark is None]
+
+
+def wallet_equity() -> Optional[float]:
+    """The current wallet's equity at live marks, or None if unreadable.
+
+    Positions that cannot be priced count at their margin; use
+    ``wallet_equity_detail`` to know whether that happened.
+    """
+    detail = wallet_equity_detail()
+    return None if detail is None else detail["equity"]
 
 
 def day_start_equity(agent: Dict[str, Any], arena: Dict[str, Any]) -> float:
@@ -173,6 +221,36 @@ def check_open(symbol: str, side: str, notional: float, market: str,
     equity = wallet_equity()
     if equity is None or equity <= 0:
         return _refuse("no_equity", "The wallet has nothing left to trade with.")
+    unpriced = unpriced_positions()
+    if unpriced:
+        names = ", ".join(f"{u['symbol']} (#{u['position_id']})" for u in unpriced)
+        return make_error(
+            ErrorCode.ARENA_RULE,
+            f"No price for {names}, so this wallet's equity is unknown and "
+            "the arena's limits, which are shares of equity, cannot be "
+            "checked. Try again once it can be priced.",
+            rule="unpriced", unpriced=unpriced, retryable=True,
+        )
+
+    # Read from the arena's own rules, not the defaults: an arena created
+    # before this rule existed has no such key and keeps trading as agreed.
+    floor_pct = (arena.get("rules") or {}).get("max_total_drawdown_pct")
+    if floor_pct is not None:
+        wallet = wallet_store.get_wallet() or {}
+        starting = float(wallet.get("starting_balance")
+                         or arena.get("starting_balance") or 0.0)
+        floor = starting * (1 - float(floor_pct) / 100)
+        if starting > 0 and equity < floor:
+            return _refuse(
+                "max_total_drawdown",
+                f"Equity is {equity:,.2f}, "
+                f"{(starting - equity) / starting * 100:.1f}% below the "
+                f"starting {starting:,.2f}; the arena stops new trades "
+                f"{float(floor_pct):g}% down ({floor:,.2f}). Open positions "
+                "keep their stops and can still be closed.",
+                equity=round(equity, 2), floor=round(floor, 2),
+                max_total_drawdown_pct=float(floor_pct),
+            )
 
     start = day_start_equity(agent, arena)
     if start > 0:
