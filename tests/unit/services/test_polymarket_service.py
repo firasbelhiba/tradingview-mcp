@@ -197,9 +197,29 @@ class FakeGamma:
             (field, values), = q.items()
             return self.markets.get((field, values[0]), [])
         if parts.path == "/v2/prices-history":
-            return {"data": self.history.get(q["token_id"][0], []),
-                    "pagination": {"has_more": False}}
+            return {"data": self._prices(url, q), "pagination": {"has_more": False}}
         raise AssertionError(f"unexpected url {key}")
+
+    def _prices(self, url, q):
+        """The Data API's daily buckets as served live: a bucket stamped 00:00 on
+        D holds D's opening price. Without ``end`` the live price stands in for
+        today's bucket; with ``end`` the window closes on a point stamped a
+        minute before it. ``end`` is refused past 15 days or with ``interval``."""
+        start = int(q["start"][0]) if "start" in q else None
+        end = int(q["end"][0]) if "end" in q else None
+        if end is not None and ("interval" in q or start is None or end - start > 15 * DAY):
+            raise urllib.error.HTTPError(url, 400, "bad window", {}, None)
+        rows = []
+        for r in self.history.get(q["token_id"][0], []):
+            ts = r["timestamp"]
+            if start is not None and ts < start:
+                continue
+            if end is None and r.get("end_point"):
+                continue
+            if end is not None and (r.get("live") or ts >= end):
+                continue
+            rows.append({k: v for k, v in r.items() if k not in ("live", "end_point")})
+        return rows
 
 
 @pytest.fixture
@@ -433,13 +453,23 @@ def test_spot_failure_leaves_the_odds_intact(gamma, monkeypatch):
 # ── polymarket_market ─────────────────────────────────────────────────────────
 
 DAY = 86_400
+TODAY0 = int(NOW // DAY * DAY)  # 2026-12-23 00:00 UTC
+
+
+def _daily_rows(opens, yesterday_close, live, days_back):
+    """Data API rows: ``opens`` stamped 00:00 from ``days_back`` days ago up to
+    yesterday (each the day's opening price), yesterday's close stamped 23:59
+    (served only with ``end``) and the live price (served only without)."""
+    first = TODAY0 - days_back * DAY
+    rows = [{"timestamp": first + i * DAY, "price": p} for i, p in enumerate(opens)]
+    rows.append({"timestamp": TODAY0 - 60, "price": yesterday_close, "end_point": True})
+    rows.append({"timestamp": int(NOW), "price": live, "live": True})
+    return rows
 
 
 def _recession_history():
-    start = int((NOW - 7 * DAY) // DAY * DAY)
-    prices = [0.34, 0.355, 0.335, 0.33, 0.31, 0.305, 0.305]
-    return [{"timestamp": start + i * DAY, "price": p, "resolution_seconds": DAY}
-            for i, p in enumerate(prices)]
+    # Opens 12-16 .. 12-22, i.e. the closes of 12-15 .. 12-21; 12-22 closed at 30.5%.
+    return _daily_rows([0.36, 0.34, 0.355, 0.335, 0.33, 0.31, 0.305], 0.305, 0.305, 7)
 
 
 def test_one_market_with_daily_history_and_biggest_moves(gamma):
@@ -453,21 +483,71 @@ def test_one_market_with_daily_history_and_biggest_moves(gamma):
     assert m["outcomes"] == {"Yes": 30.5, "No": 69.5} and m["open"] is True
     assert m["url"] == "https://polymarket.com/event/us-recession-by-end-of-2027"
     h = out["history"]
-    assert h["daily_pct"][0] == ["2026-12-16", 34.0]
-    assert h["daily_pct"][-1] == ["2026-12-23", 30.5], "today is the live price"
+    assert h["daily_pct"] == [["2026-12-16", 34.0], ["2026-12-17", 35.5], ["2026-12-18", 33.5],
+                              ["2026-12-19", 33.0], ["2026-12-20", 31.0], ["2026-12-21", 30.5],
+                              ["2026-12-22", 30.5], ["2026-12-23", 30.5]]
+    assert "UTC day's close" in h["basis"] and "live" in h["basis"]
     assert h["net_change_pp"] == -3.5 and h["high_pct"] == 35.5 and h["low_pct"] == 30.5
-    assert [mv["change_pp"] for mv in h["biggest_moves"]] == [-2.0, -2.0, 1.5]
+    assert h["biggest_moves"] == [{"date": "2026-12-18", "change_pp": -2.0},
+                                  {"date": "2026-12-20", "change_pp": -2.0},
+                                  {"date": "2026-12-17", "change_pp": 1.5}]
     assert h["of"] == "Yes"
     assert "-3.5 pp over 7 d" in out["read"] and "Light market" in out["read"]
     hist_url = gamma.calls[-1]
     assert "token_id=111" in hist_url and "bucket_seconds=86400" in hist_url
-    assert f"start={int((NOW - 7 * DAY) // DAY * DAY)}" in hist_url
+    assert f"start={TODAY0 - 7 * DAY}" in hist_url
+    assert f"end={TODAY0}" in hist_url, "the window ends on yesterday's close"
 
 
-def test_a_month_of_history_asks_for_the_relative_window(gamma):
+def test_daily_moves_are_dated_by_the_day_they_happened(gamma):
+    """Recorded live for BTC > $48k on Dec 24: hourly buckets put the -21 pp drop
+    on 12-21 and a +41.5 pp day on 12-22 (from 9% to 50.5%). Labelling a 00:00
+    bucket as its own day moved each move a day late and lost 12-22's close."""
+    gamma.markets[("slug", "bitcoin-above-48k-on-december-24-2026")] = [
+        _market("bitcoin-above-48k-on-december-24-2026",
+                "Will the price of Bitcoin be above $48,000 on December 24?", 0.19, 0.20,
+                tokens=("777", "778"))]
+    gamma.history["777"] = _daily_rows([0.255, 0.38, 0.30, 0.09], 0.505, 0.195, 4)
+    h = pm.market("bitcoin-above-48k-on-december-24-2026", 4, now=NOW)["history"]
+    assert h["daily_pct"] == [["2026-12-19", 38.0], ["2026-12-20", 30.0], ["2026-12-21", 9.0],
+                              ["2026-12-22", 50.5], ["2026-12-23", 19.5]]
+    assert h["biggest_moves"] == [{"date": "2026-12-22", "change_pp": 41.5},
+                                  {"date": "2026-12-23", "change_pp": -31.0},
+                                  {"date": "2026-12-21", "change_pp": -21.0}]
+    assert h["net_change_pp"] == -18.5 and h["high_pct"] == 50.5 and h["low_pct"] == 9.0
+
+
+def test_history_view_reads_each_point_as_the_close_of_the_second_before():
+    stamps = [(TODAY0 - 2 * DAY, 0.30), (TODAY0 - DAY, 0.09), (TODAY0 - 60, 0.505)]
+    h = pm._history_view(stamps, 2, NOW, None)
+    assert h["daily_pct"] == [["2026-12-21", 9.0], ["2026-12-22", 50.5]]
+    assert "live" not in h["basis"], "no live price: the last entry is a close"
+    # A history that runs into today (the 30-day path) keeps its live point as today.
+    h = pm._history_view(stamps + [(int(NOW), 0.2)], 2, NOW, None)
+    assert h["daily_pct"][-1] == ["2026-12-23", 20.0]
+
+
+def test_a_month_of_history_asks_for_the_relative_window_and_yesterdays_close(gamma):
     gamma.markets[("id", "559651")] = [RECESSION[0]["markets"][0]]
-    pm.market("559651", 30, now=NOW)
-    assert "interval=1m" in gamma.calls[-1]
+    opens = [0.40 - 0.002 * i for i in range(29)]  # 11-24 .. 12-22 opens
+    gamma.history["111"] = _daily_rows(opens, 0.29, 0.31, 29)
+    h = pm.market("559651", 30, now=NOW)["history"]
+    hist = [c for c in gamma.calls if "prices-history" in c]
+    assert len(hist) == 2 and "interval=1m" in hist[0] and "end=" not in hist[0]
+    assert f"start={TODAY0 - DAY}" in hist[1] and f"end={TODAY0}" in hist[1]
+    assert h["daily_pct"][-2] == ["2026-12-22", 29.0], "yesterday's close, from the tail request"
+    assert h["daily_pct"][-1] == ["2026-12-23", 30.5], "today is the market's live price"
+    assert h["daily_pct"][0] == ["2026-11-23", 40.0]
+    assert len(h["daily_pct"]) == 31
+
+
+def test_history_cached_before_midnight_is_not_reused_after_it(gamma):
+    gamma.markets[("slug", "us-recession-by-end-of-2027")] = [RECESSION[0]["markets"][0]]
+    gamma.history["111"] = _recession_history()
+    pm.market("us-recession-by-end-of-2027", 7, now=TODAY0 + DAY - 300)  # 23:55
+    pm.market("us-recession-by-end-of-2027", 7, now=TODAY0 + DAY + 300)  # 00:05
+    hist = [c for c in gamma.calls if "prices-history" in c]
+    assert len(hist) == 2 and f"end={TODAY0 + DAY}" in hist[1]
 
 
 def test_history_failure_still_returns_the_market(gamma):

@@ -3189,7 +3189,8 @@ async def polymarket_market(
 
     The odds in %, spread, volume, liquidity, a quality grade (thin markets
     mislead), the start of the resolution rules, and the probability at each
-    day's close with the net change and the three largest daily moves. An
+    UTC day's close (the last entry is today's live price) with the net change
+    and the three largest daily moves, each dated by the day it happened. An
     event slug returns its markets instead. Crowd prices, not forecasts.
     """
     try:

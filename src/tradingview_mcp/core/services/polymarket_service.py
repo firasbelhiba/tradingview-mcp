@@ -46,7 +46,7 @@ import urllib.parse
 import urllib.request
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from tradingview_mcp.core.errors import ErrorCode, make_error
@@ -491,27 +491,40 @@ def _lookup_event(slug: str, now: Optional[float] = None) -> Tuple[List[dict], O
 
 
 def _history(token: str, days: int, now: float) -> Tuple[List[Tuple[int, float]], Optional[float]]:
+    """A token's daily price points, as (timestamp, price), oldest first.
+
+    A daily bucket stamped 00:00 UTC on day D holds the price at the START of
+    D, which is D-1's close (checked against hourly buckets). Without ``end``
+    the API also swaps today's 00:00 bucket for the live price, so the last
+    full day's close never shows; ending the window at today's 00:00 makes
+    the final point that close, stamped 23:59. ``end`` is refused past 15
+    days and with ``interval``, so a longer window adds a one-day request
+    for yesterday's close."""
     day = 86_400
+    today0 = int(now // day * day)
+    tail = {"token_id": token, "start": today0 - day, "end": today0, "bucket_seconds": day}
     if days <= 15:
-        params: Dict[str, Any] = {"token_id": token, "start": int((now - days * day) // day * day),
-                                  "bucket_seconds": day}
+        requests = [dict(tail, start=int((now - days * day) // day * day))]
     else:
-        params = {"token_id": token, "interval": "1m", "bucket_seconds": day}
+        requests = [{"token_id": token, "interval": "1m", "bucket_seconds": day}, tail]
 
     def produce() -> List[Tuple[int, float]]:
-        payload = _fetch(_DATA, "/v2/prices-history", params)
-        rows = payload.get("data") if isinstance(payload, dict) else None
-        if not isinstance(rows, list):
-            raise PolymarketUnavailable("prices-history answered in an unexpected shape",
-                                        retryable=False)
-        points = []
-        for r in rows:
-            ts, price = _f((r or {}).get("timestamp")), _f((r or {}).get("price"))
-            if ts is not None and price is not None and 0.0 <= price <= 1.0:
-                points.append((int(ts), price))
-        return sorted(points)
+        points: Dict[int, float] = {}  # by timestamp; the bounded tail wins a tie
+        for params in requests:
+            payload = _fetch(_DATA, "/v2/prices-history", params)
+            rows = payload.get("data") if isinstance(payload, dict) else None
+            if not isinstance(rows, list):
+                raise PolymarketUnavailable("prices-history answered in an unexpected shape",
+                                            retryable=False)
+            for r in rows:
+                ts, price = _f((r or {}).get("timestamp")), _f((r or {}).get("price"))
+                if ts is not None and price is not None and 0.0 <= price <= 1.0:
+                    points[int(ts)] = price
+        return sorted(points.items())
 
-    return _cached(("history", token, days), _TTL_S["history"], produce, now)
+    # Keyed by the UTC day too: an answer cached before midnight lacks the
+    # close of the day that has just ended.
+    return _cached(("history", token, days, today0), _TTL_S["history"], produce, now)
 
 
 # ── 1. Search ─────────────────────────────────────────────────────────────────
@@ -961,27 +974,35 @@ def _parse_ref(ref: str) -> Tuple[Optional[str], Optional[str], str]:
 
 def _history_view(points: List[Tuple[int, float]], days: int, t: float,
                   current: Optional[float] = None) -> Optional[dict]:
-    """Daily closes over the window; today's point is the live price when the
-    history has not caught up yet."""
-    if not points:
-        return None
+    """The probability at each UTC day's close over the window, then today's
+    live price; each move is dated by the day it happened.
+
+    A point is the close of the day its timestamp minus one second falls in:
+    a bucket stamped 00:00 on D is D-1's close, and the 23:59 point that ends
+    the window is yesterday's. ``days`` moves are kept, from the close
+    ``days`` days back to now."""
+    today = datetime.fromtimestamp(t, timezone.utc).date()
+    first = today - timedelta(days=days)
     by_day: "OrderedDict[str, float]" = OrderedDict()
-    for ts, price in points:
-        if ts < t - (days + 1) * 86_400:
-            continue
-        by_day[datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d")] = price
-    today = datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d")
-    if by_day and current is not None and today not in by_day:
-        by_day[today] = current
-    series = list(by_day.items())
-    if not series:
+    for ts, price in points:  # oldest first, so a later stamp for the same day wins
+        day = datetime.fromtimestamp(ts - 1, timezone.utc).date()
+        if first <= day < today:
+            by_day[day.isoformat()] = price
+    if not by_day:
         return None
+    live = [p for ts, p in points if datetime.fromtimestamp(ts - 1, timezone.utc).date() == today]
+    basis = "probability at each UTC day's close"
+    if current is not None or live:
+        by_day[today.isoformat()] = current if current is not None else live[-1]
+        basis += "; the last entry is today's live price"
+    series = list(by_day.items())
     moves = [{"date": d2, "change_pp": round((p2 - p1) * 100.0, 1)}
              for (_, p1), (d2, p2) in zip(series, series[1:])]
     moves = [m for m in moves if abs(m["change_pp"]) >= 0.1]
     moves.sort(key=lambda m: -abs(m["change_pp"]))
     prices = [p for _, p in series]
     return {
+        "basis": basis,
         "daily_pct": [[d, _pct(p)] for d, p in series],
         "net_change_pp": round((prices[-1] - prices[0]) * 100.0, 1),
         "high_pct": _pct(max(prices)),
@@ -991,7 +1012,8 @@ def _history_view(points: List[Tuple[int, float]], days: int, t: float,
 
 
 def market(slug_or_id: str, history_days: int = 7, now: Optional[float] = None) -> dict:
-    """One market's odds with a compact daily probability history."""
+    """One market's odds with its probability at each UTC day's close over
+    ``history_days`` days, then today's live price, and the biggest daily moves."""
     ref = (slug_or_id or "").strip()
     if not ref or len(ref) > 300:
         return make_error(ErrorCode.INVALID_PARAMETER,
