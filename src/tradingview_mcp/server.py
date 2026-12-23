@@ -3652,7 +3652,8 @@ async def _arena_data(request):
         return PlainTextResponse("Not Found", status_code=404)
     payload = await asyncio.to_thread(dashboard.data, request.query_params.get("a"),
                                       request.query_params.get("trades"),
-                                      request.query_params.get("agent"))
+                                      request.query_params.get("agent"),
+                                      request.query_params.get("agent_trades"))
     return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
 

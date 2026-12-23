@@ -3,7 +3,7 @@ The arena dashboard — one web page to watch the war.
 
 Served by the MCP server itself at ``/arena/<key>`` (the page),
 ``/arena/<key>/data`` (its numbers as JSON) and
-``/arena/<key>/export/{trades,equity}.csv`` (downloads). The key is random
+``/arena/<key>/export/{trades,equity,runs}.csv`` (downloads). The key is random
 and only the owner's tools reveal it; on a hosted server the page also sits
 behind the same secret path as the connector. Read-only: nothing on it trades.
 
@@ -29,8 +29,9 @@ The page shows, refreshed every minute while the tab is open:
   * each agent's last runs (when, how long, tokens, what it said).
 
 ``?agent=<name>`` turns the page into one agent's view: its equity and
-drawdown, every trade with its first stop, each stop move and why it
-closed, its numbers in R, its journal and its last runs with their errors.
+drawdown, its trades (newest 500, then "show more") with their first stop,
+each stop move and why they closed, its numbers in R, its P&L by coin and
+by long/short, its journal and its last runs with their errors.
 
 Times are in UTC or the visitor's local time, and say which. Long arenas
 are thinned to about 600 points per line so the payload and the chart stay
@@ -439,7 +440,7 @@ def trade_results(closed: List[Dict[str, Any]],
 
 # ── One agent's own view ──────────────────────────────────────────────────────
 
-DRILL_TRADES = 500     # an agent's trades on its own view, newest first
+DRILL_TRADES = 500     # an agent's trades on its own view by default, newest first
 DRILL_RUNS = 20
 DRILL_NOTES = 50
 LEVELS_KEPT = 10       # stop (and target) levels shown per trade: the first and the latest
@@ -458,6 +459,37 @@ def _levels(space: str, ids: List[int]) -> Dict[int, List[Dict[str, Any]]]:
         return service.in_space(space, read)
     except Exception:  # noqa: BLE001  a missing history must not break the page
         return {}
+
+
+def drill_limit(raw: Any) -> int:
+    """How many of the agent's trades its view sends ("show more" asks for
+    more, up to the page's cap)."""
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        return DRILL_TRADES
+    return max(1, min(n, TRADES_MAX))
+
+
+def pnl_by(closed: List[Dict[str, Any]], key: str) -> List[Dict[str, Any]]:
+    """Closed-trade P&L grouped by ``key`` ("symbol" or "side"), best first:
+    trades, wins and net P&L (after fees and funding) for each."""
+    groups: Dict[str, Dict[str, Any]] = {}
+    for p in closed:
+        name = str(p.get(key) or "?")
+        g = groups.setdefault(name, {key: name, "trades": 0, "wins": 0, "pnl": 0.0,
+                                     "fees": 0.0})
+        pnl = float(p.get("realised_pnl") or 0.0)
+        g["trades"] += 1
+        g["wins"] += 1 if pnl > 0 else 0
+        g["pnl"] += pnl
+        g["fees"] += float(p.get("entry_fee") or 0) + float(p.get("exit_fee") or 0)
+    out = sorted(groups.values(), key=lambda g: (-g["pnl"], g[key]))
+    for g in out:
+        g["pnl"] = round(g["pnl"], 2) + 0.0
+        g["fees"] = round(g["fees"], 2) + 0.0
+        g["win_rate_pct"] = round(g["wins"] / g["trades"] * 100, 1)
+    return out
 
 
 def _level_rows(levels: List[Dict[str, Any]], kind: str) -> List[Dict[str, Any]]:
@@ -498,14 +530,15 @@ def _drill_notes(agent: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 
 def agent_drill(agent: Dict[str, Any], positions: List[Dict[str, Any]],
-                now_ms: int) -> Dict[str, Any]:
-    """One agent in full: every trade with its first stop, each stop move
-    and why it closed, its numbers (in R where trades have a first stop),
-    the spread of its results, its journal and its last runs."""
+                now_ms: int, limit: int = DRILL_TRADES) -> Dict[str, Any]:
+    """One agent in full: its newest ``limit`` trades with their first stop,
+    each stop move and why they closed, its numbers (in R where trades have
+    a first stop), its P&L by coin and by side, the spread of its results,
+    its journal and its last runs."""
     from tradingview_mcp.core.arena import rulebots
 
     rows = sorted(positions, key=lambda p: (p["opened_ms"], p["id"]), reverse=True)
-    shown = rows[:DRILL_TRADES]
+    shown = rows[:limit]
     levels = _levels(agent["space"], [p["id"] for p in shown])
     trades = []
     for p in shown:
@@ -543,8 +576,11 @@ def agent_drill(agent: Dict[str, Any], positions: List[Dict[str, Any]],
             "avg_hold_hours": round(sum(holds) / len(holds), 1) if holds else None,
         },
         "results": trade_results(closed),
+        "pnl_by_symbol": pnl_by(closed, "symbol"),
+        "pnl_by_side": pnl_by(closed, "side"),
         "trades": trades,
         "trades_total": len(rows),
+        "trades_limit": limit,
         "markers": marks,
         "markers_total": marks_total,
         "journal": _drill_notes(agent),
@@ -566,7 +602,7 @@ def _head_to_head(record: Dict[str, Any], closed: Dict[str, int]) -> Dict[str, A
 
 # ── CSV downloads ─────────────────────────────────────────────────────────────
 
-EXPORTS = ("trades", "equity")
+EXPORTS = ("trades", "equity", "runs")
 _TRADE_COLUMNS = (
     "agent", "model", "position_id", "symbol", "market", "side", "leverage",
     "quantity", "notional", "entry_price", "initial_stop", "stop_loss",
@@ -576,6 +612,12 @@ _TRADE_COLUMNS = (
 _EQUITY_COLUMNS = (
     "hour_utc", "hour_ms", "series", "kind", "equity", "ai_cost_to_date_usd",
     "equity_after_ai_cost", "cash", "open_positions", "btc_price",
+)
+_RUN_COLUMNS = (
+    "agent", "agent_model", "run_id", "started_at", "finished_at", "seconds",
+    "model", "answered_by", "input_tokens", "output_tokens", "cache_read_tokens",
+    "cache_write_tokens", "tool_calls", "cost_usd", "skipped", "skip_count",
+    "summary", "error",
 )
 
 
@@ -603,9 +645,10 @@ def _csv(columns: Tuple[str, ...], rows: List[Dict[str, Any]]) -> str:
 
 
 def export_csv(arena_name: Optional[str], name: str) -> Optional[Tuple[str, str]]:
-    """``(filename, csv text)`` for ``trades.csv`` or ``equity.csv`` of one
-    arena (the newest if not named); None for anything else. Every trade and
-    every recorded hour: no cap, unlike the page."""
+    """``(filename, csv text)`` for ``trades.csv``, ``equity.csv`` or
+    ``runs.csv`` of one arena (the newest if not named); None for anything
+    else. Every trade, every recorded hour and every run: no cap, unlike the
+    page."""
     import re
 
     from tradingview_mcp.core.arena import rulebots
@@ -634,6 +677,20 @@ def export_csv(arena_name: Optional[str], name: str) -> Optional[Tuple[str, str]
                 })
         rows.sort(key=lambda r: (r["opened_at"] or "", r["agent"], r["position_id"]))
         text = _csv(_TRADE_COLUMNS, rows)
+    elif what == "runs":
+        for agent in agents:
+            for r in store.list_runs(agent["id"], 1_000_000):
+                rows.append({
+                    **{k: r.get(k) for k in _RUN_COLUMNS},
+                    "agent": agent["name"], "agent_model": agent.get("model"),
+                    "run_id": r["id"], "started_ms": r["started_ms"],
+                    "started_at": store.iso(r["started_ms"]),
+                    "finished_at": store.iso(r.get("finished_ms")),
+                    "seconds": (round((r["finished_ms"] - r["started_ms"]) / 1000, 1)
+                                if r.get("finished_ms") else None),
+                })
+        rows.sort(key=lambda r: (r["started_ms"], r["agent"], r["run_id"]))
+        text = _csv(_RUN_COLUMNS, rows)
     else:
         for agent in agents:
             kind = "rule bot" if rulebots.is_rule(agent.get("model")) else "claude agent"
@@ -741,10 +798,10 @@ def agent_journal(agent: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def data(arena_name: Optional[str] = None, trades: Any = None,
-         agent: Optional[str] = None) -> Dict[str, Any]:
+         agent: Optional[str] = None, agent_trades: Any = None) -> Dict[str, Any]:
     """Everything the page draws for one arena (the newest if not named).
     ``trades`` is how many trades to send, newest first; ``agent`` adds that
-    agent's own view (``drill``)."""
+    agent's own view (``drill``), with ``agent_trades`` of its trades."""
     wanted = str(agent or "").strip().lower()[:40]  # before the loops below reuse the name
     arenas = store.list_arenas() if store.db_path().exists() else []
     out: Dict[str, Any] = {
@@ -811,7 +868,8 @@ def data(arena_name: Optional[str] = None, trades: Any = None,
     since[bench_name] = chosen["starts_ms"]
     picked = next((a for a in agents if a["name"] == wanted), None)
     if wanted:
-        out["drill"] = agent_drill(picked, positions[picked["name"]], now) if picked else None
+        out["drill"] = (agent_drill(picked, positions[picked["name"]], now,
+                                    drill_limit(agent_trades)) if picked else None)
         if not picked:
             out["drill_missing"] = wanted
     out.update({
@@ -977,6 +1035,9 @@ let chosen = PARAMS.get("a");
 let agentView = PARAMS.get("agent") || null;
 const TRADES_DEFAULT = 100, TRADES_MAX = 5000;
 let tradesWanted = Math.min(TRADES_MAX, Math.max(1, parseInt(PARAMS.get("trades"), 10) || TRADES_DEFAULT));
+// How many of one agent's trades its own view asks for.
+const DRILL_DEFAULT = 500;
+let drillWanted = Math.min(TRADES_MAX, Math.max(1, parseInt(PARAMS.get("agent_trades"), 10) || DRILL_DEFAULT));
 
 const fmt = (n, d = 2) => n == null ? "–" :
   Number(n).toLocaleString(undefined, {minimumFractionDigits: d, maximumFractionDigits: d});
@@ -1426,8 +1487,11 @@ function levelsLine(t) {
 
 function drillTrades(dr) {
   if (!dr.trades.length) return '<div class="empty">No trades yet.</div>';
-  const head = dr.trades_total > dr.trades.length
-    ? `<div class="note" style="margin:0 0 6px">Showing the newest ${fmt(dr.trades.length, 0)} of ${fmt(dr.trades_total, 0)} trades; the CSV has them all.</div>` : "";
+  const shown = dr.trades.length, total = dr.trades_total ?? shown;
+  // As for the arena's trades: never more than the server will send.
+  const more = Math.min(500, total - shown, TRADES_MAX - shown);
+  const head = total > shown
+    ? `<div class="note" style="margin:0 0 6px">Showing the newest ${fmt(shown, 0)} of ${fmt(total, 0)} trades${more > 0 ? "" : " (the most this page shows)"}; the CSV has them all.${more > 0 ? ` <button type="button" class="more" data-drill-more="${shown + more}">Show ${fmt(more, 0)} more</button>` : ""}</div>` : "";
   return head + '<div class="feed" data-scroll="drill-trades">' + dr.trades.map(t => {
     const res = t.status === "closed"
       ? `<span class="${cls(t.realised_pnl)}">${signed(t.realised_pnl)}</span>${t.r_multiple != null ? ` <span class="${cls(t.r_multiple)}">(${signed(t.r_multiple)}R)</span>` : t.pct_of_size != null ? ` <span class="note">(${signed(t.pct_of_size)}% of size)</span>` : ""} <span class="tag">${esc(t.close_reason)}</span> at ${price(t.exit_price)}`
@@ -1458,6 +1522,15 @@ function drillNumbers(s) {
     ${r("Longest losing streak", fmt(s.longest_losing_streak ?? 0, 0) + " trades")}
     ${r("Average time in a trade", s.avg_hold_hours == null ? "–" : fmt(s.avg_hold_hours, 1) + " h")}
   </tbody></table><div class="note">Measured from the closed trades in its wallet; P&amp;L is net of fees and funding.</div>`;
+}
+
+// Closed-trade P&L grouped by coin or by side, best first.
+function pnlGroups(groups, key, label) {
+  if (!groups || !groups.length) return '<div class="empty">No closed trades yet.</div>';
+  const name = g => key === "side" ? esc(String(g.side).toUpperCase()) : esc(g[key]);
+  return `<div class="scroll" data-scroll="drill-by-${key}"><table><thead><tr><th>${label}</th><th>Trades</th><th>Won</th><th>P&amp;L</th><th>Fees</th></tr></thead><tbody>` +
+    groups.map(g => `<tr><td>${name(g)}</td><td>${fmt(g.trades, 0)}</td><td>${fmt(g.win_rate_pct, 0)}%</td>` +
+      `<td class="${cls(g.pnl)}">${signed(g.pnl)}</td><td>${fmt(g.fees)}</td></tr>`).join("") + "</tbody></table></div>";
 }
 
 function drillJournal(notes) {
@@ -1494,10 +1567,12 @@ function drill(d) {
     <div class="panel w12"><h2>Drawdown from peak</h2>${agentDdChart(d, name)}</div>
     <div class="panel w6"><h2>Numbers</h2>${drillNumbers(dr.stats)}</div>
     <div class="panel w6"><h2>Trade results</h2>${dr.results && dr.results.trades ? `<span class="tag">${dr.results.unit === "R" ? "in R" : "in % of size"}</span>` + histo(dr.results, true) + `<div class="note">${resultLine(dr.results)}</div>` + RESULTS_NOTE : '<div class="empty">No closed trades yet.</div>'}</div>
+    <div class="panel w6"><h2>P&amp;L by coin</h2>${pnlGroups(dr.pnl_by_symbol, "symbol", "Coin")}</div>
+    <div class="panel w6"><h2>Long vs short</h2>${pnlGroups(dr.pnl_by_side, "side", "Side")}<div class="note">Closed trades, net of fees and funding.</div></div>
     ${dr.rule_bot ? "" : `<div class="panel w12"><h2>Head to head, after AI cost</h2>${headToHead(d, name)}</div>`}
     <div class="panel w12"><h2>Trades ${exportLink("trades")}</h2>${drillTrades(dr)}</div>
     <div class="panel w6"><h2>Journal</h2>${drillJournal(dr.journal)}</div>
-    <div class="panel w6"><h2>Last runs</h2>${drillRuns(dr.runs)}</div>`;
+    <div class="panel w6"><h2>Last runs ${exportLink("runs")}</h2>${drillRuns(dr.runs)}</div>`;
 }
 
 function pausedNote(p) {
@@ -1577,7 +1652,7 @@ function render(d) {
     <div class="panel w6"><h2>P&amp;L by day</h2>${pnlTable(d.daily_pnl, "Day (UTC)", dayLabel, "day")}</div>
     <div class="panel w6"><h2>P&amp;L by hour, last 24</h2>${pnlTable(d.hourly_pnl, "Hour (" + zoneLabel() + ")", hourLabel, "hour")}</div>
     <div class="panel w8"><h2>Trades ${exportLink("trades")}</h2>${trades(d)}</div>
-    <div class="panel w4"><h2>Agents</h2><div class="feed" data-scroll="agents">${agents(d)}</div></div>`;
+    <div class="panel w4"><h2>Agents ${exportLink("runs")}</h2><div class="feed" data-scroll="agents">${agents(d)}</div></div>`;
 }
 
 // What redrawing would otherwise throw away: which journals are open, how
@@ -1605,6 +1680,7 @@ function query() {
   if (chosen) q.set("a", chosen);
   if (tradesWanted !== TRADES_DEFAULT) q.set("trades", tradesWanted);
   if (agentView) q.set("agent", agentView);
+  if (agentView && drillWanted !== DRILL_DEFAULT) q.set("agent_trades", drillWanted);
   const s = q.toString();
   return s ? "?" + s : "";
 }
@@ -1707,13 +1783,13 @@ tzPick.addEventListener("change", e => {
   if (lastData) { const view = saveView(); render(lastData); restoreView(view); }
 });
 document.getElementById("pick").addEventListener("change", e => {
-  chosen = e.target.value; tradesWanted = TRADES_DEFAULT; agentView = null;
+  chosen = e.target.value; tradesWanted = TRADES_DEFAULT; agentView = null; drillWanted = DRILL_DEFAULT;
   history.replaceState(null, "", location.pathname + query()); load();
 });
 // Opening an agent's view (or going back) is a step in the browser's
 // history, so Back returns to where the visitor was.
 function openAgent(name) {
-  agentView = name || null; markPicked = null;
+  agentView = name || null; markPicked = null; drillWanted = DRILL_DEFAULT;
   if (history.pushState) history.pushState(null, "", location.pathname + query());
   else history.replaceState(null, "", location.pathname + query());
   load();
@@ -1721,6 +1797,7 @@ function openAgent(name) {
 if (window.addEventListener) window.addEventListener("popstate", () => {
   const q = new URLSearchParams(location.search);
   agentView = q.get("agent") || null;
+  drillWanted = Math.min(TRADES_MAX, Math.max(1, parseInt(q.get("agent_trades"), 10) || DRILL_DEFAULT));
   if (q.get("a")) chosen = q.get("a");
   load();
 });
@@ -1739,9 +1816,11 @@ document.addEventListener("click", e => {
     openAgent(who.dataset.agent);
     return;
   }
-  const more = e.target.closest("[data-more]");
+  const drillMore = e.target.closest("[data-drill-more]");
+  const more = drillMore || e.target.closest("[data-more]");
   if (!more) return;
-  tradesWanted = Math.min(TRADES_MAX, tradesWanted + Number(more.dataset.more));
+  if (drillMore) drillWanted = Math.min(TRADES_MAX, Number(drillMore.dataset.drillMore) || DRILL_DEFAULT);
+  else tradesWanted = Math.min(TRADES_MAX, tradesWanted + Number(more.dataset.more));
   more.dataset.label = more.textContent;
   more.disabled = true; more.textContent = "Loading…"; moreButton = more;
   history.replaceState(null, "", location.pathname + query()); load();

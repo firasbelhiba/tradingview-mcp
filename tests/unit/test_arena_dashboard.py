@@ -1394,3 +1394,129 @@ def test_clicking_an_agent_opens_its_view_and_picking_an_arena_leaves_it(tmp_pat
     assert out["prevented"] is True and out["asked"].endswith("agent=alpha")
     assert "agent=" not in out["after_pick"], "another arena starts on its overview"
     assert out["new_tab_requests"] == 3, "a ctrl-click is left to the browser"
+
+
+# ── The agent view's P&L by coin and side, its paged trades, runs.csv ─────────
+
+def test_pnl_by_coin_and_by_side_best_first():
+    closed = [
+        {"symbol": "BTCUSDT", "side": "long", "realised_pnl": 40.0, "entry_fee": 0.5,
+         "exit_fee": 0.5},
+        {"symbol": "ETHUSDT", "side": "short", "realised_pnl": -25.0, "entry_fee": 0.2,
+         "exit_fee": 0.3},
+        {"symbol": "BTCUSDT", "side": "short", "realised_pnl": -10.0, "entry_fee": 0.1,
+         "exit_fee": 0.1},
+    ]
+    assert dashboard.pnl_by(closed, "symbol") == [
+        {"symbol": "BTCUSDT", "trades": 2, "wins": 1, "pnl": 30.0, "fees": 1.2,
+         "win_rate_pct": 50.0},
+        {"symbol": "ETHUSDT", "trades": 1, "wins": 0, "pnl": -25.0, "fees": 0.5,
+         "win_rate_pct": 0.0}]
+    sides = dashboard.pnl_by(closed, "side")
+    assert [(s["side"], s["pnl"], s["trades"]) for s in sides] == [("long", 40.0, 1),
+                                                                  ("short", -35.0, 2)]
+    assert dashboard.pnl_by([], "symbol") == []
+
+
+def _paged_war(monkeypatch):
+    """_traded_war() plus two open longs for alpha, so it has three trades."""
+    arena, pid = _traded_war(monkeypatch)
+    _marks_at(monkeypatch, {"BTCUSDT": 104.0, "ETHUSDT": 100.0, "SOLUSDT": 100.0})
+    _more_trades(arena, ["ETHUSDT", "SOLUSDT"])
+    return arena, pid
+
+
+def test_the_agent_view_pages_its_trades_and_splits_its_pnl(monkeypatch):
+    _paged_war(monkeypatch)
+    dr = dashboard.data("war", agent="alpha", agent_trades="2")["drill"]
+    assert dr["trades_total"] == 3 and dr["trades_limit"] == 2
+    assert [t["symbol"] for t in dr["trades"]] == ["SOLUSDT", "ETHUSDT"], "newest first"
+    [coin] = dr["pnl_by_symbol"]  # closed trades only
+    assert coin["symbol"] == "BTCUSDT" and coin["trades"] == 1 and coin["pnl"] > 0
+    assert [(s["side"], s["wins"]) for s in dr["pnl_by_side"]] == [("long", 1)]
+    full = dashboard.data("war", agent="alpha")["drill"]
+    assert full["trades_limit"] == dashboard.DRILL_TRADES and len(full["trades"]) == 3
+    assert dashboard.drill_limit(None) == dashboard.DRILL_TRADES == 500
+    assert dashboard.drill_limit("lots") == 500 and dashboard.drill_limit("0") == 1
+    assert dashboard.drill_limit("999999") == dashboard.TRADES_MAX
+
+
+@pytest.mark.asyncio
+async def test_the_runs_csv_has_every_run_behind_the_key(monkeypatch):
+    import csv
+    import io
+
+    arena, _ = _traded_war(monkeypatch)
+    alpha = store.agent_by_name(arena["id"], "alpha")
+    run = store.start_run(alpha["id"], "claude-sonnet-5-6")
+    store.finish_run(run, summary="=cmd|' /C calc'!A0", input_tokens=7, output_tokens=3,
+                     cost_usd=0.25)
+    key = store.dashboard_key()
+    assert (await _get("/arena/wrong/export/runs.csv?a=war")).status_code == 404
+    got = await _get(f"/arena/{key}/export/runs.csv?a=war")
+    assert got.status_code == 200 and got.headers["content-type"].startswith("text/csv")
+    assert got.headers["content-disposition"] == 'attachment; filename="war-runs.csv"'
+    assert got.headers["cache-control"] == "no-store"
+    rows = list(csv.DictReader(io.StringIO(got.content.decode("utf-8-sig"))))
+    assert len(rows) == 3 and {r["agent"] for r in rows} == {"alpha"}
+    assert [int(r["run_id"]) for r in rows] == sorted(int(r["run_id"]) for r in rows)
+    assert rows[0]["summary"] == "opened a long" and rows[0]["input_tokens"] == "1000"
+    assert rows[0]["tool_calls"] == "4" and rows[0]["started_at"].endswith("+00:00")
+    assert rows[1]["error"] == "overloaded <b>529</b>"
+    assert rows[2]["summary"].startswith("'=cmd"), "no formula reaches the spreadsheet"
+    assert rows[2]["cost_usd"] == "0.25" and rows[2]["agent_model"]
+    data = await _get(f"/arena/{key}/data?a=war&agent=alpha&agent_trades=1")
+    assert data.json()["drill"]["trades_limit"] == 1, "the route passes agent_trades"
+
+
+@needs_node
+def test_the_matrix_draws_each_agents_own_cell_as_a_dash_and_its_days(tmp_path, monkeypatch):
+    _traded_war(monkeypatch)
+    d = dashboard.data("war")
+    cell = d["head_to_head"]["rows"][0]["cells"][1]  # alpha against beta
+    assert cell["vs"] == "beta"
+    cell.update(days_compared=3, days_ahead_pct=66.7)
+    html = _run_page(tmp_path, [{"status": 200, "body": d}])[0]["main"]
+    assert '<td data-label="vs alpha" class="self"' in html
+    assert "67% of 3 days" in html and "/arena/k/export/runs.csv?a=war" in html
+    assert "undefined" not in html and "NaN" not in html
+
+
+@needs_node
+def test_the_agent_view_draws_pnl_by_coin_and_side_and_offers_more_trades(tmp_path,
+                                                                          monkeypatch):
+    _paged_war(monkeypatch)
+    d = dashboard.data("war", agent="alpha", agent_trades="1")
+    html = _run_agent_page(tmp_path, [{"status": 200, "body": d}])[0]["main"]
+    for part in ("P&amp;L by coin", "Long vs short", "BTCUSDT", "LONG",
+                 "Showing the newest 1 of 3 trades", 'data-drill-more="3"', "Show 2 more",
+                 "/arena/k/export/runs.csv?a=war"):
+        assert part in html, part
+    assert "undefined" not in html and "NaN" not in html
+
+
+@needs_node
+def test_show_more_on_the_agent_view_asks_for_more_of_its_trades(tmp_path, monkeypatch):
+    bodies = _two_arenas(monkeypatch)
+    script = re.search(r"<script>(.*)</script>", dashboard.page(), re.S).group(1)
+    (tmp_path / "bodies.json").write_text(json.dumps(bodies), encoding="utf-8")
+    js = (_ASYNC_HARNESS.replace('search: ""', 'search: "?a=one&agent=alpha"')
+          .replace("/*PAGE*/", script).replace("/*SCENARIO*/", """
+  answer(0, "one"); await tick();
+  const btn = {dataset: {drillMore: "1000"}, textContent: "Show 500 more"};
+  docListeners.click({target: {closest: sel => sel === "[data-drill-more]" ? btn : null}});
+  out.more = pending[1].url; out.loading = btn.textContent;
+  answer(1, "one"); await tick();
+  const back = {dataset: {agent: ""}};
+  docListeners.click({target: {closest: sel => sel === "[data-agent]" ? back : null},
+                      preventDefault() {}});
+  out.back = pending[2].url;
+"""))
+    (tmp_path / "scenario.js").write_text(js, encoding="utf-8")
+    done = subprocess.run(["node", str(tmp_path / "scenario.js"), str(tmp_path / "bodies.json")],
+                          capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert done.returncode == 0, done.stderr
+    out = json.loads(done.stdout)
+    assert out["more"].endswith("?a=one&agent=alpha&agent_trades=1000"), out["more"]
+    assert out["loading"] == "Loading…"
+    assert "agent" not in out["back"], "the arena's view starts without the agent's paging"
