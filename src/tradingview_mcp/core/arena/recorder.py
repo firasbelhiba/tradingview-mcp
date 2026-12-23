@@ -12,6 +12,10 @@ A background thread that, every few minutes, for each arena that is running
   * records the benchmark: the starting balance held in BTC from the price
     at the arena's start.
 
+Each pass writes the time to the "heartbeat-recorder" setting, so the
+standings, /health and server_status can tell a stalled recorder from a
+quiet market.
+
 Runs whenever an arena exists, independent of Telegram. Settings:
 
   TRADINGVIEW_MCP_ARENA_TICK_MINUTES   minutes between ticks, default 5
@@ -52,6 +56,34 @@ def _benchmark_price(symbol: str) -> Optional[float]:
         return None
 
 
+def _start_price(arena: Dict[str, Any], at_ms: int) -> Optional[float]:
+    """BTC's price when the arena started: the open of the bar holding the
+    start, when this first tick comes more than a minute after it (a tick
+    every few minutes, or a server that was down at the start). Else, or if
+    no bar can be had, the price now."""
+    starts = int(arena["starts_ms"])
+    if at_ms - starts > 60_000:
+        try:
+            from tradingview_mcp.core.services import paper_pricing as px
+
+            bars, _ = px.bars_since(arena["benchmark"], starts, "spot", now_ms=at_ms)
+            first = bars[0] if bars else None
+            if first and first.get("open_ms") is not None and first["open_ms"] <= starts \
+                    and first.get("open"):
+                return float(first["open"])
+        except Exception as exc:  # noqa: BLE001
+            _note(f"price at the start of {arena['name']} unavailable: {exc}")
+    return _benchmark_price(arena["benchmark"])
+
+
+def beat(now_ms: Optional[int] = None) -> None:
+    """Note that the recorder made a pass. Only where an arena store
+    exists: a server with no arena gets no arena file."""
+    if store.db_path().exists():
+        store.set_setting("heartbeat-recorder",
+                          str(now_ms if now_ms is not None else store.now_ms()))
+
+
 def _agent_numbers() -> Optional[Dict[str, Any]]:
     """Settle and value the wallet of the space this runs in."""
     from tradingview_mcp.core.arena import rules
@@ -85,7 +117,7 @@ def record_arena(arena: Dict[str, Any], at_ms: Optional[int] = None) -> Dict[str
     done = {"agents": 0, "failed": 0}
 
     if arena.get("benchmark_start") is None:
-        price = _benchmark_price(arena["benchmark"])
+        price = _start_price(arena, at_ms)
         if price:
             store.update_arena(arena["id"], benchmark_start=price)
             arena = {**arena, "benchmark_start": price}
@@ -156,6 +188,7 @@ def tick() -> Dict[str, int]:
                 service.queue_final_report(arena)
         except Exception as exc:  # noqa: BLE001
             _note(f"{arena['name']}: tick failed: {type(exc).__name__}: {exc}")
+    beat(now)
     return {"arenas": count}
 
 

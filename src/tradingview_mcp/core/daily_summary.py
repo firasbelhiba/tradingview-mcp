@@ -270,7 +270,8 @@ def _arena_blocks() -> List[List[str]]:
         for r in rows[:6]:
             vs = r.get("vs_buy_and_hold_pct")
             lines.append(
-                f"{r['rank']}. {r['agent']} {r['return_pct']:+.2f}%"
+                (f"{r['rank']}." if r.get("rank") else "–")  # never run: no rank
+                + f" {r['agent']} {r['return_pct']:+.2f}%"
                 + (f" ({vs:+.2f}% vs BTC)" if vs is not None else "")
                 + f" · {r['trades']} trades")
         hold = ((board.get("benchmarks") or {}).get("buy_and_hold") or {}).get("return_pct")
