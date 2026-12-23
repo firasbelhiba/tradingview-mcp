@@ -308,7 +308,7 @@ ALL = [t.name for t in server.mcp._tool_manager.list_tools()]
 
 def test_with_no_tool_set_named_every_tool_is_offered():
     assert server.hidden_tools("", False, ALL) == set()
-    assert server._HIDDEN_TOOL_COUNT == 0 and len(ALL) == 106
+    assert server._HIDDEN_TOOL_COUNT == 0 and len(ALL) == 108
 
 
 def test_the_crypto_set_leaves_out_stocks_and_exchange_futures():
@@ -318,7 +318,9 @@ def test_the_crypto_set_leaves_out_stocks_and_exchange_futures():
                for n in hidden)
     for kept in ("coin_analysis", "crypto_trade_plan", "paper_wallet_status",
                  "lead_traders", "crypto_bubbles", "market_brief", "get_started",
-                 "funding_screener", "backtest_strategy"):
+                 "funding_screener", "backtest_strategy",
+                 "social_sentiment",
+                 "crypto_headlines"):
         assert kept not in hidden
 
 
