@@ -1681,6 +1681,97 @@ async def positioning(
         return exception_to_envelope(e, context="positioning")
 
 
+# ── Derivatives and on-chain context (free, keyless public feeds) ─────────────
+from tradingview_mcp.core.services import derivs_onchain_service as _derivs  # noqa: E402
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Options Snapshot", readOnlyHint=True, destructiveHint=False, openWorldHint=True))
+async def options_snapshot(
+    currency: Annotated[str, Field(description="BTC, ETH or SOL")] = "BTC",
+) -> dict:
+    """What crypto options are pricing, from Deribit's public API (no key).
+
+    DVOL (Deribit's 30-day implied volatility index) with its 7d/30d change,
+    1-year percentile and gap to realized vol; open interest by expiry and
+    put/call ratio; for the nearest major expiry the 1-sigma move priced in
+    and max pain; and a 25-delta skew estimated from mark IVs. Ends in a
+    one-line read. BTC and ETH have DVOL; SOL comes from Deribit's USDC book
+    and has none. Deribit only, the largest venue, not the whole market.
+
+    Returns:
+        dict with read, dvol, open_interest, next_expiries, major_expiry,
+        skew_25d, as_of, sources, unavailable_sources and basis (measured vs
+        estimated). On failure returns a structured error envelope.
+    """
+    try:
+        return await asyncio.to_thread(_derivs.options_snapshot, currency)
+    except Exception as e:
+        return exception_to_envelope(e, context="options_snapshot")
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Stablecoin Flows", readOnlyHint=True, destructiveHint=False, openWorldHint=True))
+async def stablecoin_flows() -> dict:
+    """USD stablecoin supply from DefiLlama's free API (no key).
+
+    Total supply and its 1d/7d/30d change, the two largest issuers, the
+    biggest 7-day movers, and supply on the largest chains, with a read:
+    dry powder rising (net minting) or falling (net redemptions). Supply is
+    a slow proxy for buying power; it does not show exchange flows.
+
+    Returns:
+        dict with read, trend_7d, total_supply_usd_b, change, largest,
+        movers_7d_b, chains, as_of, sources, unavailable_sources and basis.
+        On failure returns a structured error envelope.
+    """
+    try:
+        return await asyncio.to_thread(_derivs.stablecoin_flows)
+    except Exception as e:
+        return exception_to_envelope(e, context="stablecoin_flows")
+
+
+@mcp.tool(annotations=ToolAnnotations(title="BTC Dominance Trend", readOnlyHint=True, destructiveHint=False, openWorldHint=True))
+async def btc_dominance_trend() -> dict:
+    """BTC dominance and alt rotation, from free keyless feeds.
+
+    Dominance now from CoinGecko's free /global, with its 7d/30d change
+    estimated from the top 100 coins' returns; ETH/BTC and SOL/BTC trend from
+    Binance daily candles; how many top-50 alts beat BTC over 7d and 30d.
+    Ends in a rotation read (alt season, alts gaining, BTC season or mixed)
+    with a 30d and a 7d score. If CoinGecko fails, the read uses the pairs
+    alone and says dominance is unavailable.
+
+    Returns:
+        dict with read, rotation, week_7d, score, dominance, pairs,
+        alt_breadth, as_of, sources, unavailable_sources and basis. On
+        failure returns a structured error envelope.
+    """
+    try:
+        return await asyncio.to_thread(_derivs.btc_dominance_trend)
+    except Exception as e:
+        return exception_to_envelope(e, context="btc_dominance_trend")
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Chain Activity", readOnlyHint=True, destructiveHint=False, openWorldHint=True))
+async def chain_activity(
+    chain: Annotated[str, Field(description="bitcoin (the only chain supported)")] = "bitcoin",
+) -> dict:
+    """Bitcoin network load from mempool.space's public API (no key).
+
+    Recommended fees, mempool backlog, the next difficulty adjustment and
+    block pace, with a congestion read (quiet, normal, busy, congested).
+    Bitcoin only. Shows on-chain demand now, not price direction.
+
+    Returns:
+        dict with read, congestion, fees_sat_vb, mempool, difficulty,
+        tip_height, as_of, sources, unavailable_sources and basis. On failure
+        returns a structured error envelope.
+    """
+    try:
+        return await asyncio.to_thread(_derivs.chain_activity, chain)
+    except Exception as e:
+        return exception_to_envelope(e, context="chain_activity")
+
+
 @mcp.tool(annotations=ToolAnnotations(title="Lead Traders", readOnlyHint=True, destructiveHint=False, openWorldHint=True))
 async def lead_traders(
     sort: str = "track_record",
