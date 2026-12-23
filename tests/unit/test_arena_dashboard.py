@@ -509,3 +509,56 @@ def test_the_chart_finds_its_range_with_a_loop_not_a_spread():
     assert "Math.min(..." not in page and "Math.max(..." not in page
     assert "function extent" in page and "function ddChart" in page
     assert "Drawdown from peak" in page
+
+
+# ── Leaderboard ───────────────────────────────────────────────────────────────
+
+def test_return_and_vs_btc_come_right_after_the_name():
+    page = dashboard.page()
+    assert "<th>Agent</th><th>Return</th><th>vs hold BTC</th><th>Equity</th>" in page
+    assert "table.board td.agent { white-space: normal" in page, "the edge read wraps"
+
+
+def test_on_a_phone_each_agent_becomes_a_card():
+    page = dashboard.page()
+    assert "@media (max-width: 700px)" in page
+    assert 'table class="board stack"' in page and "attr(data-label)" in page
+    assert 'data-label="vs hold BTC"' in page
+
+
+def test_status_and_late_join_from_the_standings_reach_the_page(monkeypatch):
+    _war()
+    real = service.standings
+
+    def with_status(name):
+        out = real(name)
+        out["leaderboard"][0].update(status="failing: <b>overloaded</b>", joined_late_hours=26.5)
+        out["leaderboard"][1].update(status="idle: runner off", joined_late_hours=0)
+        out["heartbeats"] = {"recorder": None, "runner": None, "stale": False}
+        return out
+    monkeypatch.setattr(service, "standings", with_status)
+    d = dashboard.data("war")
+    json.dumps(d, allow_nan=False)
+    assert d["leaderboard"][0]["status"] == "failing: <b>overloaded</b>"
+    assert d["leaderboard"][0]["joined_late_hours"] == 26.5
+    page = dashboard.page()
+    assert "statusTag(r)" in page and "esc(s.length > 42" in page, "the status is escaped"
+    assert "r.joined_late_hours > 0" in page
+
+
+def test_standings_without_the_new_fields_still_work(monkeypatch):
+    _war()
+    real = service.standings
+
+    def as_before(name):  # rows as servers sent them before status existed
+        out = real(name)
+        for row in out["leaderboard"]:
+            for key in ("status", "joined_late_hours"):
+                row.pop(key, None)
+        out.pop("heartbeats", None)
+        return out
+    monkeypatch.setattr(service, "standings", as_before)
+    d = dashboard.data("war")
+    json.dumps(d, allow_nan=False)
+    assert [r["agent"] for r in d["leaderboard"]] == ["alpha", "beta"]
+    assert 'r.status || (r.retired ? "retired" : "")' in dashboard.page()

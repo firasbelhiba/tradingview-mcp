@@ -503,6 +503,22 @@ _PAGE = r"""<!DOCTYPE html>
   svg text { fill: var(--muted); font-size: 11px; }
   .empty { color: var(--muted); padding: 30px 0; text-align: center; }
   .heat td { padding: 5px 6px; font-size: 12px; }
+  table.board td.agent { white-space: normal; min-width: 200px; max-width: 340px; }
+  .tag.up { color: var(--up); } .tag.down { color: var(--down); } .tag.warn { color: var(--accent); }
+  /* On a phone each row becomes a card: name on top, the numbers in a grid. */
+  @media (max-width: 700px) {
+    table.stack thead { display: none; }
+    table.stack, table.stack tbody, table.stack td { display: block; }
+    table.stack tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px 12px;
+                     padding: 10px 0; border-bottom: 1px solid var(--line); }
+    table.stack td { border: 0; padding: 0; text-align: left; white-space: normal; }
+    table.stack td:first-child { grid-column: 1 / -1; max-width: none; }
+    table.stack td[data-label]::before { content: attr(data-label); display: block;
+                                         color: var(--muted); font-size: 11px; font-style: normal; }
+    table.stack td[data-label=""]::before { content: none; }
+    table.stack td:empty { display: none; }
+    .card .value { font-size: 18px; }
+  }
 </style>
 </head>
 <body>
@@ -635,25 +651,42 @@ function ddChart(d) {
   return svg + `<div class="note">${legend}</div><div class="note">How far each line is below its own highest value so far, in %. 0 means at a new high.</div>`;
 }
 
+// The agent's state from the standings ("running", "idle: runner off",
+// "failing: <error>", ...); absent on older servers.
+function statusTag(r) {
+  const s = r.status || (r.retired ? "retired" : "");
+  if (!s) return "";
+  const kind = s === "running" ? "up" : s.startsWith("failing") ? "down"
+    : s.startsWith("idle") || s === "paused" ? "warn" : "";
+  return ` <span class="tag ${kind}" title="${esc(s)}">${esc(s.length > 42 ? s.slice(0, 42) + "…" : s)}</span>`;
+}
+
+const dd = v => v ? "-" + fmt(v) + "%" : "0%";
+
 function board(d) {
   const color = name => COLORS[Object.keys(d.series).indexOf(name) % COLORS.length];
   const rows = d.leaderboard.map(r => `<tr>
-    <td>${r.rank}. <span class="swatch" style="background:${color(r.agent)}"></span>${esc(r.agent)}${r.retired ? ' <span class="tag">retired</span>' : ""}<div class="note" style="margin:2px 0 0 0">${esc(r.model || "")}${r.edge && r.edge.p_beats_buy_and_hold != null ? ` · beats BTC in ${fmt(r.edge.p_beats_buy_and_hold * 100, 0)}% of resamples: ${esc(r.edge.read)}` : ""}</div></td>
-    <td>${fmt(r.equity)}</td><td class="${cls(r.return_pct)}">${pct(r.return_pct)}</td>
-    <td class="${cls(r.vs_buy_and_hold_pct)}">${pct(r.vs_buy_and_hold_pct)}</td>
-    <td>${r.max_drawdown_pct ? "-" + fmt(r.max_drawdown_pct) + "%" : "0%"}</td>
-    <td>${r.trades}</td><td>${r.win_rate_pct == null ? "–" : fmt(r.win_rate_pct, 0) + "%"}</td>
-    <td>${r.profit_factor == null ? "–" : r.profit_factor === Infinity ? "∞" : fmt(r.profit_factor)}</td>
-    <td>${fmt(r.fees_paid)}</td><td>${r.sharpe == null ? "–" : fmt(r.sharpe)}</td>
-    <td>${r.open_positions ?? 0}</td><td>${(r.model || "").startsWith("rule:") ? '<span class="tag">free</span>' : r.runs ? "$" + fmt(r.ai_cost_usd) : "–"}</td>
-    <td class="${cls(r.return_after_ai_cost_pct)}">${r.runs ? pct(r.return_after_ai_cost_pct) : "–"}</td></tr>`).join("");
+    <td class="agent">${Number(r.rank)}. <span class="swatch" style="background:${color(r.agent)}"></span><b>${esc(r.agent)}</b>${statusTag(r)}
+      <div class="note" style="margin:2px 0 0 0">${esc(r.model || "")}${r.edge && r.edge.p_beats_buy_and_hold != null ? ` · beats BTC in ${fmt(r.edge.p_beats_buy_and_hold * 100, 0)}% of resamples: ${esc(r.edge.read)}` : ""}</div>
+      ${r.joined_late_hours > 0 ? `<div class="note" style="margin:2px 0 0 0">joined ${fmt(r.joined_late_hours, 1)} h after the start; compared with BTC from then</div>` : ""}</td>
+    <td data-label="Return" class="${cls(r.return_pct)}">${pct(r.return_pct)}</td>
+    <td data-label="vs hold BTC" class="${cls(r.vs_buy_and_hold_pct)}">${pct(r.vs_buy_and_hold_pct)}</td>
+    <td data-label="Equity">${fmt(r.equity)}</td>
+    <td data-label="Max DD">${dd(r.max_drawdown_pct)}</td>
+    <td data-label="Trades">${fmt(r.trades, 0)}</td><td data-label="Win">${r.win_rate_pct == null ? "–" : fmt(r.win_rate_pct, 0) + "%"}</td>
+    <td data-label="PF">${r.profit_factor == null ? "–" : r.profit_factor === Infinity ? "∞" : fmt(r.profit_factor)}</td>
+    <td data-label="Fees">${fmt(r.fees_paid)}</td><td data-label="Sharpe">${r.sharpe == null ? "–" : fmt(r.sharpe)}</td>
+    <td data-label="Open">${fmt(r.open_positions ?? 0, 0)}</td>
+    <td data-label="AI cost">${(r.model || "").startsWith("rule:") ? '<span class="tag">free</span>' : r.runs ? "$" + fmt(r.ai_cost_usd) : "–"}</td>
+    <td data-label="After AI" class="${cls(r.return_after_ai_cost_pct)}">${r.runs ? pct(r.return_after_ai_cost_pct) : "–"}</td></tr>`).join("");
   const b = d.benchmarks || {}, bh = b.buy_and_hold || {};
-  return `<div class="scroll"><table><thead><tr><th>Agent</th><th>Equity</th><th>Return</th>
-    <th>vs hold BTC</th><th>Max DD</th><th>Trades</th><th>Win</th><th>PF</th><th>Fees</th><th>Sharpe</th><th>Open</th><th title="Estimated Claude API cost">AI cost</th><th title="Return after paying for the model">After AI</th></tr></thead>
+  return `<div class="scroll"><table class="board stack"><thead><tr><th>Agent</th><th>Return</th><th>vs hold BTC</th><th>Equity</th>
+    <th>Max DD</th><th>Trades</th><th>Win</th><th>PF</th><th>Fees</th><th>Sharpe</th><th>Open</th><th title="Estimated Claude API cost">AI cost</th><th title="Return after paying for the model">After AI</th></tr></thead>
     <tbody>${rows || '<tr><td colspan="13" class="empty">No agents yet.</td></tr>'}
-    <tr class="bench"><td>BTC buy &amp; hold</td><td>${fmt(bh.equity)}</td><td>${pct(bh.return_pct)}</td><td>–</td>
-      <td>${bh.max_drawdown_pct ? "-" + fmt(bh.max_drawdown_pct) + "%" : "0%"}</td><td colspan="8"></td></tr>
-    <tr class="bench"><td>Do nothing</td><td>${fmt(d.starting_balance)}</td><td>0.00%</td><td colspan="10"></td></tr>
+    <tr class="bench"><td class="agent">BTC buy &amp; hold</td><td data-label="Return">${pct(bh.return_pct)}</td><td data-label="vs hold BTC">–</td>
+      <td data-label="Equity">${fmt(bh.equity)}</td><td data-label="Max DD">${dd(bh.max_drawdown_pct)}</td><td colspan="8"></td></tr>
+    <tr class="bench"><td class="agent">Do nothing</td><td data-label="Return">0.00%</td><td data-label="vs hold BTC">–</td>
+      <td data-label="Equity">${fmt(d.starting_balance)}</td><td colspan="9"></td></tr>
     </tbody></table></div>${d.reliability ? `<div class="note">⚠ ${esc(d.reliability)}</div>` : ""}`;
 }
 
