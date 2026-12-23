@@ -373,3 +373,75 @@ def test_the_page_has_the_open_positions_panel():
     page = dashboard.page()
     assert "Open positions" in page and "function openPositions" in page
     assert "no price" in page and "esc(r.price_error)" in page
+
+
+# ── The trade feed ────────────────────────────────────────────────────────────
+
+def _more_trades(arena, symbols):
+    alpha = store.agent_by_name(arena["id"], "alpha")
+
+    def trade():
+        spaces.CURRENT.set(alpha["space"])
+        for sym in symbols:
+            out = svc.open_trade(sym, "long", 500.0, stop_loss=95.0, note=f"why {sym}")
+            assert "error" not in out, out
+    contextvars.Context().run(trade)
+
+
+def test_the_feed_says_how_many_trades_there_are_and_can_send_more():
+    arena = _war()
+    _more_trades(arena, ["ETHUSDT", "SOLUSDT"])
+    d = dashboard.data("war")
+    assert d["trades_total"] == 3 and d["trades_limit"] == 100 and len(d["trades"]) == 3
+    few = dashboard.data("war", trades="2")
+    assert few["trades_total"] == 3 and len(few["trades"]) == 2
+    assert [t["symbol"] for t in few["trades"]] == ["SOLUSDT", "ETHUSDT"], "newest first"
+
+
+def test_the_trades_parameter_is_bounded():
+    assert dashboard.trades_limit(None) == dashboard.TRADES_SHOWN
+    assert dashboard.trades_limit("lots") == dashboard.TRADES_SHOWN
+    assert dashboard.trades_limit("0") == 1
+    assert dashboard.trades_limit("999999") == dashboard.TRADES_MAX
+    assert dashboard.trades_limit(300) == 300
+
+
+def _position(**extra):
+    base = {"id": 3, "symbol": "BTCUSDT", "side": "long", "market": "futures",
+            "leverage": 2.0, "notional": 1000.0, "entry_price": 100.0,
+            "stop_loss": 99.0, "take_profit": 110.0, "status": "closed",
+            "exit_price": 99.0, "close_reason": "manual", "realised_pnl": -10.0,
+            "opened_at": "2026-12-20T10:00:00+00:00", "opened_ms": 1,
+            "closed_at": "2026-12-20T12:00:00+00:00", "closed_ms": 2, "note": "why"}
+    return {**base, **extra}
+
+
+def test_a_closed_trade_carries_its_exit_note_when_the_wallet_has_one():
+    row = dashboard.trade_row("alpha", _position(close_note="trend broke on the 1h",
+                                                 initial_stop=95.0))
+    assert row["close_note"] == "trend broke on the 1h" and row["initial_stop"] == 95.0
+    assert row["closed_ms"] == 2
+    old = dashboard.trade_row("alpha", _position())  # a wallet from before the column
+    assert old["close_note"] is None and old["initial_stop"] is None
+
+
+def test_long_reasoning_is_cut_for_the_page():
+    row = dashboard.trade_row("alpha", _position(note="x" * 5000))
+    assert len(row["reasoning"]) == dashboard.REASONING_MAX + 1
+    assert row["reasoning"].endswith("…")
+
+
+def test_the_page_shows_counts_more_and_exit_notes():
+    page = dashboard.page()
+    assert "Showing ${fmt(shown, 0)} of ${fmt(total, 0)} trades" in page
+    assert "data-more" in page and "esc(t.close_note)" in page
+    assert '.replace(/\\.?0+$/' not in page, "prices are not trimmed with a regex"
+
+
+@pytest.mark.asyncio
+async def test_the_data_route_passes_the_trades_count():
+    arena = _war()
+    _more_trades(arena, ["ETHUSDT"])
+    key = store.dashboard_key()
+    out = (await _get(f"/arena/{key}/data?a=war&trades=1")).json()
+    assert len(out["trades"]) == 1 and out["trades_total"] == 2

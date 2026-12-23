@@ -211,6 +211,56 @@ def open_position(agent: str, p: Dict[str, Any], now_ms: int,
     return row
 
 
+# ── Trades ────────────────────────────────────────────────────────────────────
+
+TRADES_SHOWN = 100     # trades on the page by default, newest first
+TRADES_MAX = 5000      # most the page can ask for ("show more")
+REASONING_MAX = 2000   # characters of an agent's reasoning sent per trade
+
+
+def trades_limit(raw: Any) -> int:
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        return TRADES_SHOWN
+    return max(1, min(n, TRADES_MAX))
+
+
+def _clip(text: Optional[str]) -> Optional[str]:
+    if text is None or len(text) <= REASONING_MAX:
+        return text
+    return text[:REASONING_MAX].rstrip() + "…"
+
+
+def trade_row(agent: str, p: Dict[str, Any]) -> Dict[str, Any]:
+    """One position as the trade feed shows it. Fields added to positions
+    later (the first stop, the closing note) are read with .get()."""
+    return {
+        "agent": agent,
+        "position_id": p["id"],
+        "symbol": p["symbol"],
+        "side": p["side"],
+        "market": p["market"],
+        "leverage": p["leverage"],
+        "notional": round(float(p["notional"]), 2),
+        "entry_price": p["entry_price"],
+        "stop_loss": p.get("stop_loss"),
+        "take_profit": p.get("take_profit"),
+        "initial_stop": p.get("initial_stop"),
+        "status": p["status"],
+        "exit_price": p.get("exit_price"),
+        "close_reason": p.get("close_reason"),
+        "close_note": _clip(p.get("close_note")),
+        "realised_pnl": (round(p["realised_pnl"], 2)
+                         if p.get("realised_pnl") is not None else None),
+        "opened_at": p["opened_at"],
+        "opened_ms": p["opened_ms"],
+        "closed_at": p.get("closed_at"),
+        "closed_ms": p.get("closed_ms"),
+        "reasoning": _clip(p.get("note")),
+    }
+
+
 def _runner_state() -> Dict[str, Any]:
     from tradingview_mcp.core.arena import runner
 
@@ -245,7 +295,9 @@ def agent_journal(agent: Dict[str, Any]) -> Dict[str, Any]:
             "plan": plan, "lessons": lessons[-3:][::-1]}
 
 
-def data(arena_name: Optional[str] = None) -> Dict[str, Any]:
+def data(arena_name: Optional[str] = None, trades: Any = None) -> Dict[str, Any]:
+    """Everything the page draws for one arena (the newest if not named).
+    ``trades`` is how many trades to send, newest first."""
     arenas = store.list_arenas() if store.db_path().exists() else []
     out: Dict[str, Any] = {
         "arenas": [{"name": a["name"], "title": a.get("title"),
@@ -291,6 +343,9 @@ def data(arena_name: Optional[str] = None) -> Dict[str, Any]:
              "error": r.get("error")}
             for r in store.list_runs(agent["id"], 5)
         ]
+    feed = sorted((trade_row(name, p) for name, rows in positions.items() for p in rows),
+                  key=lambda t: (t["opened_ms"], t["position_id"]), reverse=True)
+    limit = trades_limit(trades)
     bench = store.equity_series(chosen["id"], 0)
     bench_name = f"{str(chosen.get('benchmark') or 'BTC').replace('USDT', '')} buy & hold"
     last_at[bench_name] = max((r["at_ms"] for r in bench), default=None)
@@ -310,7 +365,9 @@ def data(arena_name: Optional[str] = None) -> Dict[str, Any]:
         "benchmark_series": [[r["hour_ms"], round(r["equity"], 2)] for r in bench],
         "daily_pnl": daily,
         "hourly_pnl": hourly,
-        "trades": service.trades(chosen["name"], limit=100).get("trades", []),
+        "trades": feed[:limit],
+        "trades_total": len(feed),
+        "trades_limit": limit,
         "open_positions": open_rows,
         "unpriced_positions": sum(1 for r in open_rows if r["mark"] is None),
         "agents": [{**service.describe_agent(a), "runs": runs[a["name"]],
@@ -382,6 +439,9 @@ _PAGE = r"""<!DOCTYPE html>
   .trade .top { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
   .trade .why { color: var(--muted); margin-top: 4px; white-space: pre-wrap; }
   .tag { font-size: 11px; padding: 1px 7px; border-radius: 4px; background: #1d2633; }
+  button { background: #1d2633; color: var(--text); border: 1px solid var(--line);
+           border-radius: 6px; padding: 3px 10px; font: inherit; font-size: 12px; cursor: pointer; }
+  button:hover { border-color: var(--muted); }
   .feed { max-height: 560px; overflow-y: auto; }
   svg text { fill: var(--muted); font-size: 11px; }
   .empty { color: var(--muted); padding: 30px 0; text-align: center; }
@@ -402,7 +462,10 @@ _PAGE = r"""<!DOCTYPE html>
 const DATA_URL = location.pathname.replace(/\/+$/, "") + "/data";
 const COLORS = ["#4ea1ff", "#f5b942", "#2ecc71", "#c77dff", "#ff7a59",
                 "#22d3ee", "#e879f9", "#a3e635", "#fb7185", "#94a3b8"];
-let chosen = new URLSearchParams(location.search).get("a");
+const PARAMS = new URLSearchParams(location.search);
+let chosen = PARAMS.get("a");
+const TRADES_DEFAULT = 100, TRADES_MAX = 5000;
+let tradesWanted = Math.min(TRADES_MAX, Math.max(1, parseInt(PARAMS.get("trades"), 10) || TRADES_DEFAULT));
 
 const fmt = (n, d = 2) => n == null ? "–" :
   Number(n).toLocaleString(undefined, {minimumFractionDigits: d, maximumFractionDigits: d});
@@ -530,16 +593,20 @@ function openPositions(d) {
 
 function trades(d) {
   if (!d.trades.length) return '<div class="empty">No trades yet.</div>';
-  return '<div class="feed">' + d.trades.map(t => {
+  const total = d.trades_total ?? d.trades.length, shown = d.trades.length;
+  const more = Math.min(200, total - shown);
+  const head = `<div class="note" style="margin:0 0 6px">Showing ${fmt(shown, 0)} of ${fmt(total, 0)} trades, newest first.${more > 0 ? ` <button type="button" class="more" data-more="${more}">Show ${fmt(more, 0)} more</button>` : ""}</div>`;
+  return head + '<div class="feed" id="trade-feed">' + d.trades.map(t => {
     const res = t.status === "closed"
-      ? `<span class="${cls(t.realised_pnl)}">${t.realised_pnl > 0 ? "+" : ""}${fmt(t.realised_pnl)}</span> <span class="tag">${esc(t.close_reason)}</span> at ${fmt(t.exit_price, 4).replace(/\.?0+$/, "")}`
+      ? `<span class="${cls(t.realised_pnl)}">${signed(t.realised_pnl)}</span> <span class="tag">${esc(t.close_reason)}</span> at ${price(t.exit_price)}`
       : '<span class="tag" style="color:#4ea1ff">open</span>';
     return `<div class="trade"><div class="top"><b>${esc(t.agent)}</b>
-      <span>${esc(t.side.toUpperCase())} ${esc(t.symbol)}</span>
-      <span class="note" style="margin:0">${fmt(t.notional)} @ ${t.entry_price} · ${t.leverage}x · stop ${t.stop_loss ?? "–"} · target ${t.take_profit ?? "–"}</span>
+      <span>${esc(String(t.side).toUpperCase())} ${esc(t.symbol)}</span>
+      <span class="note" style="margin:0">${fmt(t.notional)} @ ${price(t.entry_price)} · ${lev(t.leverage)} · stop ${price(t.stop_loss)}${t.initial_stop != null && t.initial_stop !== t.stop_loss ? " (first " + price(t.initial_stop) + ")" : ""} · target ${price(t.take_profit)}</span>
       <span style="margin-left:auto">${res}</span></div>
       <div class="note" style="margin:2px 0 0">${when(t.opened_at)}${t.closed_at ? " → " + when(t.closed_at) : ""}</div>
-      ${t.reasoning ? `<div class="why">${esc(t.reasoning)}</div>` : ""}</div>`;
+      ${t.reasoning ? `<div class="why">${esc(t.reasoning)}</div>` : ""}
+      ${t.status === "closed" && t.close_note ? `<div class="why"><span class="tag">exit note</span> ${esc(t.close_note)}</div>` : ""}</div>`;
   }).join("") + "</div>";
 }
 
@@ -607,9 +674,19 @@ function render(d) {
     <div class="panel w4"><h2>Agents</h2><div class="feed">${agents(d)}</div></div>`;
 }
 
+// The page's own address carries the arena and how many trades to show,
+// so a reload or a bookmark comes back to the same view.
+function query() {
+  const q = new URLSearchParams();
+  if (chosen) q.set("a", chosen);
+  if (tradesWanted !== TRADES_DEFAULT) q.set("trades", tradesWanted);
+  const s = q.toString();
+  return s ? "?" + s : "";
+}
+
 async function load() {
   try {
-    const r = await fetch(DATA_URL + (chosen ? "?a=" + encodeURIComponent(chosen) : ""), {cache: "no-store"});
+    const r = await fetch(DATA_URL + query(), {cache: "no-store"});
     if (!r.ok) throw new Error(r.status);
     render(await r.json());
   } catch (e) {
@@ -617,7 +694,15 @@ async function load() {
   }
 }
 document.getElementById("pick").addEventListener("change", e => {
-  chosen = e.target.value; history.replaceState(null, "", "?a=" + encodeURIComponent(chosen)); load();
+  chosen = e.target.value; tradesWanted = TRADES_DEFAULT;
+  history.replaceState(null, "", location.pathname + query()); load();
+});
+document.getElementById("main").addEventListener("click", e => {
+  const more = e.target.closest("[data-more]");
+  if (!more) return;
+  tradesWanted = Math.min(TRADES_MAX, tradesWanted + Number(more.dataset.more));
+  more.disabled = true; more.textContent = "Loading…";
+  history.replaceState(null, "", location.pathname + query()); load();
 });
 load(); setInterval(load, 60000);
 </script>
