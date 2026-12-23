@@ -3,6 +3,7 @@ run transcript, the request, wind-down, pricing per call, failure messages
 and preflight. Offline: Claude is a scripted fake.
 """
 import contextvars
+import json
 import time
 from types import SimpleNamespace as NS
 
@@ -103,6 +104,19 @@ def _http(status, rid="req_test"):
 
 def _auth_error():
     return anthropic.AuthenticationError("invalid key", response=_http(401), body=None)
+
+
+def _sdk_error(status, kind, message, rid):
+    """An API error built by the SDK itself from an error response, so its
+    text carries the body, request id included, as a real one does."""
+    from anthropic import _base_client
+    http = getattr(_base_client, "httpx2", None) or _base_client.httpx
+    body = {"type": "error", "error": {"type": kind, "message": message}, "request_id": rid}
+    request = http.Request("POST", "https://mcp.example.com/v1/messages")
+    response = http.Response(status, headers={"request-id": rid}, request=request,
+                             content=json.dumps(body).encode())
+    client = anthropic.Anthropic(api_key="test", base_url="https://mcp.example.com")
+    return client._make_status_error_from_response(response)
 
 
 def _clock(monkeypatch, at):
@@ -562,6 +576,54 @@ def test_failing_runs_send_one_message_not_one_each(monkeypatch):
     runner.run_agent(agent, arena, client=FakeClaude(_resp("end_turn", _text("ok"))))
     texts = [m["text"] for m in notify.pending()]
     assert len(texts) == 2 and "recovered after 3 failed runs" in texts[1]
+
+
+@pytest.mark.parametrize("status,kind,message,expected", [
+    (529, "overloaded_error", "Overloaded", "OverloadedError 529: Overloaded"),
+    (400, "invalid_request_error", "role 'system' is not supported on this model",
+     "BadRequestError 400: role 'system' is not supported on this model"),
+])
+def test_an_api_error_with_a_new_request_id_each_time_is_told_once(monkeypatch, status, kind,
+                                                                   message, expected):
+    _telegram(monkeypatch)
+    agent, arena = _arena()
+    rids = ("req_011CVaaaBBBccc", "req_011CVxyzQRStuv", "req_011CVmnoPQRwxy")
+    for rid in rids:
+        out = runner.run_agent(agent, arena, client=FakeClaude(_sdk_error(status, kind, message, rid)))
+        assert out["error"] == expected, "class, status and message; no body"
+        assert store.run_steps(out["run_id"])[0]["request_id"] == rid, "the id stays on the step"
+    texts = [m["text"] for m in notify.pending()]
+    assert len(texts) == 1, f"{len(texts)} messages for one failure"
+    assert expected in texts[0] and "req_" not in texts[0]
+    runner.run_agent(agent, arena, client=FakeClaude(_resp("end_turn", _text("ok"))))
+    texts = [m["text"] for m in notify.pending()]
+    assert len(texts) == 2 and "recovered after 3 failed runs" in texts[1]
+
+
+def test_ids_and_addresses_do_not_make_a_failure_look_new():
+    t = 1_000 * DAY
+    first = "RuntimeError: <Conn object at 0x7f3a2b9c10> lost (req_011CVaaaBBBccc)"
+    assert runner.failure_note(8, first, t).startswith("⚠️ run ended early")
+    for again in ("RuntimeError: <Conn object at 0x1d2e3f4a50> lost (req_011CVxyzQRStuv)",
+                  "RuntimeError: <Conn object at 0xabc> lost (msg_01XyZabcDEF)",
+                  "RuntimeError: <Conn object at 0x1> lost (123e4567-e89b-12d3-a456-426614174000)",
+                  "RuntimeError: <Conn object at 0x2> lost (k3J9xQ2mZ8vL1pR7wT)"):
+        assert runner.failure_note(8, again, t + MIN) is None, again
+    assert runner.failure_note(8, "RuntimeError: <Conn object at 0x3> refused", t + MIN), \
+        "different words are a different failure"
+
+
+def test_sdk_built_credit_errors_still_pause_the_claude_agents(monkeypatch):
+    _telegram(monkeypatch)
+    agent, arena = _arena()
+    for rid in ("req_011CVaaaBBBccc", "req_011CVxyzQRStuv", "req_011CVmnoPQRwxy"):
+        runner.run_agent(agent, arena, client=FakeClaude(_sdk_error(
+            400, "invalid_request_error",
+            "Your credit balance is too low to access the Anthropic API.", rid)))
+    assert store.get_setting("paused-all") == "1"
+    assert "out of credits" in store.get_setting("paused-all-reason")
+    texts = [m["text"] for m in notify.pending()]
+    assert len(texts) == 2, "one failure message and one pause message"
 
 
 def test_three_account_errors_in_a_row_pause_the_claude_agents(monkeypatch):

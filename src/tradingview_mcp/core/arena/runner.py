@@ -535,6 +535,25 @@ def _account_problem(exc: BaseException) -> Optional[str]:
     return None
 
 
+def _error_text(exc: BaseException) -> str:
+    """The error as a run records it. An API error is its class, status and
+    message, without the response body: the body carries a request id that
+    changes on every call (the id is kept on the run's error step), which
+    would make each repeat of one failure look new."""
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int) and hasattr(exc, "body"):
+        body = getattr(exc, "body", None)
+        message = None
+        if isinstance(body, dict):
+            inner = body.get("error")
+            if isinstance(inner, dict):
+                message = inner.get("message")
+            message = message or body.get("message")
+        message = message or getattr(exc, "message", None) or str(exc)
+        return f"{type(exc).__name__} {status}: {str(message)[:400]}"
+    return f"{type(exc).__name__}: {str(exc)[:400]}"
+
+
 # ── One run ───────────────────────────────────────────────────────────────────
 
 def run_agent(agent: Dict[str, Any], arena: Dict[str, Any],
@@ -722,7 +741,7 @@ def run_agent(agent: Dict[str, Any], arena: Dict[str, Any],
     try:
         contextvars.Context().run(body)
     except Exception as exc:  # noqa: BLE001 - recorded on the run
-        error = f"{type(exc).__name__}: {str(exc)[:400]}"
+        error = _error_text(exc)
         problem = _account_problem(exc)
     cost = 0.0 if rule else round(spend["cost"], 6)
     store.finish_run(run_id, input_tokens=totals["input_tokens"],
@@ -824,10 +843,17 @@ def owner_message(agent: Dict[str, Any], arena: Dict[str, Any],
     return f"⚔️ {agent['name']} · {arena.get('title') or arena['name']}\n" + "\n".join(lines)
 
 
+_IDS = re.compile(
+    r"\b(?:req|msg|toolu|srvtoolu|file|msgbatch)_[A-Za-z0-9]+"     # API ids
+    r"|\b0x[0-9a-fA-F]+"                                            # object addresses
+    r"|\b[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b"   # UUIDs
+    r"|\b(?=[A-Za-z]*\d)(?=\d*[A-Za-z])[A-Za-z0-9]{16,}\b")         # long mixed tokens
+
+
 def _signature(error: str) -> str:
-    """An error without its numbers, so a repeat with new ids or amounts is
-    still the same failure."""
-    return " ".join(re.sub(r"\d+", "", error).split())[:300]
+    """An error without its ids and numbers, so a repeat with a new request
+    id, address or amount is still the same failure."""
+    return " ".join(re.sub(r"\d+", "", _IDS.sub("", error)).split())[:300]
 
 
 def failure_note(agent_id: int, error: Optional[str],
