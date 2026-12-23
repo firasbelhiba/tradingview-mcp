@@ -33,6 +33,14 @@ bot) is given up; one short note says how many, instead of a flood or a
 silent gap. The arena's final report is never dropped as stale. The last
 delivery error is kept and shown by ``status``.
 
+For the owner, each pass also watches the arena: one message when the
+recorder or the agent runner stops making passes, or the price feed stops
+(no BTC price recorded while the recorder runs), and one when it is back;
+and per agent, one message when its drawdown from peak crosses each alert
+line (5% and 10% by default), and one when an arena rule (the daily loss,
+or the total drawdown floor) blocks its new trades, each at most once per
+level per UTC day. All of it goes through the outbox like everything else.
+
 Off unless ``TRADINGVIEW_MCP_TELEGRAM_TOKEN`` is set. Settings:
 
   TRADINGVIEW_MCP_TELEGRAM_TOKEN    the bot's token, from @BotFather
@@ -43,6 +51,8 @@ Off unless ``TRADINGVIEW_MCP_TELEGRAM_TOKEN`` is set. Settings:
   TRADINGVIEW_MCP_QUIET_HOURS       e.g. "23:00-07:00", in the morning
                                     summary's time zone; nothing is sent
                                     then. ``notify quiet`` overrides it.
+  TRADINGVIEW_MCP_DRAWDOWN_ALERTS   drawdown alert lines in %, default "5,10";
+                                    "off" for none (rule blocks still alert)
 
 Command line (NAME is a friend's space; without it, the owner's):
 
@@ -66,6 +76,7 @@ itself to a space by name could read someone else's trades.
 from __future__ import annotations
 
 import contextvars
+import json
 import os
 import re
 import sqlite3
@@ -769,6 +780,243 @@ def order_resolved(result: Dict[str, Any], wallet_name: str) -> None:
     record(f"order:{wallet_name}:{result.get('order_id')}:{outcome}", text)
 
 
+def _span(seconds: Optional[float]) -> str:
+    """A length of time in words: "4 min", "2.5 h", "3.0 days"."""
+    if seconds is None:
+        return "?"
+    minutes = max(0, int(float(seconds) // 60))
+    if minutes < 60:
+        return f"{minutes} min"
+    hours = minutes / 60
+    return f"{hours:.1f} h" if hours < 48 else f"{hours / 24:.1f} days"
+
+
+# ── Arena watch: health and drawdown ──────────────────────────────────────────
+# The owner's pass only. Each check reads the arena store and queues through
+# the outbox, so mute, quiet hours, stale drops and key dedup all apply. The
+# small state each needs (what was already said) lives in the owner's outbox
+# settings, not in the arena store.
+
+_DRAWDOWN_DEFAULT = (5.0, 10.0)
+_HEALTH_NAMES = {"recorder": "The arena recorder", "runner": "The agent runner",
+                 "feed": "The price feed"}
+_HEALTH_PREFIX = "health-"
+
+
+def drawdown_levels() -> Tuple[float, ...]:
+    """The drawdown alert lines, in %, from TRADINGVIEW_MCP_DRAWDOWN_ALERTS
+    ("5,10" by default; "off" for none)."""
+    raw = os.environ.get("TRADINGVIEW_MCP_DRAWDOWN_ALERTS", "").strip().lower()
+    if raw in ("off", "no", "none", "0", "false"):
+        return ()
+    if not raw:
+        return _DRAWDOWN_DEFAULT
+    levels = set()
+    for part in raw.replace(";", ",").split(","):
+        try:
+            value = float(part.strip().rstrip("%"))
+        except ValueError:
+            continue
+        if 0 < value < 100:
+            levels.add(value)
+    if not levels:
+        _note(f"TRADINGVIEW_MCP_DRAWDOWN_ALERTS={raw!r} has no level between 0 "
+              "and 100; using 5,10")
+        return _DRAWDOWN_DEFAULT
+    return tuple(sorted(levels))
+
+
+def _arena_messages_on() -> bool:
+    """TRADINGVIEW_MCP_ARENA_TELEGRAM=off silences every arena message."""
+    mode = os.environ.get("TRADINGVIEW_MCP_ARENA_TELEGRAM", "trades").strip().lower()
+    return mode not in ("off", "no", "0", "false")
+
+
+def arena_watch(now_ms: Optional[int] = None) -> Dict[str, int]:
+    """The owner's arena checks for one pass: health, then each agent's
+    drawdown. Returns how many messages each queued. Never raises."""
+    out = {"health": 0, "drawdown": 0}
+    try:
+        if (spaces.CURRENT.get() is not None or chat_here() is None
+                or not _arena_messages_on()):
+            return out
+        from tradingview_mcp.core.arena import store
+
+        if not store.db_path().exists():
+            return out
+    except Exception:  # noqa: BLE001
+        return out
+    for name, check in (("health", health_check), ("drawdown", drawdown_check)):
+        try:
+            out[name] = check(now_ms)
+        except Exception as exc:  # noqa: BLE001 - the rest of the pass still runs
+            _note(f"arena {name} check failed: {type(exc).__name__}: {str(exc)[:120]}")
+    return out
+
+
+def health_problems(now_ms: Optional[int] = None) -> Dict[str, str]:
+    """What is wrong with the arena's background work now, by kind
+    ("recorder", "runner", "feed"); empty when all is well.
+
+    The recorder and the runner are late by the same measure as /health and
+    the standings (``heartbeat_state``): only while an arena runs, never in
+    the first minutes after a restart. A runner with Claude agents off still
+    beats (it runs the rule bots), so "off" is not a problem. The feed fails
+    when no BTC price is recorded for a few ticks while the recorder runs."""
+    from tradingview_mcp.core.arena import recorder, service, store
+
+    now = now_ms if now_ms is not None else store.now_ms()
+    beats = service.heartbeat_state(now)
+    problems: Dict[str, str] = {}
+    for kind in ("recorder", "runner"):
+        info = beats.get(kind) or {}
+        if not info.get("stale"):
+            continue
+        age = info.get("age_seconds")
+        late = _span(info.get("late_after_seconds"))
+        problems[kind] = (
+            f"{_HEALTH_NAMES[kind]} has made no pass "
+            + ("since the server started" if age is None else f"for {_span(age)}")
+            + f" (late after {late}). "
+            + ("Arena values are not being updated." if kind == "recorder"
+               else "Agents are not being run."))
+    if beats.get("arena_running") and "recorder" not in problems:
+        tick = recorder.tick_minutes()
+        limit = int(max(3 * tick, 15) * 60_000)
+        if now - int(getattr(service, "_STARTED_MS", 0) or 0) > limit:
+            for arena in store.list_arenas():
+                if store.arena_state(arena, now) != "running":
+                    continue
+                bench = store.equity_series(arena["id"], 0)
+                newest = int(bench[-1]["at_ms"]) if bench else 0
+                since = max(newest, int(arena["starts_ms"]))
+                if now - since > limit:
+                    problems["feed"] = (
+                        f"No {arena.get('benchmark') or 'BTC'} price recorded for "
+                        f"{_span((now - since) / 1000)} while the recorder runs: "
+                        "the price feed is failing, so arena values are stale.")
+                    break
+    return problems
+
+
+def _rewrite_unsent(key: str, text: str) -> bool:
+    """Replace a queued message's text if it has not gone out yet."""
+    with _connect() as conn:
+        cur = conn.execute(
+            "UPDATE messages SET text = ? WHERE key = ? AND sent_at IS NULL"
+            " AND attempts < ?", (_fit(text), key, _MAX_ATTEMPTS))
+    return cur.rowcount > 0
+
+
+def health_check(now_ms: Optional[int] = None) -> int:
+    """One message when a problem starts, one when it ends: per kind, per
+    episode. A warning still unsent when the problem ends (muted, quiet
+    hours) is rewritten to say both, so the phone gets one message, not
+    "down" then "back". Returns how many messages were queued."""
+    from tradingview_mcp.core.arena import store
+
+    now = now_ms if now_ms is not None else store.now_ms()
+    problems = health_problems(now)
+    queued = 0
+    for kind in _HEALTH_NAMES:
+        setting = _HEALTH_PREFIX + kind
+        try:
+            state = json.loads(_get(setting) or "null")
+        except ValueError:
+            state = None
+        problem = problems.get(kind)
+        if problem and not state:
+            key = f"health:{kind}:{now}"
+            if record(key, f"⚠️ {problem}"):
+                queued += 1
+            _put(setting, json.dumps({"since": now, "key": key}))
+        elif state and not problem:
+            _put(setting, None)
+            lasted = _span((now - int(state.get("since") or now)) / 1000)
+            name = _HEALTH_NAMES[kind]
+            if _rewrite_unsent(str(state.get("key")),
+                               f"ℹ️ {name} stopped for about {lasted} and is "
+                               "working again. Nothing to do."):
+                continue
+            if record(f"health-ok:{kind}:{state.get('since')}",
+                      f"✅ {name} is working again (it was down for about {lasted})."):
+                queued += 1
+    return queued
+
+
+def drawdown_check(now_ms: Optional[int] = None) -> int:
+    """Per agent of each running arena, from its recorded equity:
+
+      * its drawdown from peak crossing an alert line (``drawdown_levels``):
+        one message for the highest line crossed, and again only after it
+        has come back above that line and crossed it on another UTC day;
+      * the arena's daily-loss rule blocking its new trades;
+      * the arena's total drawdown floor blocking its new trades.
+
+    Each at most once per level per UTC day. Returns how many were queued."""
+    from tradingview_mcp.core.arena import rules, store
+
+    now = now_ms if now_ms is not None else store.now_ms()
+    day = time.strftime("%Y-%m-%d", time.gmtime(now / 1000))
+    levels = drawdown_levels()
+    queued = 0
+    for arena in store.list_arenas():
+        if store.arena_state(arena, now) != "running":
+            continue
+        title = arena.get("title") or arena["name"]
+        currency = arena.get("currency") or "USDT"
+        start = float(arena["starting_balance"])
+        stored_rules = arena.get("rules") or {}
+        day_limit = {**store.DEFAULT_RULES, **stored_rules}.get("max_daily_loss_pct")
+        floor_pct = stored_rules.get("max_total_drawdown_pct")
+        for agent in store.list_agents(arena["id"], include_retired=False):
+            series = store.equity_series(arena["id"], agent["id"])
+            if not series:
+                continue
+            values = [start, *(float(r["equity"]) for r in series)]
+            equity, peak = values[-1], max(values)
+            who = f"{agent['name']} · {title}"
+            at = time.strftime("%H:%M UTC", time.gmtime(int(series[-1]["at_ms"]) / 1000))
+
+            setting = f"dd-level-{agent['id']}"
+            try:
+                told = float(_get(setting) or 0)
+            except ValueError:
+                told = 0.0
+            drawdown = (peak - equity) / peak * 100 if peak > 0 else 0.0
+            crossed = max((lv for lv in levels if drawdown >= lv), default=0.0)
+            if crossed > told and record(
+                    f"arena-dd:{agent['id']}:{day}:{crossed:g}",
+                    f"📉 {who}: {drawdown:.1f}% below its peak ({peak:,.2f} → "
+                    f"{equity:,.2f} {currency} at {at}), past the {crossed:g}% "
+                    "alert line."):
+                queued += 1
+            if crossed != told:
+                _put(setting, f"{crossed:g}" if crossed else None)
+
+            day_start = rules.day_start_equity(agent, arena)
+            if day_limit and day_start > 0:
+                loss = (day_start - equity) / day_start * 100
+                if loss >= float(day_limit) and record(
+                        f"arena-dayloss:{agent['id']}:{day}",
+                        f"🛑 {who}: down {loss:.1f}% today ({day_start:,.2f} → "
+                        f"{equity:,.2f} {currency} at {at}). The arena's "
+                        f"{float(day_limit):g}% daily-loss rule blocks its new "
+                        "trades until 00:00 UTC; open positions keep their stops."):
+                    queued += 1
+
+            if floor_pct is not None and start > 0:
+                below = (start - equity) / start * 100
+                if below > float(floor_pct) and record(
+                        f"arena-floor:{agent['id']}:{day}",
+                        f"🛑 {who}: {below:.1f}% below its start ({start:,.2f} → "
+                        f"{equity:,.2f} {currency} at {at}). The arena's "
+                        f"{float(floor_pct):g}% drawdown rule blocks its new "
+                        "trades; open positions keep their stops."):
+                    queued += 1
+    return queued
+
+
 # ── The watcher ───────────────────────────────────────────────────────────────
 
 def listening_spaces() -> List[Optional[str]]:
@@ -810,6 +1058,8 @@ def _watch_space(space: Optional[str]) -> Dict[str, int]:
                   f"{type(exc).__name__}: {str(exc)[:120]}")
     from tradingview_mcp.core import daily_summary
 
+    if space is None:
+        arena_watch()            # the arena is the owner's alone
     daily_summary.maybe_queue()  # after the check, so alert values are fresh
     return flush()
 
