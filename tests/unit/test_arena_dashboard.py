@@ -910,6 +910,172 @@ def test_without_a_ranking_rule_the_board_says_it_ranks_by_return(tmp_path, monk
     assert "Ranked by return." in first["main"] and _leader_card(first["main"]).startswith("alpha")
 
 
+# ── The page under slow and out-of-order answers ─────────────────────────────
+
+_ASYNC_HARNESS = r"""
+const fs = require("fs");
+const bodies = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const els = {};
+const el = id => els[id] || (els[id] = {id, innerHTML: "", textContent: "", hidden: id === "banner" || id === "stale",
+  title: "", className: "", value: "", listeners: {}, addEventListener(t, fn) { this.listeners[t] = fn; }});
+const docListeners = {};
+globalThis.document = {getElementById: el, hidden: false, activeElement: null,
+  addEventListener(t, fn) { docListeners[t] = fn; }, querySelectorAll() { return []; }};
+globalThis.window = globalThis; globalThis.scrollY = 0; globalThis.scrollTo = () => {};
+globalThis.location = {pathname: "/arena/k", search: ""};
+globalThis.history = {replaceState() {}};
+let everyMinute = null;
+globalThis.setInterval = fn => { everyMinute = fn; return 1; }; globalThis.clearInterval = () => {};
+// The page's long timers (the request timeout) are run by hand, not waited for.
+const realSetTimeout = setTimeout, realClearTimeout = clearTimeout, later = [];
+globalThis.setTimeout = (fn, ms) => ms >= 1000 ? (later.push({fn, ms}), -later.length) : realSetTimeout(fn, ms);
+globalThis.clearTimeout = t => { if (typeof t === "number" && t < 0) later[-t - 1] = null; else realClearTimeout(t); };
+// fetch answers only when the scenario says so. honourAbort = false plays a
+// browser whose answer was already on its way when the request was cancelled.
+const pending = [];
+let honourAbort = true;
+globalThis.fetch = (url, opts = {}) => new Promise((resolve, reject) => {
+  const req = {url, signal: opts.signal, resolve, reject};
+  if (opts.signal) opts.signal.addEventListener("abort", () => {
+    if (honourAbort) reject(Object.assign(new Error("The operation was aborted."), {name: "AbortError"}));
+  });
+  pending.push(req);
+});
+const answer = (i, name) => pending[i].resolve({ok: true, status: 200, json: async () => bodies[name]});
+const fail = (i, why) => pending[i].reject(new Error(why));
+const tick = () => new Promise(r => realSetTimeout(r, 0));
+const clickMore = btn => docListeners.click({target: {closest: sel => sel === "[data-more]" ? btn : null}});
+const out = {};
+/*PAGE*/
+(async () => {
+  await tick();
+/*SCENARIO*/
+  console.log(JSON.stringify(out));
+})();
+"""
+
+
+def _run_scenario(tmp_path, bodies, scenario):
+    script = re.search(r"<script>(.*)</script>", dashboard.page(), re.S).group(1)
+    (tmp_path / "bodies.json").write_text(json.dumps(bodies), encoding="utf-8")
+    js = _ASYNC_HARNESS.replace("/*PAGE*/", script).replace("/*SCENARIO*/", scenario)
+    (tmp_path / "scenario.js").write_text(js, encoding="utf-8")
+    done = subprocess.run(["node", str(tmp_path / "scenario.js"), str(tmp_path / "bodies.json")],
+                          capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+def _two_arenas(monkeypatch):
+    _busy_war(monkeypatch)
+    one = dashboard.data("war")
+    arenas = [{"name": "one", "title": "One", "state": "running"},
+              {"name": "two", "title": "Two", "state": "running"}]
+    one = {**one, "arenas": arenas, "arena": {**one["arena"], "name": "one", "title": "One"}}
+    two = {**one, "arena": {**one["arena"], "name": "two", "title": "Two"}}
+    return {"one": one, "two": two}
+
+
+_PICK_TWO_WHILE_ONE_IS_SLOW = """
+  answer(0, "one"); await tick();
+  load();                                                   // a refresh for "one", slow
+  els.pick.listeners.change({target: {value: "two"}});      // the visitor picks "two"
+  out.cancelled = pending[1].signal.aborted;
+  answer(2, "two"); await tick();
+  out.after_two = els.title.innerHTML;
+  answer(1, "one"); await tick();                           // the slow answer lands last
+  out.after_late_one = els.title.innerHTML;
+  out.banner = els.banner.hidden ? null : els.banner.innerHTML;
+  everyMinute(); await tick();
+  out.next = pending[pending.length - 1].url;
+"""
+
+
+@needs_node
+@pytest.mark.parametrize("honour_abort", [True, False])
+def test_a_late_answer_for_the_arena_just_left_does_not_bring_it_back(
+        tmp_path, monkeypatch, honour_abort):
+    flag = "" if honour_abort else "honourAbort = false;"
+    out = _run_scenario(tmp_path, _two_arenas(monkeypatch), flag + _PICK_TWO_WHILE_ONE_IS_SLOW)
+    assert out["cancelled"] is True, "picking an arena cancels the request in flight"
+    assert out["after_two"].startswith("Two")
+    assert out["after_late_one"].startswith("Two"), "the older answer is dropped"
+    assert out["banner"] is None, "a cancelled request is not an error"
+    assert out["next"].endswith("?a=two")
+
+
+@needs_node
+def test_a_late_answer_does_not_undo_show_more(tmp_path, monkeypatch):
+    bodies = _two_arenas(monkeypatch)
+    bodies["more"] = {**bodies["one"], "trades_limit": 300, "trades_total": 999}
+    out = _run_scenario(tmp_path, bodies, """
+  answer(0, "one"); await tick();
+  load();                                                   // a refresh, slow
+  honourAbort = false;
+  clickMore({disabled: false, textContent: "Show 200 more", dataset: {more: "200"}});
+  out.asked = pending[2].url;
+  answer(2, "more"); await tick();
+  answer(1, "one"); await tick();                           // the refresh lands last
+  out.shown = els.main.innerHTML.match(/Showing [^<]*/)[0];
+  everyMinute(); await tick();
+  out.next = pending[pending.length - 1].url;
+""")
+    assert out["asked"].endswith("trades=300") and out["next"].endswith("trades=300")
+    assert "of 999 trades" in out["shown"], "the older answer did not redraw the page"
+
+
+@needs_node
+def test_the_minute_refresh_waits_for_a_request_still_running(tmp_path, monkeypatch):
+    out = _run_scenario(tmp_path, _two_arenas(monkeypatch), """
+  answer(0, "one"); await tick();
+  everyMinute(); everyMinute(); everyMinute();
+  out.while_busy = pending.length;
+  answer(1, "one"); await tick();
+  everyMinute();
+  out.after = pending.length;
+  docListeners.visibilitychange();
+  out.shown_while_busy = pending.length;
+""")
+    assert out["while_busy"] == 2, "no pile-up behind a slow request"
+    assert out["after"] == 3 and out["shown_while_busy"] == 3
+
+
+@needs_node
+def test_a_request_that_hangs_is_given_up_after_20_s(tmp_path, monkeypatch):
+    out = _run_scenario(tmp_path, _two_arenas(monkeypatch), """
+  answer(0, "one"); await tick();
+  out.cleared = later.filter(Boolean).length;
+  everyMinute();
+  const giveUp = later.filter(Boolean);
+  out.timeouts = giveUp.map(t => t.ms);
+  giveUp.forEach(t => t.fn()); await tick();
+  out.cancelled = pending[1].signal.aborted;
+  out.banner = els.banner.hidden ? null : els.banner.innerHTML;
+  everyMinute();
+  out.retried = pending.length;
+""")
+    assert out["cleared"] == 0, "an answered request leaves no timer behind"
+    assert out["timeouts"] == [20000] and out["cancelled"] is True
+    assert "did not answer within 20 s" in out["banner"]
+    assert out["retried"] == 3, "the next minute asks again"
+
+
+@needs_node
+def test_a_show_more_that_fails_can_be_clicked_again(tmp_path, monkeypatch):
+    out = _run_scenario(tmp_path, _two_arenas(monkeypatch), """
+  answer(0, "one"); await tick();
+  const btn = {disabled: false, textContent: "Show 1 more", dataset: {more: "1"}};
+  clickMore(btn);
+  out.during = {disabled: btn.disabled, text: btn.textContent};
+  fail(1, "network down"); await tick();
+  out.after = {disabled: btn.disabled, text: btn.textContent};
+  out.banner = els.banner.hidden ? null : els.banner.innerHTML;
+""")
+    assert out["during"] == {"disabled": True, "text": "Loading…"}
+    assert out["after"] == {"disabled": False, "text": "Show 1 more"}
+    assert "network down" in out["banner"]
+
+
 @needs_node
 def test_the_lagging_note_gives_the_real_limit(tmp_path, monkeypatch):
     _busy_war(monkeypatch)

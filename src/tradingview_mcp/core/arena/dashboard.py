@@ -985,15 +985,33 @@ function failed(why) {
   banner.innerHTML = `<b>Not refreshing:</b> ${esc(why)}, since ${esc(clock(failingSince))}. The numbers below are the last ones loaded. ${retry}`;
 }
 
+// Only the newest request may draw the page: a slow answer for the arena
+// the visitor just left must not bring it back. A new request cancels the
+// one in flight; a request that takes too long is cancelled too.
+const LOAD_TIMEOUT_MS = 20000;
+let loads = 0, inFlight = null, moreButton = null;
+
 async function load() {
+  if (inFlight) inFlight.abort();
+  const mine = ++loads, ctl = new AbortController();
+  inFlight = ctl;
+  let late = false;
+  const giveUp = setTimeout(() => { late = true; ctl.abort(); }, LOAD_TIMEOUT_MS);
   let d;
   try {
-    const r = await fetch(DATA_URL + query(), {cache: "no-store"});
+    const r = await fetch(DATA_URL + query(), {cache: "no-store", signal: ctl.signal});
     if (!r.ok) throw new Error("the server answered " + r.status);
     d = await r.json();
   } catch (e) {
-    return failed("could not get the data (" + e.message + ")");
+    if (mine !== loads) return;  // a newer request owns the page
+    return failed(late ? "the server did not answer within " + LOAD_TIMEOUT_MS / 1000 + " s"
+                       : "could not get the data (" + e.message + ")");
+  } finally {
+    clearTimeout(giveUp);
+    if (inFlight === ctl) inFlight = null;
+    if (mine === loads) freeMoreButton();
   }
+  if (mine !== loads) return;
   try {
     const key = dataKey(d);
     if (key !== shownKey) {
@@ -1012,13 +1030,24 @@ async function load() {
   }
 }
 
+// A "Show more" left on "Loading…" when its answer drew nothing new (or
+// failed) is made clickable again; a redraw replaces it anyway.
+function freeMoreButton() {
+  if (moreButton) { moreButton.disabled = false; moreButton.textContent = moreButton.dataset.label || "Show more"; }
+  moreButton = null;
+}
+
+// The minute refresh waits for a request still running rather than
+// cancelling it, so a slow server is not asked again and again.
+function refresh() { if (!inFlight) load(); }
+
 let timer = null;
 // No refresh while the tab is hidden; one at once when it shows again.
 function schedule() {
   clearInterval(timer);
-  timer = document.hidden ? null : setInterval(load, 60000);
+  timer = document.hidden ? null : setInterval(refresh, 60000);
 }
-document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); schedule(); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); schedule(); });
 const tzPick = document.getElementById("tz");
 tzPick.value = TZ;
 tzPick.addEventListener("change", e => {
@@ -1035,7 +1064,8 @@ document.addEventListener("click", e => {
   const more = e.target.closest("[data-more]");
   if (!more) return;
   tradesWanted = Math.min(TRADES_MAX, tradesWanted + Number(more.dataset.more));
-  more.disabled = true; more.textContent = "Loading…";
+  more.dataset.label = more.textContent;
+  more.disabled = true; more.textContent = "Loading…"; moreButton = more;
   history.replaceState(null, "", location.pathname + query()); load();
 });
 load(); schedule();
