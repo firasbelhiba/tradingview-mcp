@@ -32,7 +32,13 @@ _FUNDING_BASELINE_PCT = 0.01      # per 8h
 _FUNDING_NEUTRAL_BAND_PCT = 0.005  # +/- around the baseline still reads neutral
 _FUNDING_HIGH_PCT = 0.03          # per 8h: a real cost to hold a long (3x baseline)
 _FUNDING_HIGH_PERCENTILE = 80     # or this high against the coin's own 30 days
-_FUNDING_HISTORY_LIMIT = 200      # settled rates fetched: 30 days even at 4h
+_FUNDING_HISTORY_LIMIT = 200      # settled rates fetched first: 30 days at 4h or 8h
+_FUNDING_HISTORY_MAX = 1000       # the endpoint's maximum: 30 days even at 1h
+_FUNDING_PCTILE_DAYS = 30
+# The current schedule is read from the latest gaps only: a perp that moved
+# from 8h to 4h settlements reads 4h after three new gaps, not weeks later.
+_FUNDING_INTERVAL_GAPS = 5
+_FUNDING_INTERVALS_H = (1.0, 2.0, 4.0, 8.0)
 _CROWDED_LONG_RATIO = 2.5     # long/short accounts
 _CROWDED_SHORT_RATIO = 0.8
 _OI_SHIFT_PCT = 5.0           # OI change over the whole window worth calling a build or unwind
@@ -193,18 +199,57 @@ def _oi_deltas(oi_hist: Optional[list],
     return out
 
 
-def _funding_percentile(fund_hist: Optional[list], interval_h: float,
-                        current: Optional[float]) -> tuple:
+def _snap_interval(hours: float) -> float:
+    """The settlement interval Binance uses nearest to a measured gap."""
+    return min(_FUNDING_INTERVALS_H, key=lambda cand: abs(cand - hours))
+
+
+def _settlements(fund_hist: Optional[list]) -> List[tuple]:
+    """``(time_ms, rate)`` for each settled rate with both, oldest first."""
+    rows = []
+    for h in fund_hist or []:
+        ts, rate = _f(h.get("fundingTime")), _f(h.get("fundingRate"))
+        if ts is not None and rate is not None:
+            rows.append((ts, rate))
+    rows.sort()
+    return rows
+
+
+def _span_days(rows: List[tuple]) -> float:
+    return (rows[-1][0] - rows[0][0]) / 86_400_000 if len(rows) >= 2 else 0.0
+
+
+def _current_interval_h(rows: List[tuple]) -> float:
+    """The schedule now, from the latest settlement gaps only. The whole
+    history would read a perp that moved from 8h to 4h as 8h for weeks."""
+    latest = rows[-(_FUNDING_INTERVAL_GAPS + 1):]
+    return bn.infer_funding_interval_hours([{"fundingTime": ts} for ts, _ in latest])
+
+
+def _funding_percentile(rows: List[tuple], current_per_8h: Optional[float]) -> tuple:
     """Where the current rate sits among the coin's own settled rates over
-    the last 30 days, 0-100. ``(percentile, points)``; None under 20 points."""
-    if current is None:
-        return None, 0
-    rates = [r for r in (_f(h.get("fundingRate")) for h in fund_hist or [])
-             if r is not None]
-    rates = rates[-max(1, round(30 * 24 / (interval_h or 8.0))):]
-    if len(rates) < 20:
-        return None, len(rates)
-    return round(sum(1 for r in rates if r <= current) / len(rates) * 100), len(rates)
+    the last 30 days, 0-100: ``(percentile, points, span_days)``.
+
+    Every past rate is put per 8h by its own gap to the previous settlement,
+    so a perp whose schedule changed is not compared across two units. The
+    span is what the history really covers. None under 20 points.
+    """
+    if current_per_8h is None or not rows:
+        return None, 0, 0.0
+    start = rows[-1][0] - _FUNDING_PCTILE_DAYS * 86_400_000
+    per_8h = []
+    for i, (ts, rate) in enumerate(rows):
+        if ts < start:
+            continue
+        # The first row has no previous settlement: its next gap stands in.
+        a, b = (rows[i - 1][0], ts) if i else (ts, rows[1][0] if len(rows) > 1 else ts)
+        gap_h = _snap_interval((b - a) / 3_600_000) if b > a else 8.0
+        per_8h.append((ts, rate * 8.0 / gap_h))
+    span = round((per_8h[-1][0] - per_8h[0][0]) / 86_400_000, 1) if per_8h else 0.0
+    if len(per_8h) < 20:
+        return None, len(per_8h), span
+    below = sum(1 for _, r in per_8h if r <= current_per_8h)
+    return round(below / len(per_8h) * 100), len(per_8h), span
 
 
 def funding_cost_grade(pct_per_8h: Optional[float],
@@ -275,8 +320,16 @@ def analyze_positioning(symbol: str, period: str = "4h", history_bars: int = 30)
     premium, e_prem = _safe(bn.get_premium_index, perp)
     oi_now, e_oi = _safe(bn.get_open_interest, perp)
     oi_hist, e_oih = _safe(bn.get_open_interest_history, perp, bn_period, history_bars)
-    # Enough settled rates for a 30-day percentile, whatever the window.
+    # Enough settled rates for a 30-day percentile, whatever the window. A
+    # full page short of 30 days (a 1h or 2h schedule) is read again at the
+    # endpoint's maximum.
     fund_hist, e_fh = _safe(bn.get_funding_history, perp, _FUNDING_HISTORY_LIMIT)
+    fund_rows = _settlements(fund_hist)
+    if (len(fund_hist or []) >= _FUNDING_HISTORY_LIMIT
+            and _span_days(fund_rows) < _FUNDING_PCTILE_DAYS):
+        more, _ = _safe(bn.get_funding_history, perp, _FUNDING_HISTORY_MAX)
+        if more and len(more) > len(fund_hist):
+            fund_hist, fund_rows = more, _settlements(more)
     crowd, e_crowd = _safe(bn.get_global_long_short, perp, bn_period, 1)
     tops, e_tops = _safe(bn.get_top_trader_positions, perp, bn_period, 1)
     taker, e_taker = _safe(bn.get_taker_flow, perp, bn_period, 1)
@@ -291,7 +344,7 @@ def analyze_positioning(symbol: str, period: str = "4h", history_bars: int = 30)
 
     mark = _f((premium or {}).get("markPrice"))
     raw_rate = _f((premium or {}).get("lastFundingRate"))
-    interval_h = bn.infer_funding_interval_hours(fund_hist or [])
+    interval_h = _current_interval_h(fund_rows)
 
     funding_pct = None if raw_rate is None else raw_rate * 100.0
     per_day = None if funding_pct is None else funding_pct * (24.0 / interval_h)
@@ -299,7 +352,8 @@ def analyze_positioning(symbol: str, period: str = "4h", history_bars: int = 30)
     # Per 8h whatever the schedule, so a 4h-interval coin is graded on the
     # same baseline as an 8h one.
     per_8h = None if per_day is None else per_day / 3.0
-    percentile, pct_points = _funding_percentile(fund_hist, interval_h, raw_rate)
+    percentile, pct_points, pct_span = _funding_percentile(
+        fund_rows, None if raw_rate is None else raw_rate * 8.0 / interval_h)
     index_px = _f((premium or {}).get("indexPrice"))
     basis_pct = (None if mark is None or not index_px
                  else (mark - index_px) / index_px * 100.0)
@@ -442,15 +496,18 @@ def analyze_positioning(symbol: str, period: str = "4h", history_bars: int = 30)
             "pct_per_interval": None if funding_pct is None else round(funding_pct, 6),
             "interval_hours": interval_h,
             "interval_source": (
-                "measured from funding history timestamps" if fund_hist
+                f"measured from the last {_FUNDING_INTERVAL_GAPS} settlement gaps"
+                if len(fund_rows) >= 2
                 else "assumed 8h — no funding history available"
             ),
             "pct_per_day": None if per_day is None else round(per_day, 4),
             "pct_per_8h": None if per_8h is None else round(per_8h, 6),
             "vs_baseline": vs_baseline,
-            # Against the coin's own settled rates over 30 days (0 = lowest).
+            # Against the coin's own settled rates over up to 30 days (0 =
+            # lowest), each put per 8h; the span says what was covered.
             "percentile_30d": percentile,
             "percentile_points": pct_points,
+            "percentile_span_days": pct_span,
             "annualised_pct": None if annualised is None else round(annualised, 1),
             "mean_recent_pct": None if mean_recent_pct is None else round(mean_recent_pct, 6),
             "payer": (

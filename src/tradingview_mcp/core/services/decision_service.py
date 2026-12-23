@@ -783,6 +783,8 @@ def _positioning_brief(symbol: str) -> dict:
         "funding_pct_per_8h": funding.get("pct_per_8h"),
         "funding_vs_baseline": funding.get("vs_baseline"),
         "funding_percentile_30d": funding.get("percentile_30d"),
+        # What the percentile really covers: under 30 days on a young listing.
+        "funding_percentile_span_days": funding.get("percentile_span_days"),
         "funding_payer": funding.get("payer"),
         "basis_pct": p.get("basis_pct"),
         "crowd_long_pct": crowd.get("long_pct"),
@@ -1023,8 +1025,10 @@ def trade_context(symbol: str, side: Optional[str] = None) -> dict:
             pctile = pos.get("funding_percentile_30d")
             payer = funding_cost_grade(per_8h, pctile)
             mine = "longs" if side == "long" else "shorts"
+            span = pos.get("funding_percentile_span_days")
+            days = f"{span:g} days" if span else "30 days"
             detail = (f"{per_8h:+.4f}% per 8h"
-                      + (f", {pctile}th percentile of 30 days" if pctile is not None else "")
+                      + (f", {pctile}th percentile of {days}" if pctile is not None else "")
                       + "; the exchange baseline is +0.0100%")
             if payer is None:
                 check("funding", "neutral", detail + ": near baseline, no real cost either side")
