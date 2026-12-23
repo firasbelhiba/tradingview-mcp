@@ -5,6 +5,7 @@ on 2026-12-23 (same field names and types: Gamma sends outcomes, prices and
 token ids as JSON strings, and liquidity and volume partly as strings)."""
 import asyncio
 import gzip
+import http.client
 import io
 import json
 import urllib.error
@@ -588,28 +589,79 @@ def test_thin_market_is_called_thin_in_the_read(gamma):
 
 # ── The wire ──────────────────────────────────────────────────────────────────
 
+class _Resp(io.BytesIO):
+    """A urlopen() response carrying a gzip body."""
+    headers = {"Content-Encoding": "gzip"}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+class _DroppedResp(_Resp):
+    """The connection drops mid-body."""
+
+    def read(self, *a):
+        raise http.client.IncompleteRead(b'{"events": [', 4000)
+
+
+_GOOD_SEARCH = gzip.compress(json.dumps(
+    {"events": RECESSION, "pagination": {"hasMore": False}}).encode())
+# What a body cut off or garbled on the way looks like to the reader.
+_BAD_BODIES = {
+    "truncated gzip": lambda: _Resp(_GOOD_SEARCH[:30]),                     # EOFError
+    "corrupt gzip": lambda: _Resp(_GOOD_SEARCH[:10] + bytes(
+        b ^ 0xFF for b in _GOOD_SEARCH[10:20]) + _GOOD_SEARCH[20:]),         # zlib.error
+    "connection dropped mid-body": lambda: _DroppedResp(b""),              # IncompleteRead
+}
+
+
 def test_requests_carry_a_generic_user_agent_and_accept_gzip(monkeypatch):
     seen = {}
-
-    class Resp(io.BytesIO):
-        headers = {"Content-Encoding": "gzip"}
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
 
     def fake_urlopen(req, timeout):
         seen["ua"] = req.get_header("User-agent")
         seen["enc"] = req.get_header("Accept-encoding")
         seen["timeout"] = timeout
-        return Resp(gzip.compress(b'{"ok": 1}'))
+        return _Resp(gzip.compress(b'{"ok": 1}'))
 
     monkeypatch.setattr(pm.urllib.request, "urlopen", fake_urlopen)
     assert pm._open("https://gamma-api.polymarket.com/markets?slug=x") == {"ok": 1}
     assert seen["ua"].startswith("tradingview-mcp/1.0") and "@" not in seen["ua"]
     assert seen["enc"] == "gzip" and seen["timeout"] <= 15
+
+
+@pytest.mark.parametrize("kind", sorted(_BAD_BODIES))
+def test_a_broken_body_is_a_retryable_outage_not_an_internal_error(monkeypatch, kind):
+    from tradingview_mcp import server
+
+    pm._reset()
+    monkeypatch.setattr(pm.urllib.request, "urlopen", lambda req, timeout: _BAD_BODIES[kind]())
+    try:
+        for call in (server.polymarket_search("x"), server.polymarket_market("some-market")):
+            err = asyncio.run(call)["error"]
+            assert err["code"] == "UPSTREAM_ERROR" and err["retryable"] is True, err
+        assert pm._fails["gamma-api.polymarket.com"] == 2, "each counted as a failure"
+        assert "gamma-api.polymarket.com" in pm._retry_at, "two in a row pause the host"
+    finally:
+        pm._reset()
+
+
+@pytest.mark.parametrize("kind", sorted(_BAD_BODIES))
+def test_a_broken_body_serves_the_last_good_copy(monkeypatch, kind):
+    pm._reset()
+    monkeypatch.setattr(pm.urllib.request, "urlopen", lambda req, timeout: _Resp(_GOOD_SEARCH))
+    try:
+        assert pm.search("recession", now=NOW)["markets"]
+        monkeypatch.setattr(pm.urllib.request, "urlopen",
+                            lambda req, timeout: _BAD_BODIES[kind]())
+        out = pm.search("recession", now=NOW + 400)  # past the 5-minute freshness window
+        assert out["markets"] and out["sources"]["polymarket_search"].startswith("stale")
+        assert pm._fails["gamma-api.polymarket.com"] == 1
+    finally:
+        pm._reset()
 
 
 # ── The MCP surface ───────────────────────────────────────────────────────────

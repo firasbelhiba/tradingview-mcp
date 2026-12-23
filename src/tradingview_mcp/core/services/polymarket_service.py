@@ -37,6 +37,7 @@ reported in ``unavailable_sources``, never as zeros.
 from __future__ import annotations
 
 import gzip
+import http.client
 import json
 import re
 import threading
@@ -44,6 +45,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -198,7 +200,11 @@ def _fetch(base: str, path: str, params: Optional[Dict[str, Any]] = None) -> Any
             raise PolymarketUnavailable(f"{host} answered HTTP {exc.code}") from exc
         raise PolymarketUnavailable(f"{host} refused the request (HTTP {exc.code})",
                                     retryable=False) from exc
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError,
+            ValueError, EOFError, zlib.error) as exc:
+        # A body cut off mid-read (IncompleteRead) or a truncated or corrupt
+        # gzip stream (EOFError, zlib.error) is a network glitch like any
+        # other: count it, and let the cache serve its last good copy.
         _failed(host)
         raise PolymarketUnavailable(
             f"{host} unreachable or unreadable: {type(exc).__name__}: {str(exc)[:100]}"
