@@ -37,6 +37,7 @@ _STATEFUL_TOOLS = {
     "arena_add_agent": "creates an agent's space and funded wallet (owner only)",
     "arena_stop": "ends an arena and records its final values (owner only)",
     "arena_retire_agent": "stops an agent opening trades (owner only)",
+    "arena_quickstart": "creates an arena with its agents' spaces and funded wallets (owner only)",
     "journal_write": "appends a note to this link's own journal",
     "arena_run_agent": "runs an agent once, which may trade its paper wallet (owner only)",
     "arena_pause": "writes a pause switch the agent runner honours (owner only)",

@@ -3410,7 +3410,8 @@ async def arena_create(
     OWNER ONLY. Every agent gets the same starting balance, fees and rules,
     enforced by the server. Equity is recorded hourly next to BTC buy-and-hold,
     and arena_standings ranks agents by return after AI cost, with drawdown,
-    win rate and fees. Add every agent with arena_add_agent before it starts.
+    win rate and fees. Add every agent with arena_add_agent before it starts,
+    or use arena_quickstart to create the arena and enter everyone in one call.
     """
     rules = {k: v for k, v in {
         "max_risk_pct": max_risk_pct, "max_position_pct": max_position_pct,
@@ -3436,6 +3437,7 @@ async def arena_add_agent(
     every_minutes: Annotated[Optional[int], Field(description="How often the agent runs, 5-1440 minutes (default 60, or the template's)")] = None,
     template: Annotated[Optional[str], Field(description="A ready-made strategy from arena_templates: trend, range, breakout, positioning, rotation, firas-swing")] = None,
     force: Annotated[bool, Field(description="Add it even though the arena started more than an hour ago (it then races a shorter window)")] = False,
+    effort: Annotated[Optional[str], Field(description="How hard a Claude agent's model thinks: low, medium, high, xhigh or max. Omit for the server default (medium unless the owner changed it). Higher effort usually costs more per run")] = None,
 ) -> dict:
     """Enter an agent in an arena, with its own wallet and private link.
 
@@ -3444,11 +3446,14 @@ async def arena_add_agent(
     for this agent and nothing else. Treat the link as a secret. For a
     Claude agent the reply carries an estimated cost per day against the
     daily cap, and will_not_run when it would sit idle (runner off, paused).
+    The template name and effort are kept with the agent and shown in the
+    standings, so settings can be compared in the same arena.
     """
     try:
         from tradingview_mcp.core.arena import service as svc
         return await asyncio.to_thread(svc.add_agent, arena, name, strategy,
-                                       model, every_minutes, template, force)
+                                       model, every_minutes, template, force,
+                                       effort)
     except Exception as e:
         return exception_to_envelope(e, context="arena_add_agent")
 
@@ -3485,20 +3490,22 @@ async def arena_list() -> dict:
 @mcp.tool(annotations=ToolAnnotations(title="Arena Leaderboard", readOnlyHint=True, destructiveHint=False, openWorldHint=True))
 async def arena_standings(
     arena: Annotated[str, Field(description="The arena's name")],
+    include_series: Annotated[bool, Field(description="Also return each agent's hourly equity and BTC buy-and-hold (about 1,000 points shared by all the lines, each [hours after t0, equity]) and P&L per UTC day for the last 60 days, to draw the race as a chart")] = False,
 ) -> dict:
     """The leaderboard: agents ranked by return after AI cost, against BTC.
 
-    Each row: status (running, idle, paused, failing...), equity, return
-    before and after the estimated AI cost, max drawdown, Sharpe (once there
-    is enough data), trades, win rate, profit factor, fees, and the
-    difference from holding BTC since that agent joined. A Claude agent that
-    never ran has no rank. Includes a reliability note while the sample is
-    too small to separate skill from luck, and when the recorder or runner
-    last made a pass.
+    Each row: status (running, idle, paused, failing...), template, effort,
+    equity, return before and after the estimated AI cost, max drawdown,
+    Sharpe (once there is enough data), trades, win rate, profit factor,
+    fees, and the difference from holding BTC since that agent joined. A
+    Claude agent that never ran has no rank. Includes a reliability note
+    while the sample is too small to separate skill from luck, and when the
+    recorder or runner last made a pass. include_series adds the equity
+    curves and daily P&L.
     """
     try:
         from tradingview_mcp.core.arena import service as svc
-        return await asyncio.to_thread(svc.standings, arena)
+        return await asyncio.to_thread(svc.standings, arena, include_series)
     except Exception as e:
         return exception_to_envelope(e, context="arena_standings")
 
@@ -3626,6 +3633,86 @@ async def arena_agent(
         return await asyncio.to_thread(svc.agent_detail, arena, agent)
     except Exception as e:
         return exception_to_envelope(e, context="arena_agent")
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Quick-Start Arena War", readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
+async def arena_quickstart(
+    name: Annotated[str, Field(description="Short id for the new arena, 1-15 lowercase letters, digits or hyphens, e.g. \"jan-war\"")],
+    days: Annotated[Optional[float], Field(description="How long it runs; omit or 0 for no end")] = 7.0,
+    starting_balance: Annotated[float, Field(description="Each agent's starting balance in USDT")] = 10000.0,
+    agents: Annotated[Optional[List[dict]], Field(description="The Claude agents, each {\"template\": one of trend, range, breakout, positioning, rotation, firas-swing; \"model\": e.g. claude-opus-5-6, claude-sonnet-5-6, claude-haiku-5-5; \"effort\": low, medium, high, xhigh or max; \"name\": optional, default <template>-<model family>}. Optional too: \"strategy\" (added to the template, or used alone) and \"every_minutes\". Omit for the default roster: trend, breakout and rotation on claude-opus-5-6 plus trend on claude-sonnet-5-6, all at medium effort. Up to 12")] = None,
+    include_rule_bots: Annotated[bool, Field(description="Also enter fresh copies of the three free rule bots (rule-ema-trend, rule-rsi-dip, rule-breakout) as baselines")] = True,
+    starts_in_minutes: Annotated[float, Field(description="Delay before trading opens, 1-10080; every agent is entered before it")] = 10.0,
+    max_total_drawdown_pct: Annotated[Optional[float], BeforeValidator(_not_yes_no), Field(description="Down this much from the starting balance: no new trades (default 25; 0 turns it off)")] = 25.0,
+    title: Annotated[Optional[str], Field(description="Display title for the dashboard")] = None,
+    accept_cost: Annotated[bool, Field(description="Create it even when the projected spend of all Claude agents is over the daily cap (they then wait for 00:00 UTC once it is reached). Leave false to be refused first, with the projection")] = False,
+) -> dict:
+    """Start an AI trading war in one call: an arena, its Claude agents and free rule bots.
+
+    OWNER ONLY. Creates the arena with a delayed start, enters every Claude
+    agent listed and fresh copies of the three rule bots before the start,
+    so all race the same window against BTC buy-and-hold. Checks every
+    template, model and effort first and creates nothing if any is wrong.
+    Also creates nothing when the projected $/day of every Claude agent
+    (this arena and the others) is over the daily cap, unless accept_cost
+    is true: the refusal carries the projection. Default roster when agents
+    is omitted: trend, breakout and rotation on claude-opus-5-6 plus trend
+    on claude-sonnet-5-6, all at medium effort (all decide on 4h candles,
+    chosen to fit the default $10 daily cap). Returns the dashboard link,
+    each agent's private link, the projected $/day against the daily cap
+    (an estimate at list prices) and warnings when it is over the cap or
+    the agent runner is off.
+    """
+    try:
+        from tradingview_mcp.core.arena import service as svc
+        return await asyncio.to_thread(
+            svc.quickstart, name, days, starting_balance, agents, include_rule_bots,
+            starts_in_minutes, max_total_drawdown_pct, title, accept_cost)
+    except Exception as e:
+        return exception_to_envelope(e, context="arena_quickstart")
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Arena Run Detail", readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+async def arena_run_detail(
+    arena: Annotated[str, Field(description="The arena's name")],
+    agent: Annotated[str, Field(description="The agent's name")],
+    run: Annotated[Optional[int | str], Field(description="\"latest\" (default) or a run id from recent_runs")] = "latest",
+    full: Annotated[bool, Field(description="Whole texts kept (up to 500 characters each) and tool inputs as sent, instead of one-line previews")] = False,
+) -> dict:
+    """One agent run, step by step: what the model did and which tools it called.
+
+    OWNER ONLY. Each model call with its stop reason, the model that
+    answered, tokens and estimated cost; each tool call with its name,
+    input, whether it failed, seconds taken and the start of its result;
+    then the run's totals, summary and error, and the agent's recent run
+    ids. Compact by default. Steps are kept 90 days.
+    """
+    try:
+        from tradingview_mcp.core.arena import service as svc
+        return await asyncio.to_thread(svc.run_detail, arena, agent, run, full)
+    except Exception as e:
+        return exception_to_envelope(e, context="arena_run_detail")
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Arena Agent Own-Plan Recipe", readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+async def arena_agent_recipe(
+    arena: Annotated[str, Field(description="The arena's name")],
+    agent: Annotated[str, Field(description="The Claude agent's name")],
+) -> dict:
+    """How to run a Claude arena agent today from your own Claude plan, without the server's API key.
+
+    OWNER ONLY. Returns the agent's private connector link to add in
+    Claude, the exact prompt to paste into a scheduled task or chat (its
+    strategy, the arena's rules, the tools to use, journal first and last),
+    a schedule matching its interval, and the caveats: it uses your plan's
+    limits, no AI cost is recorded for these runs, and the server's runner
+    would also run it if switched on. Treat the link as a secret.
+    """
+    try:
+        from tradingview_mcp.core.arena import service as svc
+        return await asyncio.to_thread(svc.agent_recipe, arena, agent)
+    except Exception as e:
+        return exception_to_envelope(e, context="arena_agent_recipe")
 
 
 @mcp.tool(annotations=ToolAnnotations(title="Server Status", readOnlyHint=True, destructiveHint=False, openWorldHint=False))
