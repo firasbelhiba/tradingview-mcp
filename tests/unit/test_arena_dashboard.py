@@ -714,3 +714,32 @@ def test_a_long_arena_with_many_agents_draws(tmp_path, monkeypatch):
     assert all(len(v) <= dashboard.MAX_POINTS + 2 for v in d["series"].values())
     [page, _] = _run_page(tmp_path, [{"status": 200, "body": d}])
     assert "<svg" in page["main"] and "could not" not in page["main"]
+
+
+# ── Times say their zone ──────────────────────────────────────────────────────
+
+def test_every_time_on_the_page_says_its_zone():
+    page = dashboard.page()
+    assert 'id="tz"' in page and "localStorage" in page, "UTC or local, remembered"
+    assert 'timeZoneName: "short"' in page
+    assert '"Hour (" + zoneLabel() + ")"' in page and '"Day (UTC)"' in page
+    assert "times in ${zoneLabel()}" in page, "the chart axis is labelled"
+    assert "toLocaleTimeString(undefined, {hour: \"2-digit\", minute: \"2-digit\"})" not in page
+
+
+@needs_node
+def test_the_drawn_page_labels_times_in_utc_by_default(tmp_path, monkeypatch):
+    _busy_war(monkeypatch)
+    [first, _] = _run_page(tmp_path, [{"status": 200, "body": dashboard.data("war")}])
+    assert "UTC" in first["asof"]
+    assert "Hour (UTC)" in first["main"] and "times in UTC" in first["main"]
+
+
+@needs_node
+def test_after_a_failed_first_load_the_next_good_one_draws(tmp_path, monkeypatch):
+    _busy_war(monkeypatch)
+    d = dashboard.data("war")
+    [failed, good, _] = _run_page(tmp_path, [{"status": 503, "body": None},
+                                             {"status": 200, "body": d}])
+    assert "could not load" in failed["main"]
+    assert "Leaderboard" in good["main"] and good["banner"] is None

@@ -6,17 +6,25 @@ Served by the MCP server itself at ``/arena/<key>`` (the page) and
 owner's tools reveal it; on a hosted server the page also sits behind the
 same secret path as the connector. Read-only: nothing on it trades.
 
-The page shows, refreshed every minute:
+The page shows, refreshed every minute while the tab is open:
+  * whether the data is still coming in: the newest recorded value, and a
+    red "data stale" badge when the recorder or the values have stopped;
   * every agent's equity hour by hour on one chart, with BTC buy-and-hold
-    dashed and the starting balance as a line;
+    dashed and the starting balance as a line, and under it each line's
+    drawdown from its own peak;
   * the leaderboard, with both benchmarks as rows so "did anyone beat
     simply holding BTC?" is answered at a glance;
-  * P&L per agent per day, and per hour for the last 24 hours;
-  * every trade with the agent's reasoning, newest first;
+  * open positions marked at live prices: unrealised P&L, room to the stop
+    and the target, time in the trade (unpriced ones listed, not hidden);
+  * P&L per agent per day (UTC), and per hour for the last 24 hours;
+  * the trades with the agent's reasoning, newest first, with how many
+    there are and a way to load more;
   * each agent's last runs (when, how long, tokens, what it said).
 
-No external scripts or fonts: it works offline and loads nothing from
-third parties.
+Times are in UTC or the visitor's local time, and say which. Long arenas
+are thinned to about 600 points per line so the payload and the chart stay
+small. No external scripts or fonts: it works offline and loads nothing
+from third parties.
 """
 from __future__ import annotations
 
@@ -488,6 +496,7 @@ _PAGE = r"""<!DOCTYPE html>
   th:first-child, td:first-child { text-align: left; }
   tr.bench td { color: var(--muted); font-style: italic; }
   .up { color: var(--up); } .down { color: var(--down); }
+  .key { display: inline-block; margin-right: 14px; white-space: nowrap; }
   .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px;
             margin-right: 7px; vertical-align: -1px; }
   .scroll { overflow-x: auto; }
@@ -529,6 +538,7 @@ _PAGE = r"""<!DOCTYPE html>
   <span id="state" class="state"></span>
   <span id="stale" class="state stale" hidden>data stale</span>
   <select id="pick" aria-label="Arena"></select>
+  <select id="tz" aria-label="Time zone"><option value="utc">Times in UTC</option><option value="local">Local time</option></select>
   <span class="asof" id="asof"></span>
 </header>
 <div id="banner" class="banner" role="status" hidden></div>
@@ -549,8 +559,14 @@ const pct = n => n == null ? "–" : (n > 0 ? "+" : "") + fmt(n, 2) + "%";
 const cls = n => n > 0 ? "up" : n < 0 ? "down" : "";
 const esc = s => String(s ?? "").replace(/[&<>"']/g,
   c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+// Every time on the page is in one zone, UTC unless the visitor picks local
+// time (kept in this browser), and says which: "Dec 23, 14:05 UTC".
+let TZ = "utc";
+try { if (localStorage.getItem("arena-tz") === "local") TZ = "local"; } catch (e) { /* private mode */ }
+const zone = () => TZ === "utc" ? {timeZone: "UTC"} : {};
+const zoneLabel = () => TZ === "utc" ? "UTC" : "local time";
 const when = iso => iso ? new Date(iso).toLocaleString(undefined,
-  {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"}) : "–";
+  {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", timeZoneName: "short", ...zone()}) : "–";
 // Prices: as many decimals as the size needs, no trailing zeros, any locale.
 const price = n => n == null ? "–" : Number(n).toLocaleString(undefined,
   {maximumFractionDigits: Math.abs(n) >= 1000 ? 2 : Math.abs(n) >= 1 ? 4 : 8});
@@ -558,14 +574,16 @@ const price = n => n == null ? "–" : Number(n).toLocaleString(undefined,
 const num = n => n == null ? "–" : Number(n).toLocaleString(undefined, {maximumFractionDigits: 2});
 const lev = n => n == null ? "–" : num(n) + "x";
 const money = n => n == null ? "–" : "$" + fmt(n);
-const clock = t => new Date(t).toLocaleTimeString(undefined, {hour: "2-digit", minute: "2-digit"});
+const clock = t => new Date(t).toLocaleTimeString(undefined, {hour: "2-digit", minute: "2-digit", timeZoneName: "short", ...zone()});
+const hourLabel = t => new Date(t).toLocaleString(undefined, {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", ...zone()});
+const dayLabel = t => new Date(t).toLocaleDateString(undefined, {month: "short", day: "numeric", timeZone: "UTC"});
 const signed = (n, d = 2) => n == null ? "–" : (n > 0 ? "+" : "") + fmt(n, d);
 function dur(minutes) {
   if (minutes == null) return "–";
   const m = Math.floor(minutes % 60), h = Math.floor(minutes / 60) % 24, days = Math.floor(minutes / 1440);
   return days ? days + " d " + h + " h" : h ? h + " h " + m + " min" : m + " min";
 }
-const axisTime = t => new Date(t).toLocaleString(undefined, {month: "short", day: "numeric", hour: "2-digit"});
+const axisTime = t => new Date(t).toLocaleString(undefined, {month: "short", day: "numeric", hour: "2-digit", ...zone()});
 // "2 h 10 min": the time between two instants (ISO strings or epoch ms).
 function ago(later, earlier) {
   const m = Math.max(0, Math.floor((new Date(later) - new Date(earlier)) / 60000));
@@ -589,6 +607,7 @@ function lineChart(o) {
   let [y0, y1] = extent(lists, 1);
   const pad = (y1 - y0) * .08 || Math.abs(y1) * .01 || 1;
   y0 -= pad; y1 += pad;
+  if (o.ceiling != null) y1 = Math.min(y1, o.ceiling);
   const X = t => P.l + (t - x0) / (x1 - x0) * (W - P.l - P.r);
   const Y = v => P.t + (1 - (v - y0) / (y1 - y0)) * (H - P.t - P.b);
   const path = pts => pts.map((p, i) => (i ? "L" : "M") + X(p[0]).toFixed(1) + "," + Y(p[1]).toFixed(1)).join("");
@@ -625,7 +644,7 @@ function linesOf(d, byAgent) {
     ({name, pts, color: COLORS[names.indexOf(name) % COLORS.length]}));
 }
 
-const swatch = (color, text) => `<span style="margin-right:14px"><span class="swatch" style="background:${color}"></span>${text}</span>`;
+const swatch = (color, text) => `<span class="key"><span class="swatch" style="background:${color}"></span>${text}</span>`;
 
 function thinNote(d) {
   return d.chart_step_hours > 1
@@ -639,7 +658,8 @@ function chart(d) {
   const svg = lineChart({lines, dashed: d.benchmark_series, x, baseline: d.starting_balance,
                          yFmt: v => fmt(v, 0), height: 320, stroke: 2.2, label: "Equity by hour"});
   const legend = lines.map(l => swatch(l.color, esc(l.name))).join("") +
-    '<span style="margin-right:14px;color:#8a94a7">– – BTC buy &amp; hold</span><span style="color:#8a94a7">··· start</span>';
+    '<span class="key" style="color:#8a94a7">– – BTC buy &amp; hold</span><span class="key" style="color:#8a94a7">··· start</span>' +
+    `<span class="key" style="color:#8a94a7">times in ${zoneLabel()}</span>`;
   return svg + `<div class="note">${legend}</div>` + thinNote(d);
 }
 
@@ -648,13 +668,13 @@ function ddChart(d) {
   if (!x) return '<div class="empty">Nothing recorded yet.</div>';
   const lines = linesOf(d, d.drawdown_series);
   const bench = d.benchmark_drawdown || [];
-  const svg = lineChart({lines, dashed: bench, x, baseline: 0, yFmt: v => fmt(v, 1) + "%",
+  const svg = lineChart({lines, dashed: bench, x, baseline: 0, ceiling: 0, yFmt: v => fmt(v, 1) + "%",
                          height: 200, stroke: 1.8, label: "Drawdown from peak by hour"});
   const now = pts => pts.length ? pts[pts.length - 1][1] : null;
   const worst = pts => pts.length ? extent([pts], 1)[0] : null;
   const read = pts => pts.length ? ` now ${fmt(now(pts), 1)}% · worst ${fmt(worst(pts), 1)}%` : " (nothing recorded)";
   const legend = lines.map(l => swatch(l.color, esc(l.name) + read(l.pts))).join("") +
-    `<span style="color:#8a94a7">– – BTC buy &amp; hold${read(bench)}</span>`;
+    `<span class="key" style="color:#8a94a7">– – BTC buy &amp; hold${read(bench)}</span>`;
   return svg + `<div class="note">${legend}</div><div class="note">How far each line is below its own highest value so far, in %. 0 means at a new high.</div>`;
 }
 
@@ -714,7 +734,7 @@ function openPositions(d) {
   const hasR = rows.some(r => r.r_multiple != null);
   const room = v => v == null ? "–" : `<span class="${v < 0 ? "down" : ""}">${fmt(v)}%</span>`;
   const body = rows.map(r => `<tr>
-    <td data-label="Agent"><span class="swatch" style="background:${color(r.agent)}"></span>${esc(r.agent)}</td>
+    <td><span class="swatch" style="background:${color(r.agent)}"></span><b>${esc(r.agent)}</b></td>
     <td data-label="Coin">${esc(r.symbol)}</td><td data-label="Side">${esc(String(r.side).toUpperCase())}</td>
     <td data-label="Size">${fmt(r.notional)}</td><td data-label="Leverage">${lev(r.leverage)}</td>
     <td data-label="Entry">${price(r.entry_price)}</td>
@@ -732,7 +752,7 @@ function openPositions(d) {
     ${hasR ? '<th title="Move so far in units of the first stop distance">R so far</th>' : ""}
     <th title="How far the price can move before the stop is hit (negative: already crossed)">To stop</th>
     <th title="How far the price still has to move to reach the target">To target</th><th>Held</th></tr></thead>
-    <tbody>${body}<tr class="bench"><td data-label="">Total, priced positions</td><td colspan="6"></td>
+    <tbody>${body}<tr class="bench"><td data-label="" colspan="7">Total, priced positions</td>
     <td data-label="Unrealised" class="${cls(total)}">${signed(total)}</td><td colspan="${hasR ? 5 : 4}"></td></tr></tbody></table></div>
     ${unpriced ? `<div class="note warn">${unpriced} position${unpriced > 1 ? "s" : ""} could not be priced and ${unpriced > 1 ? "are" : "is"} shown with "no price"; ${unpriced > 1 ? "they are" : "it is"} not in the total.</div>` : ""}
     <div class="note">Marks are live prices fetched for this page (reused for 30 s). Unrealised P&amp;L is an estimate at that price, before the exit fee and funding.</div>`;
@@ -839,8 +859,8 @@ function render(d) {
     <div class="panel w12"><h2>Drawdown from peak</h2>${ddChart(d)}</div>
     <div class="panel w12"><h2>Leaderboard</h2>${board(d)}</div>
     <div class="panel w12"><h2>Open positions</h2>${openPositions(d)}</div>
-    <div class="panel w6"><h2>P&amp;L by day</h2>${pnlTable(d.daily_pnl, "Day (UTC)", p => new Date(p).toLocaleDateString(undefined, {month: "short", day: "numeric", timeZone: "UTC"}), "day")}</div>
-    <div class="panel w6"><h2>P&amp;L by hour, last 24</h2>${pnlTable(d.hourly_pnl, "Hour", p => new Date(p).toLocaleTimeString(undefined, {hour: "2-digit", minute: "2-digit"}), "hour")}</div>
+    <div class="panel w6"><h2>P&amp;L by day</h2>${pnlTable(d.daily_pnl, "Day (UTC)", dayLabel, "day")}</div>
+    <div class="panel w6"><h2>P&amp;L by hour, last 24</h2>${pnlTable(d.hourly_pnl, "Hour (" + zoneLabel() + ")", hourLabel, "hour")}</div>
     <div class="panel w8"><h2>Trades</h2>${trades(d)}</div>
     <div class="panel w4"><h2>Agents</h2><div class="feed" data-scroll="agents">${agents(d)}</div></div>`;
 }
@@ -873,7 +893,7 @@ function query() {
   return s ? "?" + s : "";
 }
 
-let shownKey = null, drawn = false, failingSince = null;
+let shownKey = null, drawn = false, failingSince = null, lastData = null;
 
 // Everything but as_of (the server's clock, new on every request): when
 // that is all that changed, the page keeps what is on screen.
@@ -886,6 +906,7 @@ function failed(why) {
   failingSince = failingSince || new Date();
   const retry = '<button type="button" data-retry>Retry now</button>';
   if (!drawn) {
+    shownKey = null;  // the panel replaced the page: the next good load draws it
     document.getElementById("main").innerHTML = `<div class="panel w12 alert"><b>The dashboard could not load:</b> ${esc(why)}.
       <div class="note">It tries again every minute. ${retry}</div></div>`;
     return;
@@ -910,7 +931,7 @@ async function load() {
       const view = drawn ? saveView() : null;
       render(d);
       if (view) restoreView(view);
-      shownKey = key;
+      shownKey = key; lastData = d;
     } else {
       stamp(d);
     }
@@ -929,6 +950,13 @@ function schedule() {
   timer = document.hidden ? null : setInterval(load, 60000);
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); schedule(); });
+const tzPick = document.getElementById("tz");
+tzPick.value = TZ;
+tzPick.addEventListener("change", e => {
+  TZ = e.target.value === "local" ? "local" : "utc";
+  try { localStorage.setItem("arena-tz", TZ); } catch (err) { /* private mode */ }
+  if (lastData) { const view = saveView(); render(lastData); restoreView(view); }
+});
 document.getElementById("pick").addEventListener("change", e => {
   chosen = e.target.value; tradesWanted = TRADES_DEFAULT;
   history.replaceState(null, "", location.pathname + query()); load();
