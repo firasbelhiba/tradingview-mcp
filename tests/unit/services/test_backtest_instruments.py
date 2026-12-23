@@ -15,7 +15,7 @@ DAY = 86_400_000
 @pytest.mark.parametrize("symbol,pair", [
     ("ETH", "ETHUSDT"), ("btc", "BTCUSDT"), ("BTCUSDT", "BTCUSDT"), ("BTCUSD", "BTCUSDT"),
     ("BTC-USD", "BTCUSDT"), ("eth-usdt", "ETHUSDT"), ("BINANCE:SOLUSDT", "SOLUSDT"),
-    ("KUCOIN:SOL", "SOLUSDT"),
+    ("KUCOIN:SOL", "SOLUSDT"), ("SOL/USDT", "SOLUSDT"), ("btc_usdt", "BTCUSDT"),
 ])
 def test_coin_names_resolve_to_the_coin(symbol, pair):
     inst = bt.resolve_instrument(symbol)

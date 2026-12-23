@@ -168,6 +168,9 @@ def resolve_instrument(symbol: str) -> dict:
         if prefix in _STOCK_PREFIXES:
             return {"kind": "yahoo", "ticker": ticker, "label": f"{ticker} (Yahoo ticker)"}
         return {"kind": "yahoo", "ticker": raw, "label": f"{raw} (Yahoo ticker)"}
+    if not any(ch in raw for ch in ".^="):
+        # SOL/USDT and btc_usdt are spellings of SOL-USDT and BTC-USDT.
+        raw = raw.replace("/", "-").replace("_", "-")
     plain = {"kind": "yahoo", "ticker": raw, "label": f"{raw} (Yahoo ticker)"}
     if not raw or any(ch in raw for ch in ".^="):
         return plain
@@ -177,6 +180,9 @@ def resolve_instrument(symbol: str) -> dict:
             pair = crypto_pair(base, "BINANCE", known_only=True)
             if pair != base:
                 return _crypto_instrument(pair)
+            if quote in _CRYPTO_QUOTES:
+                # A stablecoin quote is a coin, listed or not, as with SOLUSDT.
+                return _crypto_instrument(base + quote)
         return plain
     if raw.endswith(_CRYPTO_QUOTES) and len(raw) > 4:
         return _crypto_instrument(raw)

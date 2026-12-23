@@ -298,3 +298,20 @@ def test_a_failed_beta_is_retried_after_minutes_not_an_hour(monkeypatch):
     n = calls["n"]
     clock["t"] += d._BETA_FAIL_TTL_S  # a known beta keeps for the hour
     assert d._beta_to_btc("ETHUSDT") == pytest.approx(1.0) and calls["n"] == n
+
+
+# ── backtest-slash-pair-not-normalised ────────────────────────────────────────
+
+@pytest.mark.parametrize("symbol,pair", [
+    ("SOL/USDT", "SOLUSDT"), ("btc_usdt", "BTCUSDT"), ("eth/usd", "ETHUSDT"),
+    ("BTC/USDC", "BTCUSDT"), ("NOTALISTEDCOIN/USDT", "NOTALISTEDCOINUSDT"),
+])
+def test_slash_and_underscore_pairs_resolve_to_the_coin(symbol, pair):
+    inst = bt.resolve_instrument(symbol)
+    assert inst["kind"] == "crypto" and inst["pair"] == pair
+    assert "/" not in inst["base"] and "_" not in inst["base"]
+
+
+def test_a_slash_stock_class_reads_as_yahoos_dash_form():
+    assert bt.resolve_instrument("BRK/B") == {
+        "kind": "yahoo", "ticker": "BRK-B", "label": "BRK-B (Yahoo ticker)"}
