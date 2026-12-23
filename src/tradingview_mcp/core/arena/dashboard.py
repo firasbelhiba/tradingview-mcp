@@ -248,7 +248,7 @@ function chart(d) {
 function board(d) {
   const color = name => COLORS[Object.keys(d.series).indexOf(name) % COLORS.length];
   const rows = d.leaderboard.map(r => `<tr>
-    <td>${r.rank}. <span class="swatch" style="background:${color(r.agent)}"></span>${esc(r.agent)}${r.retired ? ' <span class="tag">retired</span>' : ""}<div class="note" style="margin:2px 0 0 0">${esc(r.model || "")}${r.edge && r.edge.p_beats_buy_and_hold != null ? ` · beats BTC in ${fmt(r.edge.p_beats_buy_and_hold * 100, 0)}% of resamples: ${esc(r.edge.read)}` : ""}</div></td>
+    <td>${r.rank == null ? "–" : r.rank + "."} <span class="swatch" style="background:${color(r.agent)}"></span>${esc(r.agent)}${r.retired ? ' <span class="tag">retired</span>' : ""}<div class="note" style="margin:2px 0 0 0">${esc(r.model || "")}${r.edge && r.edge.p_beats_buy_and_hold != null ? ` · beats BTC in ${fmt(r.edge.p_beats_buy_and_hold * 100, 0)}% of resamples: ${esc(r.edge.read)}` : ""}</div></td>
     <td>${fmt(r.equity)}</td><td class="${cls(r.return_pct)}">${pct(r.return_pct)}</td>
     <td class="${cls(r.vs_buy_and_hold_pct)}">${pct(r.vs_buy_and_hold_pct)}</td>
     <td>${r.max_drawdown_pct ? "-" + fmt(r.max_drawdown_pct) + "%" : "0%"}</td>
@@ -321,7 +321,7 @@ function render(d) {
   document.getElementById("title").innerHTML = esc(d.arena.title || d.arena.name) + `<small>${esc(d.arena.currency)} ${fmt(d.starting_balance, 0)} each</small>`;
   const st = document.getElementById("state"); st.textContent = d.arena.state; st.className = "state " + d.arena.state;
   document.getElementById("asof").textContent = "Updated " + when(d.as_of) + " · refreshes every minute";
-  const lead = d.leaderboard[0], bh = (d.benchmarks || {}).buy_and_hold || {};
+  const lead = d.leaderboard.find(r => r.rank === 1), bh = (d.benchmarks || {}).buy_and_hold || {};
   const end = d.arena.ends_at ? new Date(d.arena.ends_at) : null;
   const left = end ? Math.max(0, (end - Date.now()) / 3.6e6) : null;
   const R = d.arena.rules;

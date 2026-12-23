@@ -681,6 +681,18 @@ def test_a_missing_heartbeat_counts_as_stale_once_running_a_while(monkeypatch):
     assert beats["recorder"]["stale"] is True and beats["recorder"]["at"] is None
 
 
+def test_the_dashboard_draws_an_unranked_agent_without_a_number():
+    # Rows without a rank carry rank null: "${r.rank}." printed "null.".
+    from tradingview_mcp.core.arena import dashboard
+
+    page = dashboard.page()
+    assert "${r.rank}." not in page
+    assert '${r.rank == null ? "–" : r.rank + "."}' in page
+    # The Leader card is the agent ranked first, never an unranked one.
+    assert "d.leaderboard.find(r => r.rank === 1)" in page
+    assert "const lead = d.leaderboard[0]" not in page
+
+
 def test_the_morning_summary_lists_an_unranked_agent_without_a_rank(monkeypatch):
     from tradingview_mcp.core import daily_summary
 
