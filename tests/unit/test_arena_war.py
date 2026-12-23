@@ -464,3 +464,86 @@ def test_the_run_detail_tool_takes_a_run_id_as_a_number(monkeypatch):
     out = asyncio.run(server.mcp.call_tool("arena_run_detail", {
         "arena": "war", "agent": "bot", "run": ran["run_id"]}))
     assert json.loads(sdk.result_text(out))["run"]["run_id"] == ran["run_id"]
+
+
+# ── Running an agent from the owner's own Claude plan ─────────────────────────
+
+def _key_of(suffix):
+    assert suffix.startswith("/u/") and suffix.endswith("/mcp")
+    return suffix[len("/u/"):-len("/mcp")]
+
+
+def test_the_recipe_gives_the_agents_link_prompt_schedule_and_caveats():
+    _war()
+    added = service.add_agent("war", "bot", template="trend", effort="high")
+    assert "arena_agent_recipe" in added["will_not_run"]["meanwhile"]
+    out = service.agent_recipe("war", "bot")
+    assert "error" not in out, out
+    connector = out["connector"]
+    assert connector["name"] == "trader-bot" and "url" not in connector
+    assert connector["link_suffix"] == added["link_suffix"]
+    assert spaces.lookup(_key_of(connector["link_suffix"])) == _agent("bot")["space"]
+    assert out["schedule"] == {"every_minutes": 240, "cron_utc": "2 */4 * * *",
+                               "cadence": "every 4 hours, just after each 4h candle closes"}
+    prompt = out["task_prompt"]
+    assert '"trader-bot" connector' in prompt and _agent("bot")["strategy"] in prompt
+    assert prompt.index("journal_read") < prompt.index("journal_write")
+    assert "lose at most 2% of equity at the stop" in prompt
+    assert "25% below the starting balance" in prompt and "leverage at most 5x" in prompt
+    assert all(tool in prompt for tool in runner.AGENT_TOOLS)
+    assert "paper_wallet_reset" not in prompt and "arena_add_agent" not in prompt
+    caveats = " ".join(out["caveats"])
+    assert "Claude plan" in caveats and "ai_cost_usd stays 0" in caveats
+    assert "runner is off" in caveats and "secret" in caveats
+    assert out["runner"]["on"] is False and len(out["steps"]) == 4
+    assert out["state"] == "running" and "note" not in out
+
+
+def test_the_recipe_has_the_full_address_and_says_when_the_runner_is_on(monkeypatch):
+    monkeypatch.setenv("TRADINGVIEW_MCP_PUBLIC_URL", "mcp.example.com")
+    monkeypatch.setattr(runner, "enabled", lambda: (True, "on"))
+    service.create_arena("war", starts_in_minutes=30)
+    service.add_agent("war", "bot", "Buy BTC dips.", every_minutes=60)
+    out = service.agent_recipe("war", "bot")
+    assert out["connector"]["url"] == "https://mcp.example.com" + out["connector"]["link_suffix"]
+    assert out["schedule"]["cron_utc"] == "2 * * * *"
+    assert any("runner is on" in c and "one place only" in c for c in out["caveats"])
+    assert out["state"] == "upcoming" and "Trading opens" in out["note"]
+
+
+def test_the_recipe_is_refused_where_it_cannot_help():
+    _war()
+    service.add_agent("war", "bot", "x")
+    service.add_agent("war", "ema", model="rule:ema-trend")
+    service.add_agent("war", "old", "x")
+    service.retire_agent("war", "old")
+    assert "rule bot" in service.agent_recipe("war", "ema")["error"]["message"]
+    assert "retired" in service.agent_recipe("war", "old")["error"]["message"]
+    assert service.agent_recipe("war", "ghost")["error"]["code"] == "RECORD_NOT_FOUND"
+    assert service.agent_recipe("nope", "bot")["error"]["code"] == "RECORD_NOT_FOUND"
+    friend = _as(_agent("bot")["space"], service.agent_recipe, "war", "bot")
+    assert "owner" in friend["error"]["message"]
+    spaces.remove(_agent("bot")["space"])
+    assert "link was closed" in service.agent_recipe("war", "bot")["error"]["message"]
+
+
+def test_a_finished_arena_gives_no_recipe():
+    _war()
+    service.add_agent("war", "bot", "x")
+    service.stop_arena("war")
+    assert "is over" in service.agent_recipe("war", "bot")["error"]["message"]
+
+
+@pytest.mark.parametrize("every, cron", [
+    (60, "2 * * * *"), (120, "2 */2 * * *"), (240, "2 */4 * * *"), (1440, "2 0 * * *"),
+    (15, "*/15 * * * *"), (5, "*/5 * * * *"), (45, None), (90, None), (300, None),
+])
+def test_the_schedule_follows_candle_closes_like_the_runner(every, cron):
+    assert runner.cron_utc(every) == cron
+
+
+def test_the_recipe_prompt_leaves_out_a_rule_the_arena_turned_off():
+    service.create_arena("war", rules={"max_total_drawdown_pct": 0, "require_stop": False})
+    service.add_agent("war", "bot", "x")
+    prompt = service.agent_recipe("war", "bot")["task_prompt"]
+    assert "below the starting balance" not in prompt and "needs a stop" not in prompt

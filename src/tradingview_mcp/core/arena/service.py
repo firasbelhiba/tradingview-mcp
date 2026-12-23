@@ -414,7 +414,9 @@ def _will_not_run(record: Dict[str, Any], rule: bool) -> Optional[Dict[str, str]
                           "ANTHROPIC_API_KEY, then restart it.",
             "meanwhile": "Rule bots (model rule:ema-trend, rule:rsi-dip, "
                          "rule:breakout) run for free. Or connect a Claude to "
-                         "this agent's link and drive it yourself.",
+                         "this agent's link and drive it yourself from your "
+                         "own Claude plan: arena_agent_recipe gives the "
+                         "connector, the prompt and a schedule.",
         }
     if paused_all():
         return {"reason": "Claude agents are paused everywhere",
@@ -1726,4 +1728,115 @@ def run_detail(arena: str, agent: str, run: Any = "latest", full: bool = False) 
                        "runs from before step recording have none.")
     if not full:
         out["full_note"] = "Pass full=true for the whole texts kept and the tool inputs as sent."
+    return out
+
+
+# ── Running an agent from the owner's own Claude plan ─────────────────────────
+
+def _space_key(space: str) -> Optional[str]:
+    """The link key that opens ``space``, or None if its link was closed."""
+    for key, entry in spaces.read_registry()["spaces"].items():
+        if isinstance(entry, dict) and entry.get("name") == space:
+            return key
+    return None
+
+
+def agent_recipe(arena: str, agent: str) -> dict:
+    """How to run one Claude agent today from the owner's own Claude plan,
+    through the agent's link, without the server's API key: the connector
+    to add, the prompt to paste, a schedule, and what differs from the
+    runner. Owner only: the answer carries the agent's secret link."""
+    refused = _owner_only("get an arena agent's link")
+    if refused:
+        return refused
+    from tradingview_mcp.core.arena import rulebots, runner
+
+    record = store.get_arena((arena or "").strip().lower()) if store.db_path().exists() else None
+    if not record:
+        return make_error(ErrorCode.RECORD_NOT_FOUND, f"No arena {arena!r}.",
+                          retryable=False)
+    found = store.agent_by_name(record["id"], (agent or "").strip().lower())
+    if not found:
+        names = ", ".join(a["name"] for a in store.list_agents(record["id"])) or "none yet"
+        return make_error(ErrorCode.RECORD_NOT_FOUND,
+                          f"No agent {agent!r} in arena {record['name']!r}. "
+                          f"Agents: {names}.", retryable=False)
+    if rulebots.is_rule(found.get("model")):
+        return make_error(ErrorCode.INVALID_PARAMETER,
+                          f"{found['name']} is a rule bot: the server runs it by "
+                          "itself, for free, with no Claude involved.", retryable=False)
+    if found.get("retired_ms"):
+        return make_error(ErrorCode.INVALID_PARAMETER,
+                          f"{found['name']} is retired: it opens nothing new.",
+                          retryable=False)
+    state = store.arena_state(record)
+    if state == "finished":
+        return make_error(ErrorCode.INVALID_PARAMETER,
+                          f"Arena {record['name']!r} is over.", retryable=False)
+    key = _space_key(found["space"])
+    if key is None:
+        return make_error(ErrorCode.RECORD_NOT_FOUND,
+                          f"{found['name']}'s link was closed, so nothing can drive "
+                          "it from outside.", retryable=False)
+    suffix = spaces.link_suffix(key)
+    base = public_url()
+    connector_name = f"trader-{found['name']}"
+    every = int(found.get("every_minutes") or 60)
+    on, why = runner.enabled()
+    arena_view = describe_arena(record)
+    if base:
+        add_step = (f"In Claude, add a custom connector named {connector_name!r} with "
+                    "connector.url as its address.")
+    else:
+        add_step = (f"In Claude, add a custom connector named {connector_name!r} whose "
+                    "address is the server's base address (the part before /mcp) "
+                    "followed by connector.link_suffix. Setting "
+                    "TRADINGVIEW_MCP_PUBLIC_URL on the server gives the full address here.")
+    cron = runner.cron_utc(every)
+    out: Dict[str, Any] = {
+        "arena": record["name"],
+        "agent": found["name"],
+        "state": state,
+        "starts_at": arena_view["starts_at"],
+        "ends_at": arena_view["ends_at"],
+        "connector": {"name": connector_name, **({"url": base + suffix} if base else {}),
+                      "link_suffix": suffix},
+        "schedule": {"every_minutes": every, "cadence": runner._cadence(every),
+                     **({"cron_utc": cron} if cron else {})},
+        "task_prompt": runner.own_plan_prompt(record, found, connector_name),
+        "steps": [
+            add_step,
+            "Make a scheduled task in Claude (or start a chat by hand) with only "
+            "that connector turned on, and paste task_prompt as its instructions.",
+            "Schedule it " + runner._cadence(every)
+            + (f" (cron {cron}, in UTC)" if cron else "")
+            + (", from the start" if state == "upcoming" else "")
+            + (" until the arena ends." if arena_view["ends_at"] else " while the arena runs."),
+            "Watch it on the dashboard or with arena_standings: it is ranked once it trades.",
+        ],
+        "caveats": [
+            "It runs on your Claude plan and its usage limits, not the server's API key, "
+            "and on whatever model your Claude chat uses, not this agent's model setting "
+            f"({found.get('model') or _DEFAULT_MODEL}).",
+            "No AI cost is recorded for these runs: its ai_cost_usd stays 0, so its return "
+            "after AI cost is not like for like with agents the runner pays for.",
+            "These runs are not in the runs table, so arena_run_detail and arena_agent show "
+            "no runs for it. Its trades, equity and journal are recorded as usual.",
+            "The link is a secret: whoever has it trades for this agent.",
+            "Through the link Claude sees every tool of this server, not only the list in "
+            "the prompt. The arena's rules still hold: the wallet enforces them.",
+            "One connector per agent: each link opens one wallet.",
+            ("The server's runner is on, so it also runs this agent on its schedule: two "
+             "drivers on one wallet. Run it from one place only."
+             if on else
+             "The server's runner is off now. If it is switched on, it will also run this "
+             "agent on its schedule; then stop the scheduled task, so only one drives "
+             "the wallet."),
+        ],
+        "runner": {"on": on, "reason": None if on else why},
+        "as_of": store.iso(store.now_ms()),
+    }
+    if state == "upcoming":
+        out["note"] = (f"Trading opens at {arena_view['starts_at']}; a run before then "
+                       "can read but not trade.")
     return out

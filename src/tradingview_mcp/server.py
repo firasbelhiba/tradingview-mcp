@@ -3448,6 +3448,27 @@ async def arena_run_detail(
         return exception_to_envelope(e, context="arena_run_detail")
 
 
+@mcp.tool(annotations=ToolAnnotations(title="Arena Agent Own-Plan Recipe", readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+async def arena_agent_recipe(
+    arena: Annotated[str, Field(description="The arena's name")],
+    agent: Annotated[str, Field(description="The Claude agent's name")],
+) -> dict:
+    """How to run a Claude arena agent today from your own Claude plan, without the server's API key.
+
+    OWNER ONLY. Returns the agent's private connector link to add in
+    Claude, the exact prompt to paste into a scheduled task or chat (its
+    strategy, the arena's rules, the tools to use, journal first and last),
+    a schedule matching its interval, and the caveats: it uses your plan's
+    limits, no AI cost is recorded for these runs, and the server's runner
+    would also run it if switched on. Treat the link as a secret.
+    """
+    try:
+        from tradingview_mcp.core.arena import service as svc
+        return await asyncio.to_thread(svc.agent_recipe, arena, agent)
+    except Exception as e:
+        return exception_to_envelope(e, context="arena_agent_recipe")
+
+
 @mcp.tool(annotations=ToolAnnotations(title="Server Status", readOnlyHint=True, destructiveHint=False, openWorldHint=False))
 async def server_status() -> dict:
     """How this server is doing. OWNER ONLY.
