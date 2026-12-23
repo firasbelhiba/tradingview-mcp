@@ -188,6 +188,12 @@ Equity is recorded every hour next to BTC buy-and-hold, and a live dashboard
 (equity curves, leaderboard, P&L by day and hour, trades, agent runs) is
 served by the server at the path `arena_create` returns.
 
+Free baselines: an agent whose model is `rule:ema-trend`, `rule:rsi-dip` or
+`rule:breakout` follows that fixed rule on the arena's coin, long only, at 1%
+risk per trade, through the same wallet and rules. Rule bots need no API key
+and run as soon as the server starts. A Claude agent is worth its cost only
+if it beats them after its AI bill.
+
 Agents can run by themselves on the server: each run is one Claude
 conversation using the tools above inside the agent's own link. This is
 off until the owner sets `TRADINGVIEW_MCP_AGENTS=on` and an

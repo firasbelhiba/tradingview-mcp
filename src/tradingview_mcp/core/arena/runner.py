@@ -324,13 +324,23 @@ def run_agent(agent: Dict[str, Any], arena: Dict[str, Any],
                 return
         error = f"stopped: {max_turns} model calls without finishing"
 
+    from tradingview_mcp.core.arena import pricing, rulebots
+
+    if rulebots.is_rule(model):
+        def body() -> None:  # noqa: F811 - a rule bot replaces the model loop
+            nonlocal summary, error
+            spaces.CURRENT.set(agent["space"])
+            out = rulebots.run(agent, arena, call_tool)
+            summary, error = out["summary"], out["error"]
+            totals["tool_calls"] = out["tool_calls"]
+
     try:
         contextvars.Context().run(body)
     except Exception as exc:  # noqa: BLE001 - recorded on the run
         error = f"{type(exc).__name__}: {str(exc)[:400]}"
-    from tradingview_mcp.core.arena import pricing
-    cost = pricing.cost_usd(model, totals["uncached"], totals["output_tokens"],
-                            totals["cache_read"], totals["cache_write"])
+    cost = 0.0 if rulebots.is_rule(model) else pricing.cost_usd(
+        model, totals["uncached"], totals["output_tokens"],
+        totals["cache_read"], totals["cache_write"])
     store.finish_run(run_id, input_tokens=totals["input_tokens"],
                      output_tokens=totals["output_tokens"],
                      cache_read_tokens=totals["cache_read"],
@@ -442,15 +452,18 @@ def due_agents(now_ms: Optional[int] = None) -> List[Tuple[Dict[str, Any], Dict[
     if not store.db_path().exists():
         return []
     now_ms = now_ms if now_ms is not None else store.now_ms()
+    from tradingview_mcp.core.arena import rulebots
+
     cap = _int_env("TRADINGVIEW_MCP_AGENT_DAILY_RUNS", 48, 1, 1440)
-    if budget(now_ms)["exhausted"]:
-        return []
+    broke = budget(now_ms)["exhausted"]  # rule bots cost nothing and still run
     due = []
     for arena in store.list_arenas():
         if store.arena_state(arena, now_ms) != "running":
             continue
         for agent in store.list_agents(arena["id"]):
             if agent.get("retired_ms"):
+                continue
+            if broke and not rulebots.is_rule(agent.get("model")):
                 continue
             last = store.last_run(agent["id"])
             if last and not last.get("finished_ms") and now_ms - last["started_ms"] < 3_600_000:
@@ -470,10 +483,9 @@ def start() -> Optional[threading.Thread]:
     """Start the scheduler if the owner switched agents on. One agent runs at
     a time, so a slow run delays the next rather than piling up."""
     global _thread
+    from tradingview_mcp.core.arena import rulebots
+
     on, why = enabled()
-    if not on:
-        _note(f"agent runner off: {why}")
-        return None
     if _thread and _thread.is_alive():
         return _thread
 
@@ -482,12 +494,15 @@ def start() -> Optional[threading.Thread]:
         while True:
             try:
                 for agent, arena in due_agents():
-                    run_agent(agent, arena)
+                    # Rule bots need no key; Claude agents need the switch.
+                    if on or rulebots.is_rule(agent.get("model")):
+                        run_agent(agent, arena)
             except Exception as exc:  # noqa: BLE001
                 _note(f"scheduler: {type(exc).__name__}: {exc}")
             time.sleep(60)
 
     _thread = threading.Thread(target=loop, name="arena-agents", daemon=True)
     _thread.start()
-    _note(f"agent runner on (effort {effort()})")
+    _note(f"agent runner on (effort {effort()})" if on
+          else f"Claude agents off: {why}; rule bots run")
     return _thread

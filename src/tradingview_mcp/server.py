@@ -3131,7 +3131,7 @@ async def arena_add_agent(
     arena: Annotated[str, Field(description="The arena's name")],
     name: Annotated[str, Field(description="Agent id, 1-15 lowercase letters, digits or hyphens, e.g. \"trend-sonnet\"")],
     strategy: Annotated[Optional[str], Field(description="How this agent trades: markets, signals, timeframe, entries, exits and risk. Its standing instructions. With a template, added to it")] = None,
-    model: Annotated[Optional[str], Field(description="Claude model that runs it (default claude-opus-5-6), e.g. claude-sonnet-5-6, claude-haiku-5-5")] = None,
+    model: Annotated[Optional[str], Field(description="Claude model that runs it (default claude-opus-5-6), e.g. claude-sonnet-5-6, claude-haiku-5-5; or a free rule bot that needs no API key: rule:ema-trend, rule:rsi-dip, rule:breakout")] = None,
     every_minutes: Annotated[Optional[int], Field(description="How often the agent runs, 5-1440 minutes (default 60, or the template's)")] = None,
     template: Annotated[Optional[str], Field(description="A ready-made strategy from arena_templates: trend, range, breakout, positioning, rotation, firas-swing")] = None,
 ) -> dict:

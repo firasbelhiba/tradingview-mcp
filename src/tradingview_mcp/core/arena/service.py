@@ -140,6 +140,18 @@ def add_agent(arena: str, name: str, strategy: Optional[str] = None,
         strategy = str(chosen["strategy"]) + (f"\n\nAlso: {extra}" if extra else "")
         if every_minutes is None:
             every_minutes = int(chosen["every_minutes"])
+    from tradingview_mcp.core.arena import rulebots
+
+    if rulebots.is_rule(model):
+        bot = rulebots.BOTS.get(str(model).strip().lower())
+        if bot is None:
+            return make_error(ErrorCode.INVALID_PARAMETER,
+                              f"No rule bot {model!r}. Rule bots: "
+                              + ", ".join(rulebots.BOTS) + ".")
+        model = str(model).strip().lower()
+        strategy = (strategy or "").strip() or str(bot["strategy"])
+        if every_minutes is None:
+            every_minutes = int(bot["every_minutes"])
     if every_minutes is None:
         every_minutes = 60
     record = store.get_arena((arena or "").strip().lower())
@@ -261,7 +273,13 @@ def describe_agent(agent: Dict[str, Any]) -> Dict[str, Any]:
 def strategy_templates() -> dict:
     from tradingview_mcp.core.arena import templates
 
+    from tradingview_mcp.core.arena import rulebots
+
     return {"templates": templates.catalogue(),
+            "rule_bots": rulebots.catalogue(),
+            "rule_bots_use": "arena_add_agent with model=<rule bot>: free baselines "
+                             "that need no API key; a Claude agent should beat them "
+                             "after its AI cost.",
             "use": "arena_add_agent with template=<name>; add a strategy to "
                    "append your own instructions to it."}
 
@@ -291,19 +309,20 @@ def run_agent_now(arena: str, agent: str) -> Dict[str, Any]:
     refused = _owner_only("run an agent")
     if refused:
         return refused
-    from tradingview_mcp.core.arena import runner
+    from tradingview_mcp.core.arena import rulebots, runner
 
+    record = store.get_arena(arena)
+    found = store.agent_by_name(record["id"], agent) if record else None
+    rule = bool(found) and rulebots.is_rule(found.get("model"))
     on, why = runner.enabled()
-    if not on:
+    if not on and not rule:
         return make_error(
             ErrorCode.DEPENDENCY_MISSING,
             f"The agent runner is off: {why}. On the server, the owner sets "
             "TRADINGVIEW_MCP_AGENTS=on and ANTHROPIC_API_KEY, then restarts.",
             retryable=False)
-    record = store.get_arena(arena)
     if not record:
         return make_error(ErrorCode.RECORD_NOT_FOUND, f"no arena named {arena}")
-    found = store.agent_by_name(record["id"], agent)
     if not found:
         return make_error(ErrorCode.RECORD_NOT_FOUND, f"no agent {agent} in {arena}")
     if found.get("retired_ms"):
@@ -312,7 +331,7 @@ def run_agent_now(arena: str, agent: str) -> Dict[str, Any]:
         return make_error(ErrorCode.INVALID_PARAMETER,
                           f"{arena} is {store.arena_state(record)}, not running")
     spend = runner.budget()
-    if spend["exhausted"]:
+    if spend["exhausted"] and not rule:
         return make_error(
             ErrorCode.INVALID_PARAMETER,
             f"Today's agent budget is spent (${spend['spent_today_usd']} of "
