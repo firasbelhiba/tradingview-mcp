@@ -168,6 +168,12 @@ def _connect() -> sqlite3.Connection:
                                  ("answered_by", "TEXT")):
                 if column not in have:
                     conn.execute(f"ALTER TABLE runs ADD COLUMN {column} {kind}")
+            have = {r[1] for r in conn.execute("PRAGMA table_info(agents)")}
+            # The template an agent was made from and its effort level; null
+            # (older agents, or none given) means none and the server default.
+            for column in ("template", "effort"):
+                if column not in have:
+                    conn.execute(f"ALTER TABLE agents ADD COLUMN {column} TEXT")
             conn.commit()
             _initialised.add(key)
     return conn
@@ -246,12 +252,16 @@ def arena_end_ms(arena: Dict[str, Any]) -> Optional[int]:
 # ── Agents ────────────────────────────────────────────────────────────────────
 
 def add_agent(arena_id: int, name: str, space: str, model: Optional[str],
-              strategy: Optional[str], every_minutes: int) -> Dict[str, Any]:
+              strategy: Optional[str], every_minutes: int,
+              template: Optional[str] = None,
+              effort: Optional[str] = None) -> Dict[str, Any]:
     with _connect() as conn:
         cur = conn.execute(
             "INSERT INTO agents (arena_id, name, space, model, strategy, "
-            "every_minutes, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (arena_id, name, space, model, strategy, every_minutes, now_ms()),
+            "every_minutes, created_ms, template, effort) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (arena_id, name, space, model, strategy, every_minutes, now_ms(),
+             template, effort),
         )
         agent_id = cur.lastrowid
     return get_agent(agent_id)
@@ -289,6 +299,23 @@ def list_agents(arena_id: int, include_retired: bool = True) -> List[Dict[str, A
     with _connect() as conn:
         rows = conn.execute(sql + " ORDER BY id", (arena_id,)).fetchall()
     return [_row(r) for r in rows]
+
+
+def delete_arena(arena_id: int) -> None:
+    """Remove an arena and everything recorded for it. Only for undoing an
+    arena that was just made and failed to set up; the agents' spaces and
+    wallets are the caller's to close."""
+    with _connect() as conn:
+        ids = [r[0] for r in conn.execute("SELECT id FROM agents WHERE arena_id = ?",
+                                          (arena_id,))]
+        for agent_id in ids:
+            conn.execute("DELETE FROM run_steps WHERE run_id IN "
+                         "(SELECT id FROM runs WHERE agent_id = ?)", (agent_id,))
+            conn.execute("DELETE FROM runs WHERE agent_id = ?", (agent_id,))
+            conn.execute("DELETE FROM settings WHERE key = ?", (f"join-price-{agent_id}",))
+        conn.execute("DELETE FROM equity WHERE arena_id = ?", (arena_id,))
+        conn.execute("DELETE FROM agents WHERE arena_id = ?", (arena_id,))
+        conn.execute("DELETE FROM arenas WHERE id = ?", (arena_id,))
 
 
 def update_agent(agent_id: int, **fields: Any) -> None:
@@ -478,6 +505,12 @@ def last_run(agent_id: int, include_skipped: bool = False) -> Optional[Dict[str,
     """The agent's latest run; a skipped turn only if ``include_skipped``."""
     runs = list_runs(agent_id, 1, include_skipped=include_skipped)
     return runs[0] if runs else None
+
+
+def get_run(run_id: int) -> Optional[Dict[str, Any]]:
+    with _connect() as conn:
+        row = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+    return dict(row) if row else None
 
 
 # ── Run steps ─────────────────────────────────────────────────────────────────

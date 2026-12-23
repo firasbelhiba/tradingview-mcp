@@ -15,7 +15,9 @@ OFF unless both are set, by the owner, on the server:
   ANTHROPIC_API_KEY=...          the owner's key; never in the repository
 
 Other settings:
-  TRADINGVIEW_MCP_AGENT_EFFORT        low|medium|high|xhigh|max, default medium
+  TRADINGVIEW_MCP_AGENT_EFFORT        low|medium|high|xhigh|max, default medium,
+                                      for agents that do not set their own
+                                      (arena_add_agent effort=...)
   TRADINGVIEW_MCP_AGENT_MAX_TURNS     model calls per run, default 20
   TRADINGVIEW_MCP_AGENT_MAX_TOKENS    tokens per run (in + out), default 600000
   TRADINGVIEW_MCP_AGENT_RUN_MINUTES   wall-clock minutes per run, default 15
@@ -186,13 +188,20 @@ def budget(now_ms: Optional[int] = None) -> Dict[str, Any]:
                     "Set TRADINGVIEW_MCP_AGENT_DAILY_USD to change it (off for no cap)."}
 
 
+EFFORTS: Tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
+
+
 def effort() -> str:
+    """The server's default effort, for agents that do not set their own."""
     value = os.environ.get("TRADINGVIEW_MCP_AGENT_EFFORT", "medium").strip().lower()
-    return value if value in ("low", "medium", "high", "xhigh", "max") else "medium"
+    return value if value in EFFORTS else "medium"
 
 
 def effort_for(model: str, level: Optional[str] = None) -> str:
-    level = level or effort()
+    """The effort a request sends: ``level`` (an agent's own) if it is one,
+    else the server default; xhigh becomes high where a model lacks it."""
+    level = (level or "").strip().lower()
+    level = level if level in EFFORTS else effort()
     return "high" if level == "xhigh" and model in _NO_XHIGH else level
 
 
@@ -643,7 +652,8 @@ def run_agent(agent: Dict[str, Any], arena: Dict[str, Any],
                 if last_turn:
                     _add_note(messages, model, _WIND_DOWN.format(why=last_turn[0]))
 
-            params = request_params(model, system, tools, messages, every)
+            params = request_params(model, system, tools, messages, every,
+                                    agent.get("effort"))
             try:
                 response, request_id = _send(c, params)
             except Exception as exc:
@@ -1256,12 +1266,12 @@ def preflight(agent_name: Optional[str] = None, live: bool = False, client=None,
         out(problem)
         report.update({"ok": True, "exit": 0, "rule_bot": True})
         return report
-    level = effort_for(model)
+    level = effort_for(model, agent.get("effort"))
     every = int(agent.get("every_minutes") or 60)
     system = system_prompt(arena, agent)
     tools = tool_definitions()
     messages = [{"role": "user", "content": kickoff(1, "(Preflight: a sample first message.)")}]
-    params = request_params(model, system, tools, messages, every)
+    params = request_params(model, system, tools, messages, every, agent.get("effort"))
     who = ("a sample agent on the trend template (no Claude agent in a running arena)"
            if agent["name"] == _SAMPLE else f"{agent['name']} in {arena['name']}")
     out(f"Preflight for {who}: model {model}, effort {level}, runs {_cadence(every)}.")

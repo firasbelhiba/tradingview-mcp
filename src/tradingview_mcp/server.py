@@ -3217,6 +3217,7 @@ async def arena_add_agent(
     every_minutes: Annotated[Optional[int], Field(description="How often the agent runs, 5-1440 minutes (default 60, or the template's)")] = None,
     template: Annotated[Optional[str], Field(description="A ready-made strategy from arena_templates: trend, range, breakout, positioning, rotation, firas-swing")] = None,
     force: Annotated[bool, Field(description="Add it even though the arena started more than an hour ago (it then races a shorter window)")] = False,
+    effort: Annotated[Optional[str], Field(description="How hard a Claude agent's model thinks: low, medium, high, xhigh or max. Omit for the server default (medium unless the owner changed it). Higher effort usually costs more per run")] = None,
 ) -> dict:
     """Enter an agent in an arena, with its own wallet and private link.
 
@@ -3225,11 +3226,14 @@ async def arena_add_agent(
     for this agent and nothing else. Treat the link as a secret. For a
     Claude agent the reply carries an estimated cost per day against the
     daily cap, and will_not_run when it would sit idle (runner off, paused).
+    The template name and effort are kept with the agent and shown in the
+    standings, so settings can be compared in the same arena.
     """
     try:
         from tradingview_mcp.core.arena import service as svc
         return await asyncio.to_thread(svc.add_agent, arena, name, strategy,
-                                       model, every_minutes, template, force)
+                                       model, every_minutes, template, force,
+                                       effort)
     except Exception as e:
         return exception_to_envelope(e, context="arena_add_agent")
 

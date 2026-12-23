@@ -211,19 +211,38 @@ def dashboard_link() -> Dict[str, str]:
     }
 
 
+def _effort_problem(effort: Optional[str]) -> Optional[dict]:
+    from tradingview_mcp.core.arena import runner
+
+    if effort is None or str(effort).strip().lower() in runner.EFFORTS:
+        return None
+    return make_error(ErrorCode.INVALID_PARAMETER,
+                      f"No effort level {effort!r}. Levels: "
+                      + ", ".join(runner.EFFORTS) + ", or omit it for the "
+                      "server default.", effort=effort)
+
+
 def add_agent(arena: str, name: str, strategy: Optional[str] = None,
               model: Optional[str] = None, every_minutes: Optional[int] = None,
-              template: Optional[str] = None, force: bool = False) -> dict:
+              template: Optional[str] = None, force: bool = False,
+              effort: Optional[str] = None) -> dict:
     """Enter an agent: a private space with one wallet at the arena's balance.
 
     ``template`` fills in the strategy (and the interval, unless given) from
-    a ready-made one; a strategy given as well is added to it. An arena that
-    started more than an hour ago takes a new agent only with ``force``: it
-    would race a shorter window than the others.
+    a ready-made one; a strategy given as well is added to it. The template's
+    name is kept with the agent, so results can be grouped by it. ``effort``
+    (low to max) is how hard its model thinks; none means the server's
+    default. An arena that started more than an hour ago takes a new agent
+    only with ``force``: it would race a shorter window than the others.
     """
     refused = _owner_only("add agents")
     if refused:
         return refused
+    bad_effort = _effort_problem(effort)
+    if bad_effort:
+        return bad_effort
+    effort = str(effort).strip().lower() if effort is not None else None
+    template_name: Optional[str] = None
     if template:
         from tradingview_mcp.core.arena import templates
 
@@ -233,6 +252,7 @@ def add_agent(arena: str, name: str, strategy: Optional[str] = None,
                 ErrorCode.INVALID_PARAMETER,
                 f"No template {template!r}. Templates: "
                 + ", ".join(templates.TEMPLATES) + ".")
+        template_name = str(template).strip().lower()
         extra = (strategy or "").strip()
         strategy = str(chosen["strategy"]) + (f"\n\nAlso: {extra}" if extra else "")
         if every_minutes is None:
@@ -240,6 +260,8 @@ def add_agent(arena: str, name: str, strategy: Optional[str] = None,
     from tradingview_mcp.core.arena import rulebots
 
     if rulebots.is_rule(model):
+        # A rule bot makes no model calls and follows its own fixed rules.
+        effort = template_name = None
         bot = rulebots.BOTS.get(str(model).strip().lower())
         if bot is None:
             return make_error(ErrorCode.INVALID_PARAMETER,
@@ -299,7 +321,8 @@ def add_agent(arena: str, name: str, strategy: Optional[str] = None,
     space = space_name(record["name"], name)
     key = spaces.add(space)
     agent = store.add_agent(record["id"], name, space, model,
-                            strategy.strip(), every_minutes)
+                            strategy.strip(), every_minutes,
+                            template=template_name, effort=effort)
     _remember_join_price(record, agent)
 
     # The wallet is made as the owner would make it, before the guards know
@@ -642,10 +665,25 @@ def describe_arena(arena: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def effort_view(agent: Dict[str, Any]) -> Dict[str, Optional[str]]:
+    """The effort the agent's runs use, and whether it is the agent's own
+    setting or the server's default. None for a rule bot (no model calls)."""
+    from tradingview_mcp.core.arena import rulebots, runner
+
+    model = agent.get("model") or _DEFAULT_MODEL
+    if rulebots.is_rule(model):
+        return {"effort": None, "effort_source": None}
+    own = agent.get("effort")
+    return {"effort": runner.effort_for(model, own),
+            "effort_source": "agent" if own else "server default"}
+
+
 def describe_agent(agent: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "name": agent["name"],
         "model": agent.get("model"),
+        "template": agent.get("template"),
+        **effort_view(agent),
         "strategy": agent.get("strategy"),
         "runs_every_minutes": agent.get("every_minutes"),
         "joined_at": store.iso(agent.get("created_ms")),
@@ -959,6 +997,8 @@ def standings(arena: str) -> dict:
         rows.append({
             "agent": agent["name"],
             "model": agent.get("model"),
+            "template": agent.get("template"),
+            "effort": effort_view(agent)["effort"],
             "status": agent_status(agent, record, spend["runs"], last, runner_state,
                                    active=active, owner=owner),
             "equity": round(equity, 2),
