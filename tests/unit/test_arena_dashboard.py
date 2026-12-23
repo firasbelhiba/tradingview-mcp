@@ -9,6 +9,7 @@ import json
 import re
 import shutil
 import subprocess
+import threading
 import time
 
 import httpx
@@ -29,6 +30,7 @@ def _isolated(tmp_path, monkeypatch):
     for mod in (wallet_store, store, journal):
         mod._initialised.clear()
     dashboard._marks.clear()
+    dashboard._inflight.clear()
     for mod in (svc.px, orders.px):
         monkeypatch.setattr(mod, "mark_price", lambda s, m: (100.0, "test"))
         monkeypatch.setattr(mod, "bars_since",
@@ -297,13 +299,12 @@ def test_open_positions_are_marked_with_unrealised_pnl_and_room_to_stop(monkeypa
     assert d["unpriced_positions"] == 0
 
 
-def test_a_short_is_measured_from_its_own_side(monkeypatch):
-    _marks_at(monkeypatch, {"ETHUSDT": 90.0})
+def test_a_short_is_measured_from_its_own_side():
     p = {"id": 7, "symbol": "ETHUSDT", "side": "short", "market": "futures",
          "notional": 200.0, "leverage": 2.0, "margin": 100.0, "quantity": 2.0,
          "entry_price": 100.0, "stop_loss": 105.0, "take_profit": 80.0,
          "initial_stop": 105.0, "opened_at": "x", "opened_ms": 0}
-    row = dashboard.open_position("beta", p, 90 * 60_000, time.monotonic() + 5)
+    row = dashboard.open_position("beta", p, 90 * 60_000, (90.0, None))
     assert row["unrealised_pnl"] == pytest.approx(20.0)
     assert row["unrealised_pct_of_margin"] == pytest.approx(20.0)
     assert row["to_stop_pct"] == pytest.approx(16.67)
@@ -312,14 +313,16 @@ def test_a_short_is_measured_from_its_own_side(monkeypatch):
     assert row["held_minutes"] == 90
 
 
-def test_a_position_past_its_stop_shows_negative_room(monkeypatch):
-    _marks_at(monkeypatch, {"BTCUSDT": 90.0})
+def test_a_position_past_its_stop_shows_negative_room():
     p = {"id": 1, "symbol": "BTCUSDT", "side": "long", "market": "spot",
          "notional": 100.0, "leverage": 1.0, "margin": 100.0, "quantity": 1.0,
          "entry_price": 100.0, "stop_loss": 95.0, "take_profit": None,
          "opened_at": "x", "opened_ms": 0}
-    row = dashboard.open_position("a", p, 0, time.monotonic() + 5)
+    row = dashboard.open_position("a", p, 0, (90.0, None))
     assert row["to_stop_pct"] < 0 and row["r_multiple"] is None
+    unpriced = dashboard.open_position("a", p, 0, (None, "no live price: down"))
+    assert unpriced["mark"] is None and unpriced["price_error"] == "no live price: down"
+    assert unpriced["unrealised_pnl"] is None and unpriced["to_stop_pct"] is None
 
 
 def test_a_position_without_a_price_is_listed_not_hidden(monkeypatch):
@@ -357,16 +360,71 @@ def test_marks_expire(monkeypatch):
     assert calls.count("BTCUSDT") == 2
 
 
-def test_a_slow_feed_leaves_the_rest_unpriced_instead_of_waiting(monkeypatch):
+def _wait_for_fetches(timeout=5.0):
+    end = time.monotonic() + timeout
+    while dashboard._inflight and time.monotonic() < end:
+        time.sleep(0.01)
+    assert not dashboard._inflight, "a price fetch never finished"
+
+
+def test_one_hung_price_fetch_cannot_hold_the_page_past_its_budget(monkeypatch):
+    """The feed is down and one fetch hangs (the real one retries for up to
+    minutes): the page still answers within its budget, says the position
+    was not priced this time, and starts no second fetch on the next
+    refresh. When the hung fetch ends, its price serves the next refresh."""
     _war()
+    release = threading.Event()
     calls = []
-    _marks_at(monkeypatch, {"BTCUSDT": 101.0}, calls)
-    monkeypatch.setattr(dashboard, "MARK_BUDGET_S", -1.0)
+
+    def hung(symbol, market):
+        calls.append(symbol)
+        release.wait(20)
+        return 123.0, "test"
+    monkeypatch.setattr(svc.px, "mark_price", hung)
+    monkeypatch.setattr(dashboard, "MARK_BUDGET_S", 0.3)
+    try:
+        started = time.monotonic()
+        [row] = dashboard.data("war")["open_positions"]
+        assert time.monotonic() - started < 5, "the page did not wait for the hung fetch"
+        assert row["mark"] is None and row["price_error"] == dashboard.SLOW_FEED
+        [row] = dashboard.data("war")["open_positions"]
+        assert row["mark"] is None and calls == ["BTCUSDT"], "one fetch per coin at a time"
+    finally:
+        release.set()
+    _wait_for_fetches()
     [row] = dashboard.data("war")["open_positions"]
-    assert calls == [] and row["mark"] is None and "slow" in row["price_error"]
-    monkeypatch.setattr(dashboard, "MARK_BUDGET_S", 4.0)
-    [row] = dashboard.data("war")["open_positions"]
-    assert row["mark"] == 101.0, "a skip is not cached as a failure"
+    assert row["mark"] == 123.0 and calls == ["BTCUSDT"], "the late price was kept"
+
+
+def test_marks_for_different_coins_are_fetched_at_the_same_time(monkeypatch):
+    calls = []
+
+    def slow(symbol, market):
+        calls.append(symbol)
+        time.sleep(0.5)
+        return 50.0, "test"
+    monkeypatch.setattr(svc.px, "mark_price", slow)
+    keys = [(s, "futures") for s in ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT")]
+    started = time.monotonic()
+    out = dashboard.marks(keys + keys[:1], 3.0)
+    took = time.monotonic() - started
+    assert all(out[k] == (50.0, None) for k in keys)
+    assert sorted(calls) == sorted(s for s, _ in keys), "each coin once"
+    assert took < 1.6, f"one after the other would take 2 s; took {took:.2f} s"
+
+
+def test_no_more_than_a_few_fetches_run_at_once(monkeypatch):
+    release = threading.Event()
+    monkeypatch.setattr(svc.px, "mark_price", lambda s, m: (release.wait(20), (1.0, "t"))[1])
+    monkeypatch.setattr(dashboard, "MARK_THREADS", 2)
+    keys = [(f"C{i}USDT", "spot") for i in range(4)]
+    try:
+        out = dashboard.marks(keys, 0.1)
+        assert len(dashboard._inflight) == 2
+        assert all(v == (None, dashboard.SLOW_FEED) for v in out.values())
+    finally:
+        release.set()
+    _wait_for_fetches()
 
 
 def test_the_page_has_the_open_positions_panel():
@@ -562,7 +620,6 @@ def test_standings_without_the_new_fields_still_work(monkeypatch):
     json.dumps(d, allow_nan=False)
     assert [r["agent"] for r in d["leaderboard"]] == ["alpha", "beta"]
     assert 'r.status || (r.retired ? "retired" : "")' in dashboard.page()
-
 
 
 # ── The page itself, run in node against real data ───────────────────────────

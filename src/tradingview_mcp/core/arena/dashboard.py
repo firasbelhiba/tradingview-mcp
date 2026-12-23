@@ -31,6 +31,7 @@ from __future__ import annotations
 import hmac
 import threading
 import time
+from concurrent.futures import Future, wait
 from typing import Any, Dict, List, Optional, Tuple
 
 from tradingview_mcp.core.arena import service, stats, store
@@ -119,36 +120,86 @@ def freshness(arena: Dict[str, Any], last_at: Dict[str, Optional[int]],
 # A mark is reused this long, so a page refreshing every minute (or several
 # tabs) does not ask the exchange for the same price again and again.
 MARK_TTL_S = 30.0
-# Past this much time spent fetching marks in one request, the rest are
-# listed unpriced rather than holding the page up behind a slow feed.
+# A request waits at most this long for its marks; the ones not in by then
+# are listed unpriced rather than holding the page up behind a slow feed.
 MARK_BUDGET_S = 4.0
+# Most price fetches running at once, across all requests.
+MARK_THREADS = 8
+SLOW_FEED = "not priced this time: the price feed is slow"
 
+Mark = Tuple[Optional[float], Optional[str]]
 _marks: Dict[Tuple[str, str], Tuple[float, Optional[float], Optional[str]]] = {}
+_inflight: Dict[Tuple[str, str], Future] = {}
 _marks_lock = threading.Lock()
 
 
-def _mark(symbol: str, market: str, deadline: float) -> Tuple[Optional[float], Optional[str]]:
-    """``(price, None)`` or ``(None, why)``. Failures are cached too, so a
-    dead feed costs one attempt per symbol per TTL, not one per refresh."""
-    key = (symbol, market)
-    with _marks_lock:
-        hit = _marks.get(key)
-    if hit and hit[0] > time.monotonic():
-        return hit[1], hit[2]
-    if time.monotonic() > deadline:
-        return None, "not priced this time: the price feed is slow"
-    from tradingview_mcp.core.services import paper_pricing as px
-
+def _fetch_mark(key: Tuple[str, str], done: Future) -> None:
+    """Fetch one mark and cache it. Failures are cached too, so a dead feed
+    costs one attempt per coin per TTL, not one per refresh."""
+    result: Mark = (None, "no live price: the fetch stopped")
     try:
-        result: Tuple[Optional[float], Optional[str]] = (
-            float(px.mark_price(symbol, market)[0]), None)
+        from tradingview_mcp.core.services import paper_pricing as px
+
+        result = (float(px.mark_price(*key)[0]), None)
     except Exception as exc:  # noqa: BLE001  one bad symbol must not break the page
         result = (None, f"no live price: {str(exc)[:80]}")
+    finally:
+        with _marks_lock:
+            if len(_marks) > 500:
+                _marks.clear()
+            _marks[key] = (time.monotonic() + MARK_TTL_S, *result)
+            _inflight.pop(key, None)
+        done.set_result(result)
+
+
+def _start_fetch(key: Tuple[str, str]) -> Optional[Future]:
+    """The fetch already running for this coin, or a new one; None when too
+    many are running. One per coin at a time, so a dead feed (each attempt
+    can take minutes) does not start new threads on every refresh."""
     with _marks_lock:
-        if len(_marks) > 500:
-            _marks.clear()
-        _marks[key] = (time.monotonic() + MARK_TTL_S, *result)
-    return result
+        running = _inflight.get(key)
+        if running is not None or len(_inflight) >= MARK_THREADS:
+            return running
+        done: Future = Future()
+        _inflight[key] = done
+    try:
+        threading.Thread(target=_fetch_mark, args=(key, done), daemon=True,
+                         name=f"arena-mark-{key[0]}").start()
+    except RuntimeError:  # no thread to be had: price it another time
+        with _marks_lock:
+            _inflight.pop(key, None)
+        return None
+    return done
+
+
+def marks(keys: List[Tuple[str, str]], budget_s: float) -> Dict[Tuple[str, str], Mark]:
+    """``(price, None)`` or ``(None, why)`` for each ``(symbol, market)``.
+
+    The fetches run in parallel on their own threads and the request waits
+    for them at most ``budget_s``: one fetch can take minutes when the feed
+    is down (the price service retries, on up to three endpoints). A fetch
+    still running then keeps going and fills the cache for the next refresh.
+    """
+    deadline = time.monotonic() + budget_s
+    out: Dict[Tuple[str, str], Mark] = {}
+    waiting: Dict[Tuple[str, str], Future] = {}
+    now = time.monotonic()
+    for key in dict.fromkeys(keys):
+        with _marks_lock:
+            hit = _marks.get(key)
+        if hit and hit[0] > now:
+            out[key] = (hit[1], hit[2])
+            continue
+        running = _start_fetch(key)
+        if running is None:
+            out[key] = (None, SLOW_FEED)
+        else:
+            waiting[key] = running
+    if waiting:
+        wait(list(waiting.values()), timeout=max(0.0, deadline - time.monotonic()))
+    for key, running in waiting.items():
+        out[key] = running.result() if running.done() else (None, SLOW_FEED)
+    return out
 
 
 def _positions(space: str) -> List[Dict[str, Any]]:
@@ -171,10 +222,11 @@ def _pct(part: float, whole: float) -> Optional[float]:
 
 
 def open_position(agent: str, p: Dict[str, Any], now_ms: int,
-                  deadline: float) -> Dict[str, Any]:
-    """One open position marked at the live price. A position that cannot
-    be priced keeps its row, with the reason, rather than disappearing."""
-    mark, error = _mark(p["symbol"], p["market"], deadline)
+                  priced: Mark) -> Dict[str, Any]:
+    """One open position marked at the live price, ``priced`` being its
+    ``(mark, None)`` or ``(None, why)``. A position that cannot be priced
+    keeps its row, with the reason, rather than disappearing."""
+    mark, error = priced
     entry = float(p["entry_price"])
     long = p["side"] == "long"
     stop, target = p.get("stop_loss"), p.get("take_profit")
@@ -375,13 +427,12 @@ def data(arena_name: Optional[str] = None, trades: Any = None) -> Dict[str, Any]
     last_at: Dict[str, Optional[int]] = {}
     since: Dict[str, int] = {}
     now = store.now_ms()
-    deadline = time.monotonic() + MARK_BUDGET_S
-    positions: Dict[str, List[Dict[str, Any]]] = {}
-    open_rows: List[Dict[str, Any]] = []
-    for agent in agents:
-        positions[agent["name"]] = _positions(agent["space"])
-        open_rows += [open_position(agent["name"], p, now, deadline)
-                      for p in positions[agent["name"]] if p["status"] == "open"]
+    positions = {agent["name"]: _positions(agent["space"]) for agent in agents}
+    still_open = [(name, p) for name, rows in positions.items()
+                  for p in rows if p["status"] == "open"]
+    priced = marks([(p["symbol"], p["market"]) for _, p in still_open], MARK_BUDGET_S)
+    open_rows = [open_position(name, p, now, priced[(p["symbol"], p["market"])])
+                 for name, p in still_open]
     for agent in agents:
         rows = store.equity_series(chosen["id"], agent["id"])
         last_at[agent["name"]] = max((r["at_ms"] for r in rows), default=None)
