@@ -160,6 +160,40 @@ def test_without_a_kept_price_the_last_recorded_hour_before_the_join_is_used():
     assert row["vs_buy_and_hold_pct"] == -10.0
 
 
+def test_a_forced_late_join_keeps_the_price_before_the_recorder_has_a_start():
+    # The feed was down since the start: no start price yet when it joins.
+    arena = _arena(starting_balance=10_000)
+    _started_hours_ago(arena, 6)
+    assert store.get_arena("war")["benchmark_start"] is None
+    PRICE["value"] = 150.0
+    assert "agent" in service.add_agent("war", "late", "trend", force=True)
+    late = store.agent_by_name(arena["id"], "late")
+    assert float(store.get_setting(f"join-price-{late['id']}")) == 150.0
+    # The recorder later takes the start price from the bar at the start.
+    store.update_arena(arena["id"], benchmark_start=100.0)
+    now = store.now_ms()
+    store.record_equity(arena["id"], 0, now, 15_000, price=150)
+    store.record_equity(arena["id"], late["id"], now, 10_000)
+    row = _row(service.standings("war"), "late")
+    assert row["benchmark_return_pct"] == 0.0, "BTC did not move after it joined"
+    assert row["vs_buy_and_hold_pct"] == 0.0
+
+
+def test_with_no_price_at_the_join_and_nothing_before_it_the_first_hour_after_is_used(monkeypatch):
+    arena = _arena(starting_balance=10_000)
+    _started_hours_ago(arena, 6)
+    monkeypatch.setattr(recorder, "_benchmark_price", lambda symbol: None)  # feed down
+    assert "agent" in service.add_agent("war", "late", "trend", force=True)
+    late = store.agent_by_name(arena["id"], "late")
+    assert store.get_setting(f"join-price-{late['id']}") is None
+    # The feed comes back: start price from the bar at the start, BTC now 150.
+    store.update_arena(arena["id"], benchmark_start=100.0)
+    store.record_equity(arena["id"], 0, store.now_ms() + 60_000, 15_000, price=150)
+    store.record_equity(arena["id"], late["id"], store.now_ms() + 60_000, 10_000)
+    row = _row(service.standings("war"), "late")
+    assert row["benchmark_return_pct"] == 0.0, "not BTC's whole move since the start"
+
+
 def test_the_benchmark_starts_at_the_price_when_the_arena_started(monkeypatch):
     arena = _arena(starting_balance=10_000)
     starts = arena["starts_ms"]

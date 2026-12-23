@@ -212,9 +212,11 @@ def test_the_arena_state_is_read_for_the_owner_only(monkeypatch, tmp_path):
     import contextvars
 
     from tradingview_mcp.core import spaces
-    from tradingview_mcp.core.arena import service, store
+    from tradingview_mcp.core.arena import recorder, service, store
     from tradingview_mcp.core.services import paper_store
 
+    # Adding to a running arena keeps BTC's price: never the live feed here.
+    monkeypatch.setattr(recorder, "_benchmark_price", lambda symbol: 100.0)
     monkeypatch.setenv("TRADINGVIEW_MCP_DATA_DIR", str(tmp_path))
     for var in ("TRADINGVIEW_MCP_AGENTS", "TRADINGVIEW_MCP_PAPER_DB",
                 "TRADINGVIEW_MCP_PUBLIC_URL"):

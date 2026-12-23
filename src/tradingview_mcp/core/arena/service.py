@@ -342,9 +342,10 @@ def add_agent(arena: str, name: str, strategy: Optional[str] = None,
 
 def _remember_join_price(record: Dict[str, Any], agent: Dict[str, Any]) -> None:
     """Keep BTC's price when an agent joins a running arena, so its window
-    against buy-and-hold starts with it. Before the recorder's first tick
-    the arena's own start price is the right one, so nothing is fetched."""
-    if store.arena_state(record) != "running" or not record.get("benchmark_start"):
+    against buy-and-hold starts with it. Kept even before the recorder has
+    a start price (its first tick, or a feed that was down): the ratio to
+    that start price is only taken when the standings are read."""
+    if store.arena_state(record) != "running":
         return
     from tradingview_mcp.core.arena import recorder
 
@@ -772,7 +773,16 @@ def _join_baseline(record: Dict[str, Any], agent: Dict[str, Any],
         return start * price / float(record["benchmark_start"])
     # No price kept at the join: the last benchmark value recorded before it.
     before = [r for r in bench if r["at_ms"] <= joined]
-    return float(before[-1]["equity"]) if before else start
+    if before:
+        return float(before[-1]["equity"])
+    if price <= 0 and joined - int(record["starts_ms"]) > LATE_JOIN_GRACE_MS:
+        # A late joiner with no price at its join and nothing recorded before
+        # it (the feed was down): the first value recorded after it, not
+        # BTC's whole move since the arena started.
+        after = [r for r in bench if r["at_ms"] > joined]
+        if after:
+            return float(after[0]["equity"])
+    return start
 
 
 def _after_cost_series(series: List[Dict[str, Any]],

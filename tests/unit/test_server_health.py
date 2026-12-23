@@ -14,7 +14,7 @@ import httpx
 import pytest
 
 from tradingview_mcp.core import spaces
-from tradingview_mcp.core.arena import journal, service, store
+from tradingview_mcp.core.arena import journal, recorder, service, store
 from tradingview_mcp.core.services import paper_store as wallet_store
 
 HOUR = 3_600_000
@@ -29,6 +29,8 @@ def _isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("TRADINGVIEW_MCP_DATA_DIR", str(tmp_path))
     for mod in (wallet_store, store, journal):
         mod._initialised.clear()
+    # An agent added to a running arena keeps BTC's price: never the live feed.
+    monkeypatch.setattr(recorder, "_benchmark_price", lambda symbol: 100.0)
     yield tmp_path
     for mod in (wallet_store, store, journal):
         mod._initialised.clear()
