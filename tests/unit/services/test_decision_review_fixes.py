@@ -147,3 +147,32 @@ def test_the_funding_check_names_the_span_it_compared(monkeypatch, span, phrase)
     monkeypatch.setattr(d, "_macro_brief", lambda: {})
     check = next(c for c in d.trade_context("btc", "long")["checks"] if c["check"] == "funding")
     assert f"85th percentile {phrase}" in check["detail"]
+
+
+# ── oi-delta-span-mislabel ────────────────────────────────────────────────────
+
+def _oi(step_ms, n, growth=1.1, price=100.0, start=1_766_000_000_000):
+    return [{"timestamp": start + i * step_ms, "sumOpenInterest": 1000 * growth ** i,
+             "sumOpenInterestValue": 1000 * growth ** i * price} for i in range(n)]
+
+
+def test_daily_history_has_no_4h_change():
+    deltas = ps._oi_deltas(_oi(DAY, 10), 0.0)
+    assert "4h" not in deltas
+    assert deltas["24h"]["oi_pct"] == pytest.approx(10.0)
+    assert deltas["72h"]["oi_pct"] == pytest.approx(33.1)
+
+
+@pytest.mark.parametrize("step_h,spans", [
+    (12, {"24h", "72h"}), (6, {"24h", "72h"}), (4, {"4h", "24h", "72h"}),
+    (1, {"4h", "24h", "72h"}),
+])
+def test_a_span_is_kept_only_when_the_history_reaches_it_closely(step_h, spans):
+    assert set(ps._oi_deltas(_oi(step_h * H, 100, growth=1.0), 0.0)) == spans
+
+
+def test_positioning_on_1d_reports_no_4h_change(monkeypatch):
+    hist = _schedule((100, 8, 0.0001))
+    _feeds(monkeypatch, hist, funding=0.0001, oi_hist=_oi(DAY, 30))
+    deltas = ps.analyze_positioning("XYZ", "1d", 30)["open_interest"]["deltas"]
+    assert set(deltas) == {"24h", "72h"}

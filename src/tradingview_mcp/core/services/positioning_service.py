@@ -167,8 +167,10 @@ def _oi_deltas(oi_hist: Optional[list],
 
     Binance's OI history carries the position value next to the contract
     count, so value / count is the price at each point and both changes come
-    from one series. A span the history does not reach is left out. Over 24h
-    the ticker's change stands in when the value column is missing.
+    from one series. A span the history does not reach, or reaches only in
+    steps longer than the span (``period='1d'`` has no 4h change), is left
+    out. Over 24h the ticker's change stands in when the value column is
+    missing.
     """
     rows = []
     for h in oi_hist or []:
@@ -185,7 +187,9 @@ def _oi_deltas(oi_hist: Optional[list],
     for hours in _OI_DELTA_HOURS:
         target = last_ts - hours * 3_600_000
         then = [r for r in rows if r[0] <= target + 1]
-        if not then:
+        # The point must sit near its target: on daily history the last row
+        # before "4h ago" is a day old, and that is a 24h change, not a 4h one.
+        if not then or target - then[-1][0] >= hours * 3_600_000 / 2:
             continue
         _, oi0, px0 = then[-1]
         price = (
