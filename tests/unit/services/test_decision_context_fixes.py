@@ -419,3 +419,14 @@ def test_atr_4h_is_the_closed_bar_wilder_atr(monkeypatch):
                     [c["close"] for c in closed], 14)[-1]
     assert d._atr_4h("BTCUSDT") == pytest.approx(want)
     assert d.market_regime("BTC", ["4h"])["timeframes"][0]["atr"] == pytest.approx(want, rel=1e-6)
+
+
+def test_open_risk_counts_a_resting_order_as_if_filled(monkeypatch):
+    monkeypatch.setattr(d, "_beta_to_btc", lambda s: 1.0)
+    paper_store.reset_wallet(10_000.0, "USDT", 0.0, 10.0)
+    placed = orders.place_order("ETHUSDT", "long", 900.0, limit_price=90.0, stop_loss=85.0)
+    assert "error" not in placed, placed
+    book = d.open_risk(10_000.0)
+    # 10 units filled at 90, stopped at 85: 50, 0.5% of equity.
+    assert book["resting_orders"] == 1 and book["open_risk_pct"] == pytest.approx(0.5)
+    assert book["btc_beta_exposure_pct"] == 0.0  # not filled, no exposure yet
