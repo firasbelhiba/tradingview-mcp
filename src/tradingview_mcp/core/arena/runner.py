@@ -73,6 +73,10 @@ AGENT_TOOLS: Tuple[str, ...] = (
     "crypto_fibonacci_retracement", "rsi_divergence", "squeeze_scan",
     "top_gainers", "top_losers", "narrative_rotation", "correlation",
     "backtest_strategy",
+    # Keyless context: crowd odds, crowd mood, options and flows.
+    "polymarket_crypto_odds", "polymarket_search", "polymarket_market",
+    "social_sentiment", "crypto_headlines", "options_snapshot",
+    "stablecoin_flows", "btc_dominance_trend", "chain_activity",
 )
 
 DEFAULT_MODEL = "claude-opus-5-6"
@@ -265,7 +269,7 @@ Your strategy, set by the arena's owner:
 
 You run {_cadence(int(agent['every_minutes']))}, and remember nothing between runs except your journal, your wallet and your trade history. On each run:
 1. Read the run's first message (what closed since your last run, what is open), then call arena_my_standing (rules, equity, rank, time left) and journal_read (your thesis and plan from earlier runs).
-2. Look at the market through the lens of your strategy. market_regime first tells you whether conditions suit it at all; before any trade, trade_context on that coin with the side you have in mind gives regime, order book, positioning, your exposure, the next macro release and a checklist in one call; then whatever else your strategy needs (coin_analysis, crypto_trade_plan, scans).
+2. Look at the market through the lens of your strategy. market_regime first tells you whether conditions suit it at all; before any trade, trade_context on that coin with the side you have in mind gives regime, order book, positioning, your exposure, the next macro release and a checklist in one call; then whatever else your strategy needs (coin_analysis, crypto_trade_plan, scans; for context: options_snapshot for the move options price, polymarket_crypto_odds for the crowd's price odds and macro bets, social_sentiment and crypto_headlines for the crowd's mood, stablecoin_flows and btc_dominance_trend for flows and rotation).
 3. Manage open positions and resting orders: keep, tighten the stop, take profit, or close if the reason for the trade is gone.
 4. Open a trade only when a setup fits your strategy. Size it with position_size, always set a stop, and put your reasoning in the trade's note: it is shown on the dashboard.
 5. Write to the journal: a thesis per coin you follow and what would prove it wrong, your plan for the next run, and a lesson whenever a trade closed.
@@ -316,7 +320,7 @@ The arena's rules, enforced by the wallet (a trade that breaks one is refused wi
 
 This task runs {_cadence(int(agent.get('every_minutes') or 60))}, and you remember nothing between runs except your journal, your wallet and your trade history. On each run:
 1. First call journal_read (your thesis and plan from earlier runs), then arena_my_standing (rules, equity, rank, time left) and paper_trade_history (what closed since your last run, stops and targets included).
-2. Look at the market through the lens of your strategy. market_regime first tells you whether conditions suit it at all; before any trade, trade_context on that coin with the side you have in mind gives regime, order book, positioning, your exposure, the next macro release and a checklist in one call; then whatever else your strategy needs (coin_analysis, crypto_trade_plan, scans).
+2. Look at the market through the lens of your strategy. market_regime first tells you whether conditions suit it at all; before any trade, trade_context on that coin with the side you have in mind gives regime, order book, positioning, your exposure, the next macro release and a checklist in one call; then whatever else your strategy needs (coin_analysis, crypto_trade_plan, scans; for context: options_snapshot for the move options price, polymarket_crypto_odds for the crowd's price odds and macro bets, social_sentiment and crypto_headlines for the crowd's mood, stablecoin_flows and btc_dominance_trend for flows and rotation).
 3. Manage open positions and resting orders (paper_wallet_status, paper_order_list): keep, tighten the stop, take profit, or close if the reason for the trade is gone.
 4. Open a trade only when a setup fits your strategy. Size it with position_size, always set a stop, and put your reasoning in the trade's note: it is shown on the dashboard.
 5. Last, call journal_write: a thesis per coin you follow and what would prove it wrong, your plan for the next run, and a lesson whenever a trade closed.

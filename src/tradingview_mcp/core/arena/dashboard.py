@@ -1456,7 +1456,7 @@ function trades(d) {
 
 function agents(d) {
   return d.agents.map(a => `<div class="trade"><div class="top">${agentLink(a.name)}
-    <span class="tag">${esc(a.model || "")}</span><span class="note" style="margin:0">every ${a.runs_every_minutes} min</span></div>
+    <span class="tag">${esc(a.model || "")}</span>${a.template ? `<span class="tag">${esc(a.template)}</span>` : ""}${a.effort ? `<span class="tag" title="effort: ${esc(a.effort_source || "")}">effort ${esc(a.effort)}</span>` : ""}<span class="note" style="margin:0">every ${a.runs_every_minutes} min</span></div>
     <div class="why">${esc(a.strategy)}</div>
     ${a.runs.length ? a.runs.map(r => `<div class="note">${when(r.started_at)} · ${r.seconds ?? "…"}s · ${r.tool_calls ?? 0} tools · ${fmt(r.tokens, 0)} tokens${r.cost_usd != null ? " · $" + fmt(r.cost_usd, 3) : ""}${r.error ? ` · <span class="down">${esc(r.error)}</span>` : ""}${r.summary ? `<div class="why">${esc(r.summary)}</div>` : ""}</div>`).join("")
       : '<div class="note">Not run yet.</div>'}
