@@ -26,11 +26,23 @@ It fits in one Telegram message. The arena comes right after the market
 line, long lists end in "+N more", and if it is still too long whole
 sections are left out from the end, with a line saying so.
 
+The arena part, per agent: its standing (rank after AI cost, return,
+against BTC), then the last 24 hours: the change in equity, trades opened
+and closed, and the AI cost of its runs. One health line follows: whether
+the recorder and the runner keep time, whether Claude agents are on or
+paused, and yesterday's AI spend against the daily cap. Costs are estimates
+from token counts; equity is what the recorder measured.
+
+The same blocks answer the Telegram commands (``notify.answer``):
+``arena_text`` for /standings, ``wallet_text`` for /wallet, ``status_text``
+for /status.
+
 Everything here reads; nothing places, closes or changes a trade.
 """
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 from datetime import datetime, time as dtime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -259,6 +271,24 @@ def _calendar_block() -> List[str]:
     return lines
 
 
+# A file path, Windows or POSIX, with at least one folder in it.
+_PATH = re.compile(r"(?<![\w.])(?:[A-Za-z]:[\\/]|/)(?:[\w.-]+[\\/])+[\w.-]*")
+
+
+def _status_for_phone(state: str) -> str:
+    """An agent's standings status for Telegram. For a failing run, only
+    the kind of error (the text before its first colon, e.g.
+    "FileNotFoundError" or "AuthenticationError 401"), never its message,
+    which can name a file on the server. Paths are masked first, so a
+    drive letter's colon cannot leave one in."""
+    head = "failing: "
+    if not state.startswith(head):
+        return state
+    kind = _PATH.sub("<path>", state[len(head):]).split(":", 1)[0]
+    kind = kind[:60].strip()
+    return head + kind if kind else "failing"
+
+
 def _agent_line(r: Dict[str, Any]) -> str:
     """One standings row on one line. Fields other than rank, agent, return
     and trades are read only when the standings carry them."""
@@ -276,14 +306,94 @@ def _agent_line(r: Dict[str, Any]) -> str:
     line += f" · {r.get('trades', 0)} trades"
     state = str(r.get("status") or "")
     if state.startswith(("failing", "paused", "idle")):
-        line += f" · {state}"
+        line += f" · {_status_for_phone(state)}"
     return line
 
 
-def _arena_blocks() -> List[List[str]]:
-    """The owner's arenas: running ones, and any that ended in the last day."""
-    from tradingview_mcp.core import spaces
+_DAY_MS = 86_400_000
+
+
+def _agent_recap(arena: Dict[str, Any], agent: Optional[Dict[str, Any]],
+                 now: int) -> Optional[str]:
+    """The agent's last 24 hours on one line: equity change (measured by the
+    recorder), trades opened and closed, and the AI cost of its runs
+    (estimated). None when there is nothing recorded for it."""
+    from tradingview_mcp.core.arena import rulebots, service, store
+
+    if agent is None:
+        return None
+    series = store.equity_series(arena["id"], agent["id"])
+    if not series:
+        return None
+    since = now - _DAY_MS
+    equity = float(series[-1]["equity"])
+    # The value 24 h ago: the last one taken by then. An agent younger than
+    # that started at the arena's starting balance.
+    before = [r for r in series if int(r["at_ms"]) <= since]
+    base = float(before[-1]["equity"]) if before else float(arena["starting_balance"])
+    change = equity - base
+    ratio = round(change / base * 100, 1) if base else 0.0
+    pct = (f" ({ratio:+.1f}%)" if ratio else " (0.0%)") if base else ""
+    parts = [f"24 h: {notify._money(change, arena.get('currency') or 'USDT')}{pct}"]
+    positions = service._all_positions(agent["space"])
+    opened = sum(1 for p in positions if int(p.get("opened_ms") or 0) >= since)
+    closed = sum(1 for p in positions if int(p.get("closed_ms") or 0) >= since)
+    parts.append(f"{opened} opened, {closed} closed")
+    cost = float(store.run_cost(agent["id"], since)["cost_usd"])
+    if cost > 0 or not rulebots.is_rule(agent.get("model")):
+        parts.append(f"AI ${cost:,.2f}")
+    return " · ".join(parts)
+
+
+def _arena_block(arena: Dict[str, Any], state: str, now: int) -> List[str]:
+    """One arena: its leaderboard with each agent's last 24 hours, BTC held
+    over the same time, and failed runs."""
     from tradingview_mcp.core.arena import service, store
+
+    board = service.standings(arena["name"])
+    rows = board.get("leaderboard") or []
+    head = f"⚔️ {arena.get('title') or arena['name']}"
+    end = store.arena_end_ms(arena)
+    if state == "finished":
+        head += " · finished"
+    elif state == "upcoming":
+        starts = datetime.fromtimestamp(arena["starts_ms"] / 1000, tz=timezone.utc)
+        head += f" · starts {starts.astimezone(zone()):%a %d %b %H:%M}"
+    elif end:
+        left = (end - now) / 3_600_000
+        head += f" · {left / 24:.1f} days left" if left > 48 else f" · {left:.0f} h left"
+    lines = [head]
+    agents = {a["name"]: a for a in store.list_agents(arena["id"])}
+    for r in rows[:_MAX_ROWS]:
+        lines.append(_agent_line(r))
+        try:
+            recap = _agent_recap(arena, agents.get(r.get("agent")), now)
+        except Exception as exc:  # noqa: BLE001 - the standing still shows
+            notify._note(f"24 h recap of {r.get('agent')}: {type(exc).__name__}")
+            recap = None
+        if recap:
+            lines.append(f"   {recap}")
+    if len(rows) > _MAX_ROWS:
+        lines.append(f"+{len(rows) - _MAX_ROWS} more agents")
+    hold = ((board.get("benchmarks") or {}).get("buy_and_hold") or {}).get("return_pct")
+    if hold is not None:
+        lines.append(f"BTC buy & hold {hold:+.2f}% · ranks are after AI cost")
+    failed = 0
+    for agent in agents.values():
+        failed += sum(1 for run in store.list_runs(agent["id"], 100)
+                      if run["started_ms"] >= now - _DAY_MS and run.get("error"))
+    if failed:
+        lines.append(f"⚠️ {failed} agent run(s) in the last 24 h ended with an error")
+    if not rows:
+        lines.append("No agents yet.")
+    return lines
+
+
+def _arena_blocks(only: Optional[str] = None) -> List[List[str]]:
+    """The owner's arenas: running ones, and any that ended in the last day.
+    ``only``: that one arena, whatever its state."""
+    from tradingview_mcp.core import spaces
+    from tradingview_mcp.core.arena import store
 
     if spaces.CURRENT.get() is not None or not store.db_path().exists():
         return []
@@ -292,33 +402,87 @@ def _arena_blocks() -> List[List[str]]:
     for arena in store.list_arenas():
         state = store.arena_state(arena, now)
         end = store.arena_end_ms(arena)
-        if state == "upcoming" or (state == "finished" and (end or 0) < now - 86_400_000):
+        if only is not None:
+            if arena["name"] != only:
+                continue
+        elif state == "upcoming" or (state == "finished" and (end or 0) < now - _DAY_MS):
             continue
-        board = service.standings(arena["name"])
-        rows = board.get("leaderboard") or []
-        head = f"⚔️ {arena.get('title') or arena['name']}"
-        if state == "finished":
-            head += " · finished"
-        elif end:
-            left = (end - now) / 3_600_000
-            head += f" · {left / 24:.1f} days left" if left > 48 else f" · {left:.0f} h left"
-        lines = [head]
-        for r in rows[:_MAX_ROWS]:
-            lines.append(_agent_line(r))
-        if len(rows) > _MAX_ROWS:
-            lines.append(f"+{len(rows) - _MAX_ROWS} more agents")
-        hold = ((board.get("benchmarks") or {}).get("buy_and_hold") or {}).get("return_pct")
-        if hold is not None:
-            lines.append(f"BTC buy & hold {hold:+.2f}%")
-        failed = 0
-        for agent in store.list_agents(arena["id"]):
-            failed += sum(1 for run in store.list_runs(agent["id"], 100)
-                          if run["started_ms"] >= now - 86_400_000 and run.get("error"))
-        if failed:
-            lines.append(f"⚠️ {failed} agent run(s) in the last 24 h ended with an error")
-        if not rows:
-            lines.append("No agents yet.")
-        blocks.append(lines)
+        blocks.append(_arena_block(arena, state, now))
+    return blocks
+
+
+def _beat_check(info: Dict[str, Any], running: bool) -> str:
+    """How one heartbeat from ``heartbeat_state`` reads: "late", "ok", or,
+    when its last pass is past the limit but it was not judged late,
+    "starting" (an arena runs, so this is the first minutes after a
+    restart: not checked yet) or "idle" (no arena runs, so nothing needs
+    it). A pass older than the limit is never "ok"."""
+    if info.get("stale"):
+        return "late"
+    age, limit = info.get("age_seconds"), info.get("late_after_seconds")
+    if age is not None and (limit is None or age <= limit):
+        return "ok"
+    return "starting" if running else "idle"
+
+
+def _last_pass(info: Dict[str, Any]) -> str:
+    age = info.get("age_seconds")
+    return "no pass yet" if age is None else f"last pass {notify._span(age)} ago"
+
+
+def _health_line(now: Optional[int] = None) -> Optional[str]:
+    """One line on the arena's machinery: the recorder and the runner on
+    time, late, or not checked yet (just after a restart), Claude agents
+    on, off or paused, and yesterday's AI spend (UTC day, estimated)
+    against the daily cap."""
+    from tradingview_mcp.core.arena import rulebots, runner, service, store
+
+    if not store.db_path().exists():
+        return None
+    now = now if now is not None else store.now_ms()
+    beats = service.heartbeat_state(now)
+    running = bool(beats.get("arena_running"))
+    checks = {k: _beat_check(beats.get(k) or {}, running) for k in ("recorder", "runner")}
+    parts: List[str] = []
+    for kind in (k for k, c in checks.items() if c == "late"):
+        parts.append(f"⚠️ {kind} late ({_last_pass(beats[kind])})")
+    for kind in (k for k, c in checks.items() if c == "starting"):
+        parts.append(f"{kind} starting up ({_last_pass(beats[kind])}, not checked yet)")
+    if running and all(c == "ok" for c in checks.values()):
+        parts.append("recorder and runner on time")
+    arenas = store.list_arenas()
+    claude = any(not rulebots.is_rule(a.get("model"))
+                 for arena in arenas if store.arena_state(arena, now) == "running"
+                 for a in store.list_agents(arena["id"], include_retired=False))
+    if claude:
+        on, _ = runner.enabled()
+        parts.append("Claude agents " + ("on" if on else "off"))
+    if service.paused_all():
+        parts.append("Claude agents paused")
+    paused = [a["name"] for a in arenas if service.arena_paused(a["id"])]
+    if paused:
+        parts.append("paused: " + ", ".join(paused))
+    today = now - now % _DAY_MS
+    yesterday = max(0.0, store.total_cost_since(today - _DAY_MS)
+                    - store.total_cost_since(today))
+    if claude or yesterday > 0:
+        cap = runner.daily_budget_usd()
+        parts.append(f"AI spend yesterday ${yesterday:,.2f}"
+                     + (f" of ${cap:,.2f} cap" if cap is not None else "")
+                     + " (estimated)")
+    return ("🩺 " + " · ".join(parts)) if parts else None
+
+
+def _arena_sections() -> List[List[str]]:
+    """The arena blocks, then the health line, for the summary."""
+    blocks = _arena_blocks()
+    if blocks:
+        try:
+            health = _health_line()
+        except Exception as exc:  # noqa: BLE001 - the standings still go
+            health = f"🩺 Arena health unavailable: {type(exc).__name__}"
+        if health:
+            blocks.append([health])
     return blocks
 
 
@@ -340,7 +504,7 @@ def build(today: Optional[str] = None, remember: bool = True) -> str:
 
     # The arena right after the market: it is what a cut must not lose.
     try:
-        sections.extend(_arena_blocks())
+        sections.extend(_arena_sections())
     except Exception as exc:  # noqa: BLE001 - the rest of the summary still goes
         sections.append([f"⚔️ Arena standings unavailable: {type(exc).__name__}"])
 
@@ -400,6 +564,148 @@ def _assemble(title: str, sections: List[List[str]],
         mark = f"… {dropped} more section(s) cut: ask Claude for the full summary."
     parts = [title, *kept] + ([mark] if dropped else []) + [_FOOTER]
     return notify._fit("\n\n".join(parts), limit)
+
+
+# ── Answers to Telegram commands ──────────────────────────────────────────────
+# The owner's chat only (``notify`` checks the chat). Read-only: nothing
+# here places, closes, resets or pauses anything, and no link or key is shown.
+
+def _as_of() -> str:
+    tz = zone()
+    local = datetime.now(timezone.utc).astimezone(tz)
+    return f"{local:%H:%M} {getattr(tz, 'key', None) or 'UTC'}"
+
+
+def arena_text(name: Optional[str] = None) -> str:
+    """/standings: every running arena (and any that ended in the last day),
+    or the one named, with the health line."""
+    from tradingview_mcp.core.arena import store
+
+    if not store.db_path().exists():
+        return "No arena yet."
+    wanted = None
+    if name:
+        wanted = name.strip().lower()
+        known = [a["name"] for a in store.list_arenas()]
+        if wanted not in known:
+            return (f"No arena called {name[:20]!r}."
+                    + (f" Arenas: {', '.join(known[:10])}." if known else ""))
+    blocks = _arena_blocks(wanted)
+    if not blocks:
+        return "No arena is running. /standings NAME shows a past one."
+    try:
+        health = _health_line()
+    except Exception as exc:  # noqa: BLE001
+        health = f"🩺 Arena health unavailable: {type(exc).__name__}"
+    if health:
+        blocks.append([health])
+    return _assemble(f"⚔️ Standings · as of {_as_of()}", blocks)
+
+
+def wallet_text(name: Optional[str] = None) -> str:
+    """/wallet: every paper wallet of the owner's, or the one named, with
+    open trades at live prices, orders and the change since the last
+    summary."""
+    from tradingview_mcp.core.services import paper_store
+
+    names = paper_store.list_wallet_names()
+    if not names:
+        return "💼 No paper wallet yet."
+    if name:
+        wanted = name.strip().lower()
+        if wanted not in names:
+            return (f"No wallet called {name[:20]!r}. "
+                    f"Wallets: {', '.join(names[:10])}.")
+        names = [wanted]
+    sections: List[List[str]] = []
+    try:
+        for wallet in names[:_MAX_ROWS]:
+            lines, _ = _wallet_block(wallet)
+            if lines:
+                sections.append(lines)
+    finally:
+        paper_store.select_wallet(None)
+    if len(names) > _MAX_ROWS:
+        sections.append([f"+{len(names) - _MAX_ROWS} more wallets: /wallet NAME"])
+    if not sections:
+        return "Could not read the wallet just now. Try again in a few minutes."
+    title = "💼 Paper wallet" + ("s" if len(names) > 1 else "")
+    return _assemble(f"{title} · as of {_as_of()}", sections)
+
+
+def _telegram_line() -> str:
+    state = notify._delivery_state()
+    parts = [state["delivery"] if state.get("delivery") else "delivering"]
+    if state.get("failing_since"):
+        parts[0] += f" since {state['failing_since']}"
+    muted = state.get("muted_until")
+    if muted:
+        if muted == "until unmuted":
+            parts.append("muted until /unmute")
+        else:
+            try:
+                ends = datetime.fromisoformat(muted).astimezone(zone())
+                parts.append(f"muted until {ends:%a %d %b %H:%M}")
+            except ValueError:
+                parts.append(f"muted until {muted}")
+    if state.get("quiet_hours"):
+        parts.append(f"quiet hours {state['quiet_hours']}")
+    if state.get("unsent"):
+        parts.append(f"{state['unsent']} waiting")
+    return "Telegram: " + " · ".join(parts)
+
+
+def status_text() -> str:
+    """/status: whether the recorder and the runner keep time, the arenas
+    running or paused, whether Claude agents can run, today's AI spend
+    against the cap (estimated), and Telegram delivery."""
+    from tradingview_mcp.core.arena import runner, service, store
+
+    now = store.now_ms()
+    lines = [f"🩺 Status · as of {_as_of()}"]
+    if store.db_path().exists():
+        beats = service.heartbeat_state(now)
+        running = bool(beats.get("arena_running"))
+        for kind, label in (("recorder", "Recorder"), ("runner", "Runner")):
+            info = beats.get(kind) or {}
+            when = _last_pass(info)
+            lines.append(f"{label}: " + {
+                "late": f"⚠️ late, {when}",
+                "starting": f"starting up, {when} (not checked yet)",
+                "idle": f"idle, {when} (no arena running)",
+            }.get(_beat_check(info, running), f"ok, {when}"))
+        arenas = store.list_arenas()
+        running = [a for a in arenas if store.arena_state(a, now) == "running"]
+        if running:
+            counts = {a["name"]: len(store.list_agents(a["id"], include_retired=False))
+                      for a in running}
+            lines.append("Arenas running: " + ", ".join(
+                f"{name} ({n} agent{'' if n == 1 else 's'})" for name, n in counts.items()))
+        else:
+            lines.append("No arena running.")
+        paused = [a["name"] for a in arenas if service.arena_paused(a["id"])]
+        if paused:
+            lines.append("Paused arenas: " + ", ".join(paused))
+    else:
+        lines.append("No arena yet.")
+    on, why = runner.enabled()
+    lines.append("Claude agents: " + ("on" if on else f"off ({why})")
+                 + (" · paused everywhere" if service.paused_all() else ""))
+    spend = runner.budget(now)
+    cap = spend.get("daily_cap_usd")
+    lines.append(f"AI spend today: ${spend['spent_today_usd']:,.2f}"
+                 + (f" of ${cap:,.2f}" if cap is not None else ", no cap")
+                 + " (estimated)")
+    lines.append(_telegram_line())
+    try:
+        from tradingview_mcp.core.services import binance_service
+
+        wait = binance_service.blocked_for()
+        if wait > 0:
+            lines.append(f"Binance: calls paused for {int(wait)} s more (rate limit)")
+    except Exception:  # noqa: BLE001
+        pass
+    return notify._fit("\n".join(lines))
 
 
 def note_sent_by_hand(text: str, now: Optional[datetime] = None) -> bool:
