@@ -3030,7 +3030,8 @@ async def market_regime(
 
     Read this before choosing a setup: trend-following loses in ranges and
     fading loses in trends. Per timeframe: the regime (from ADX and the
-    EMA 20/50/200 stack), ATR as % of price and its percentile over 200
+    EMA 20/50/200 stack), its direction (+DI/-DI, EMA50 slope, price vs
+    EMA200), ATR as % of price and its percentile over 200
     bars, Bollinger width percentile (a squeeze shows here), and where price
     sits in its 50-bar range. Then whether the timeframes agree.
     """
@@ -3046,7 +3047,7 @@ async def position_size(
     symbol: Annotated[str, Field(description="Coin or pair, e.g. BTC")],
     stop: Annotated[float, Field(description="Stop-loss price; below entry for a long, above for a short")],
     entry: Annotated[Optional[float], Field(description="Entry price; omit to use the current price")] = None,
-    risk_pct: Annotated[Optional[float], Field(description="Equity to lose if the stop fills, in % (default: the arena's maximum, else 1)")] = None,
+    risk_pct: Annotated[Optional[float], Field(description="Equity to lose if the stop fills, in % (default 1, or half the arena's maximum if lower)")] = None,
     risk_amount: Annotated[Optional[float], Field(description="Or the loss in USDT instead of a %")] = None,
     take_profit: Annotated[Optional[float], Field(description="Target, to get reward-to-risk and break-even win rate")] = None,
     leverage: Annotated[float, Field(description="Leverage for the margin figure (size does not change with it)")] = 1.0,
@@ -3056,7 +3057,9 @@ async def position_size(
     Uses the paper wallet's equity and fees. From an arena agent's link the
     size also fits the arena's rules, so paper_trade_open will accept it.
     Returns notional, quantity, margin, loss at the stop including fees,
-    reward-to-risk and break-even win rate, and the paper_trade_open call.
+    reward-to-risk and break-even win rate, and the paper_trade_open call,
+    plus the wallet's open risk to stops and BTC-beta exposure before and
+    after, with a warning past the limit.
     """
     try:
         from tradingview_mcp.core.services import decision_service as d
@@ -3073,11 +3076,13 @@ async def trade_context(
 ) -> dict:
     """Everything about one coin before a trade, in one call.
 
-    Regime on 1h/4h/1d, the futures order book near the price, perp
-    positioning (funding, crowd, open interest, squeeze risk), a stop guide
-    from the 4h ATR, and your own open position and orders on it. With a
-    side, a checklist: trend, crowd, funding, book and entry location, each
-    pass or against. Facts, not a recommendation.
+    Regime and direction on 1h/4h/1d, the order book near the price
+    (futures, or spot when deeper; it says which), perp positioning
+    (funding vs its baseline, crowd, open interest, squeeze risk), the
+    higher-timeframe levels, a stop guide from the 4h ATR, and your own
+    position, orders and open risk. With a side, a checklist: trend, crowd,
+    funding, book, entry location and macro, each pass, against, neutral or
+    unknown. Facts, not a recommendation.
     """
     try:
         from tradingview_mcp.core.services import decision_service as d
