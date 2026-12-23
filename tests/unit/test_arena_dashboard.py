@@ -9,6 +9,7 @@ import json
 import re
 import shutil
 import subprocess
+import time
 
 import httpx
 import pytest
@@ -27,6 +28,7 @@ def _isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("TRADINGVIEW_MCP_DATA_DIR", str(tmp_path))
     for mod in (wallet_store, store, journal):
         mod._initialised.clear()
+    dashboard._marks.clear()
     for mod in (svc.px, orders.px):
         monkeypatch.setattr(mod, "mark_price", lambda s, m: (100.0, "test"))
         monkeypatch.setattr(mod, "bars_since",
@@ -263,3 +265,111 @@ def test_the_page_script_parses(tmp_path):
     path.write_text(script, encoding="utf-8")
     done = subprocess.run(["node", "--check", str(path)], capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
+
+
+# ── Open positions at live prices ─────────────────────────────────────────────
+
+def _marks_at(monkeypatch, prices, calls=None):
+    """Live prices by symbol; a missing symbol has no price."""
+    def mark(symbol, market):
+        if calls is not None:
+            calls.append(symbol)
+        if symbol not in prices:
+            raise RuntimeError(f"no price for {symbol}")
+        return prices[symbol], "test"
+    monkeypatch.setattr(svc.px, "mark_price", mark)
+
+
+def test_open_positions_are_marked_with_unrealised_pnl_and_room_to_stop(monkeypatch):
+    _war()
+    _marks_at(monkeypatch, {"BTCUSDT": 110.0})
+    d = dashboard.data("war")
+    json.dumps(d, allow_nan=False)
+    [row] = d["open_positions"]
+    assert row["agent"] == "alpha" and row["symbol"] == "BTCUSDT" and row["side"] == "long"
+    assert row["entry_price"] == pytest.approx(100.0) and row["mark"] == 110.0
+    qty = row["notional"] / row["entry_price"]
+    assert row["unrealised_pnl"] == pytest.approx(10 * qty, abs=0.01)
+    assert row["unrealised_pct_of_margin"] == pytest.approx(
+        10 * qty / row["margin"] * 100, abs=0.01)
+    assert row["to_stop_pct"] == pytest.approx((110 - 95) / 110 * 100, abs=0.01)
+    assert row["to_target_pct"] is None and row["held_minutes"] == 0
+    assert d["unpriced_positions"] == 0
+
+
+def test_a_short_is_measured_from_its_own_side(monkeypatch):
+    _marks_at(monkeypatch, {"ETHUSDT": 90.0})
+    p = {"id": 7, "symbol": "ETHUSDT", "side": "short", "market": "futures",
+         "notional": 200.0, "leverage": 2.0, "margin": 100.0, "quantity": 2.0,
+         "entry_price": 100.0, "stop_loss": 105.0, "take_profit": 80.0,
+         "initial_stop": 105.0, "opened_at": "x", "opened_ms": 0}
+    row = dashboard.open_position("beta", p, 90 * 60_000, time.monotonic() + 5)
+    assert row["unrealised_pnl"] == pytest.approx(20.0)
+    assert row["unrealised_pct_of_margin"] == pytest.approx(20.0)
+    assert row["to_stop_pct"] == pytest.approx(16.67)
+    assert row["to_target_pct"] == pytest.approx(11.11)
+    assert row["r_multiple"] == pytest.approx(2.0)
+    assert row["held_minutes"] == 90
+
+
+def test_a_position_past_its_stop_shows_negative_room(monkeypatch):
+    _marks_at(monkeypatch, {"BTCUSDT": 90.0})
+    p = {"id": 1, "symbol": "BTCUSDT", "side": "long", "market": "spot",
+         "notional": 100.0, "leverage": 1.0, "margin": 100.0, "quantity": 1.0,
+         "entry_price": 100.0, "stop_loss": 95.0, "take_profit": None,
+         "opened_at": "x", "opened_ms": 0}
+    row = dashboard.open_position("a", p, 0, time.monotonic() + 5)
+    assert row["to_stop_pct"] < 0 and row["r_multiple"] is None
+
+
+def test_a_position_without_a_price_is_listed_not_hidden(monkeypatch):
+    _war()
+    _marks_at(monkeypatch, {})
+    d = dashboard.data("war")
+    [row] = d["open_positions"]
+    assert row["mark"] is None and row["unrealised_pnl"] is None
+    assert "no live price" in row["price_error"]
+    assert d["unpriced_positions"] == 1
+    assert d["leaderboard"], "the rest of the page still loads"
+
+
+def test_marks_are_cached_briefly_and_failures_too(monkeypatch):
+    _war()
+    calls = []
+    _marks_at(monkeypatch, {"BTCUSDT": 101.0}, calls)
+    dashboard.data("war")
+    dashboard.data("war")
+    assert calls.count("BTCUSDT") == 1, "the second refresh reuses the mark"
+    dashboard._marks.clear()
+    _marks_at(monkeypatch, {}, calls)
+    dashboard.data("war")
+    dashboard.data("war")
+    assert calls.count("BTCUSDT") == 2, "a failure is not retried on every refresh"
+
+
+def test_marks_expire(monkeypatch):
+    _war()
+    calls = []
+    _marks_at(monkeypatch, {"BTCUSDT": 101.0}, calls)
+    monkeypatch.setattr(dashboard, "MARK_TTL_S", -1.0)
+    dashboard.data("war")
+    dashboard.data("war")
+    assert calls.count("BTCUSDT") == 2
+
+
+def test_a_slow_feed_leaves_the_rest_unpriced_instead_of_waiting(monkeypatch):
+    _war()
+    calls = []
+    _marks_at(monkeypatch, {"BTCUSDT": 101.0}, calls)
+    monkeypatch.setattr(dashboard, "MARK_BUDGET_S", -1.0)
+    [row] = dashboard.data("war")["open_positions"]
+    assert calls == [] and row["mark"] is None and "slow" in row["price_error"]
+    monkeypatch.setattr(dashboard, "MARK_BUDGET_S", 4.0)
+    [row] = dashboard.data("war")["open_positions"]
+    assert row["mark"] == 101.0, "a skip is not cached as a failure"
+
+
+def test_the_page_has_the_open_positions_panel():
+    page = dashboard.page()
+    assert "Open positions" in page and "function openPositions" in page
+    assert "no price" in page and "esc(r.price_error)" in page

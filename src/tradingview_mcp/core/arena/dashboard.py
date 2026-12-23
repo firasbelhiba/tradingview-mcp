@@ -21,7 +21,9 @@ third parties.
 from __future__ import annotations
 
 import hmac
-from typing import Any, Dict, List, Optional
+import threading
+import time
+from typing import Any, Dict, List, Optional, Tuple
 
 from tradingview_mcp.core.arena import service, stats, store
 
@@ -104,6 +106,111 @@ def freshness(arena: Dict[str, Any], last_at: Dict[str, Optional[int]],
     }
 
 
+# ── Open positions at live prices ─────────────────────────────────────────────
+
+# A mark is reused this long, so a page refreshing every minute (or several
+# tabs) does not ask the exchange for the same price again and again.
+MARK_TTL_S = 30.0
+# Past this much time spent fetching marks in one request, the rest are
+# listed unpriced rather than holding the page up behind a slow feed.
+MARK_BUDGET_S = 4.0
+
+_marks: Dict[Tuple[str, str], Tuple[float, Optional[float], Optional[str]]] = {}
+_marks_lock = threading.Lock()
+
+
+def _mark(symbol: str, market: str, deadline: float) -> Tuple[Optional[float], Optional[str]]:
+    """``(price, None)`` or ``(None, why)``. Failures are cached too, so a
+    dead feed costs one attempt per symbol per TTL, not one per refresh."""
+    key = (symbol, market)
+    with _marks_lock:
+        hit = _marks.get(key)
+    if hit and hit[0] > time.monotonic():
+        return hit[1], hit[2]
+    if time.monotonic() > deadline:
+        return None, "not priced this time: the price feed is slow"
+    from tradingview_mcp.core.services import paper_pricing as px
+
+    try:
+        result: Tuple[Optional[float], Optional[str]] = (
+            float(px.mark_price(symbol, market)[0]), None)
+    except Exception as exc:  # noqa: BLE001  one bad symbol must not break the page
+        result = (None, f"no live price: {str(exc)[:80]}")
+    with _marks_lock:
+        if len(_marks) > 500:
+            _marks.clear()
+        _marks[key] = (time.monotonic() + MARK_TTL_S, *result)
+    return result
+
+
+def _positions(space: str) -> List[Dict[str, Any]]:
+    """Every position in the agent's wallet, read inside its own space."""
+    from tradingview_mcp.core.services import paper_store
+
+    def read():
+        paper_store.select_wallet(None)
+        if not paper_store.db_path(None).exists():
+            return []
+        return paper_store.list_positions(None)
+    try:
+        return service.in_space(space, read)
+    except Exception:  # noqa: BLE001  an unreadable wallet must not break the page
+        return []
+
+
+def _pct(part: float, whole: float) -> Optional[float]:
+    return round(part / whole * 100, 2) if whole else None
+
+
+def open_position(agent: str, p: Dict[str, Any], now_ms: int,
+                  deadline: float) -> Dict[str, Any]:
+    """One open position marked at the live price. A position that cannot
+    be priced keeps its row, with the reason, rather than disappearing."""
+    mark, error = _mark(p["symbol"], p["market"], deadline)
+    entry = float(p["entry_price"])
+    long = p["side"] == "long"
+    stop, target = p.get("stop_loss"), p.get("take_profit")
+    row: Dict[str, Any] = {
+        "agent": agent,
+        "position_id": p["id"],
+        "symbol": p["symbol"],
+        "side": p["side"],
+        "market": p["market"],
+        "notional": round(float(p["notional"]), 2),
+        "leverage": p["leverage"],
+        "margin": round(float(p["margin"]), 2),
+        "entry_price": entry,
+        "stop_loss": stop,
+        "take_profit": target,
+        "initial_stop": p.get("initial_stop"),
+        "opened_at": p["opened_at"],
+        "opened_ms": p["opened_ms"],
+        "held_minutes": max(0, (now_ms - int(p["opened_ms"])) // 60_000),
+        "mark": mark,
+        "price_error": error,
+        "unrealised_pnl": None,
+        "unrealised_pct_of_margin": None,
+        "to_stop_pct": None,
+        "to_target_pct": None,
+        "r_multiple": None,
+    }
+    if mark is None:
+        return row
+    move = (mark - entry) if long else (entry - mark)
+    unrealised = move * float(p["quantity"])
+    row["unrealised_pnl"] = round(unrealised, 2)
+    row["unrealised_pct_of_margin"] = _pct(unrealised, float(p["margin"]))
+    # Room left, as a share of the price: positive until the level is crossed.
+    if stop is not None:
+        row["to_stop_pct"] = _pct((mark - stop) if long else (stop - mark), mark)
+    if target is not None:
+        row["to_target_pct"] = _pct((target - mark) if long else (mark - target), mark)
+    initial = p.get("initial_stop")
+    if initial is not None and float(initial) != entry:
+        row["r_multiple"] = round(move / abs(entry - float(initial)), 2)
+    return row
+
+
 def _runner_state() -> Dict[str, Any]:
     from tradingview_mcp.core.arena import runner
 
@@ -158,6 +265,14 @@ def data(arena_name: Optional[str] = None) -> Dict[str, Any]:
     runs: Dict[str, List[Dict[str, Any]]] = {}
     last_at: Dict[str, Optional[int]] = {}
     since: Dict[str, int] = {}
+    now = store.now_ms()
+    deadline = time.monotonic() + MARK_BUDGET_S
+    positions: Dict[str, List[Dict[str, Any]]] = {}
+    open_rows: List[Dict[str, Any]] = []
+    for agent in agents:
+        positions[agent["name"]] = _positions(agent["space"])
+        open_rows += [open_position(agent["name"], p, now, deadline)
+                      for p in positions[agent["name"]] if p["status"] == "open"]
     for agent in agents:
         rows = store.equity_series(chosen["id"], agent["id"])
         last_at[agent["name"]] = max((r["at_ms"] for r in rows), default=None)
@@ -196,6 +311,8 @@ def data(arena_name: Optional[str] = None) -> Dict[str, Any]:
         "daily_pnl": daily,
         "hourly_pnl": hourly,
         "trades": service.trades(chosen["name"], limit=100).get("trades", []),
+        "open_positions": open_rows,
+        "unpriced_positions": sum(1 for r in open_rows if r["mark"] is None),
         "agents": [{**service.describe_agent(a), "runs": runs[a["name"]],
                     "journal": agent_journal(a)}
                    for a in agents],
@@ -295,6 +412,16 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g,
   c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const when = iso => iso ? new Date(iso).toLocaleString(undefined,
   {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"}) : "–";
+// Prices: as many decimals as the size needs, no trailing zeros, any locale.
+const price = n => n == null ? "–" : Number(n).toLocaleString(undefined,
+  {maximumFractionDigits: Math.abs(n) >= 1000 ? 2 : Math.abs(n) >= 1 ? 4 : 8});
+const lev = n => n == null ? "–" : Number(n).toLocaleString(undefined, {maximumFractionDigits: 2}) + "x";
+const signed = (n, d = 2) => n == null ? "–" : (n > 0 ? "+" : "") + fmt(n, d);
+function dur(minutes) {
+  if (minutes == null) return "–";
+  const m = Math.floor(minutes % 60), h = Math.floor(minutes / 60) % 24, days = Math.floor(minutes / 1440);
+  return days ? days + " d " + h + " h" : h ? h + " h " + m + " min" : m + " min";
+}
 // "2 h 10 min": the time between two instants (ISO strings or epoch ms).
 function ago(later, earlier) {
   const m = Math.max(0, Math.floor((new Date(later) - new Date(earlier)) / 60000));
@@ -370,6 +497,37 @@ function pnlTable(byAgent, label, keyFmt) {
     <tbody>${periods.slice().reverse().map(p => `<tr><td>${keyFmt(p)}</td>${names.map(n => cell(n, p)).join("")}</tr>`).join("")}</tbody></table></div>`;
 }
 
+function openPositions(d) {
+  const rows = d.open_positions || [];
+  if (!rows.length) return '<div class="empty">No open positions.</div>';
+  const color = name => COLORS[Object.keys(d.series).indexOf(name) % COLORS.length];
+  const hasR = rows.some(r => r.r_multiple != null);
+  const room = v => v == null ? "–" : `<span class="${v < 0 ? "down" : ""}">${fmt(v)}%</span>`;
+  const body = rows.map(r => `<tr>
+    <td data-label="Agent"><span class="swatch" style="background:${color(r.agent)}"></span>${esc(r.agent)}</td>
+    <td data-label="Coin">${esc(r.symbol)}</td><td data-label="Side">${esc(String(r.side).toUpperCase())}</td>
+    <td data-label="Size">${fmt(r.notional)}</td><td data-label="Leverage">${lev(r.leverage)}</td>
+    <td data-label="Entry">${price(r.entry_price)}</td>
+    <td data-label="Mark">${r.mark == null ? `<span class="warn" title="${esc(r.price_error)}">no price</span>` : price(r.mark)}</td>
+    <td data-label="Unrealised" class="${cls(r.unrealised_pnl)}">${signed(r.unrealised_pnl)}</td>
+    <td data-label="% of margin" class="${cls(r.unrealised_pct_of_margin)}">${pct(r.unrealised_pct_of_margin)}</td>
+    ${hasR ? `<td data-label="R so far" class="${cls(r.r_multiple)}">${r.r_multiple == null ? "–" : signed(r.r_multiple) + "R"}</td>` : ""}
+    <td data-label="To stop">${room(r.to_stop_pct)}</td><td data-label="To target">${room(r.to_target_pct)}</td>
+    <td data-label="Held">${dur(r.held_minutes)}</td></tr>`).join("");
+  const priced = rows.filter(r => r.unrealised_pnl != null);
+  const total = priced.reduce((s, r) => s + r.unrealised_pnl, 0);
+  const unpriced = rows.length - priced.length;
+  return `<div class="scroll"><table class="stack"><thead><tr><th>Agent</th><th>Coin</th><th>Side</th><th>Size</th><th>Leverage</th>
+    <th>Entry</th><th>Mark</th><th>Unrealised</th><th title="Unrealised P&amp;L as a share of the margin posted">% of margin</th>
+    ${hasR ? '<th title="Move so far in units of the first stop distance">R so far</th>' : ""}
+    <th title="How far the price can move before the stop is hit (negative: already crossed)">To stop</th>
+    <th title="How far the price still has to move to reach the target">To target</th><th>Held</th></tr></thead>
+    <tbody>${body}<tr class="bench"><td data-label="">Total, priced positions</td><td colspan="6"></td>
+    <td data-label="Unrealised" class="${cls(total)}">${signed(total)}</td><td colspan="${hasR ? 5 : 4}"></td></tr></tbody></table></div>
+    ${unpriced ? `<div class="note warn">${unpriced} position${unpriced > 1 ? "s" : ""} could not be priced and ${unpriced > 1 ? "are" : "is"} shown with "no price"; ${unpriced > 1 ? "they are" : "it is"} not in the total.</div>` : ""}
+    <div class="note">Marks are live prices fetched for this page (reused for 30 s). Unrealised P&amp;L is an estimate at that price, before the exit fee and funding.</div>`;
+}
+
 function trades(d) {
   if (!d.trades.length) return '<div class="empty">No trades yet.</div>';
   return '<div class="feed">' + d.trades.map(t => {
@@ -442,6 +600,7 @@ function render(d) {
     <div class="panel w12 note" style="margin:0">${d.runner ? (d.runner.on ? `Claude agents on · AI spend today $${fmt(d.runner.spent_today_usd)}${d.runner.daily_cap_usd != null ? " of $" + fmt(d.runner.daily_cap_usd) : ""}${d.runner.exhausted ? ' · <span class="down">daily budget reached: runs paused until 00:00 UTC</span>' : ""}` : `Claude agents are off (${esc(d.runner.reason)}); rule bots still run`) : ""}${pausedNote(d.paused)}</div>
     <div class="panel w12"><h2>Equity by hour</h2>${chart(d)}</div>
     <div class="panel w12"><h2>Leaderboard</h2>${board(d)}</div>
+    <div class="panel w12"><h2>Open positions</h2>${openPositions(d)}</div>
     <div class="panel w6"><h2>P&amp;L by day</h2>${pnlTable(d.daily_pnl, "Day (UTC)", p => new Date(p).toLocaleDateString(undefined, {month: "short", day: "numeric", timeZone: "UTC"}))}</div>
     <div class="panel w6"><h2>P&amp;L by hour, last 24</h2>${pnlTable(d.hourly_pnl, "Hour", p => new Date(p).toLocaleTimeString(undefined, {hour: "2-digit", minute: "2-digit"}))}</div>
     <div class="panel w8"><h2>Trades</h2>${trades(d)}</div>
