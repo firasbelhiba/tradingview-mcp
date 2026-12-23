@@ -6,6 +6,9 @@ no losses yet, and it carries everything the page draws.
 """
 import contextvars
 import json
+import re
+import shutil
+import subprocess
 
 import httpx
 import pytest
@@ -20,6 +23,7 @@ from tradingview_mcp.core.services import paper_trading_service as svc
 @pytest.fixture(autouse=True)
 def _isolated(tmp_path, monkeypatch):
     monkeypatch.delenv("TRADINGVIEW_MCP_PAPER_DB", raising=False)
+    monkeypatch.delenv("TRADINGVIEW_MCP_ARENA_TICK_MINUTES", raising=False)
     monkeypatch.setenv("TRADINGVIEW_MCP_DATA_DIR", str(tmp_path))
     for mod in (wallet_store, store, journal):
         mod._initialised.clear()
@@ -158,3 +162,104 @@ def test_the_dashboard_shows_what_each_agent_wrote_in_its_journal():
     assert agents["beta"]["journal"] == {"theses": [], "plan": None, "lessons": []}
     page = dashboard.page()
     assert "journalHtml" in page and "esc(n.text)" in page, "agent text is escaped"
+
+
+# ── Is the data still being recorded? ─────────────────────────────────────────
+
+def _running_since(hours):
+    service.create_arena("war", starting_balance=10_000)
+    service.add_agent("war", "alpha", "trend")
+    service.add_agent("war", "beta", "range")
+    arena = store.get_arena("war")
+    store.update_arena(arena["id"], starts_ms=store.now_ms() - int(hours * 3_600_000))
+    for agent in store.list_agents(arena["id"]):
+        store.update_agent(agent["id"], created_ms=store.now_ms() - int(hours * 3_600_000))
+    return store.get_arena("war")
+
+
+def _record(arena, name_or_zero, minutes_ago, equity=10_000):
+    agent_id = (0 if name_or_zero == 0
+                else store.agent_by_name(arena["id"], name_or_zero)["id"])
+    store.record_equity(arena["id"], agent_id,
+                        store.now_ms() - int(minutes_ago * 60_000), equity)
+
+
+def test_fresh_data_is_not_called_stale():
+    arena = _running_since(5)
+    for who in ("alpha", "beta", 0):
+        _record(arena, who, 3)
+    store.set_setting("heartbeat-recorder", str(store.now_ms() - 60_000))
+    f = dashboard.data("war")["freshness"]
+    assert f["stale"] is False and f["reasons"] == [] and f["lagging"] == []
+    assert f["newest_value_at"] is not None and f["recorder_ran_at"] is not None
+
+
+def test_a_silent_recorder_makes_the_data_stale():
+    arena = _running_since(5)
+    for who in ("alpha", "beta", 0):
+        _record(arena, who, 3)
+    store.set_setting("heartbeat-recorder", str(store.now_ms() - 40 * 60_000))
+    f = dashboard.data("war")["freshness"]
+    assert f["stale"] is True
+    assert "recorder last ran 40 min ago" in f["reasons"][0]
+
+
+def test_an_old_newest_value_makes_the_data_stale():
+    arena = _running_since(5)
+    for who in ("alpha", "beta", 0):
+        _record(arena, who, 150)
+    f = dashboard.data("war")["freshness"]  # no heartbeat stored: old server
+    assert f["stale"] is True
+    assert f["reasons"] == ["the newest value is 2 h 30 min old"]
+
+
+def test_a_running_arena_with_nothing_recorded_after_hours_is_stale():
+    _running_since(3)
+    f = dashboard.data("war")["freshness"]
+    assert f["stale"] is True and "nothing recorded" in f["reasons"][0]
+    assert f["newest_value_at"] is None
+
+
+def test_one_frozen_series_is_named_without_calling_everything_stale():
+    arena = _running_since(5)
+    _record(arena, "alpha", 3)
+    _record(arena, "beta", 200)
+    f = dashboard.data("war")["freshness"]  # the BTC price never came in
+    assert f["stale"] is False
+    assert f["lagging"] == ["beta", "BTC buy & hold"]
+
+
+def test_a_finished_arena_is_never_stale():
+    arena = _running_since(30)
+    for who in ("alpha", "beta", 0):
+        _record(arena, who, 600)
+    store.update_arena(arena["id"], stopped_ms=store.now_ms() - 590 * 60_000)
+    store.set_setting("heartbeat-recorder", str(store.now_ms() - 600 * 60_000))
+    f = dashboard.data("war")["freshness"]
+    assert f["stale"] is False and f["lagging"] == []
+
+
+def test_the_page_shows_the_stale_badge_and_the_newest_value():
+    page = dashboard.page()
+    assert 'id="stale"' in page and "data stale" in page
+    assert "Newest value" in page and "f.reasons" in page
+
+
+def test_paused_flags_reach_the_page():
+    _running_since(1)
+    arena = store.get_arena("war")
+    assert dashboard.data("war")["paused"] == {"all": False, "arena": False}
+    store.set_setting("paused-all", "1")
+    store.set_setting(f"paused-arena-{arena['id']}", "1")
+    assert dashboard.data("war")["paused"] == {"all": True, "arena": True}
+    store.set_setting("paused-all", "")
+    assert dashboard.data("war")["paused"]["all"] is False
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+def test_the_page_script_parses(tmp_path):
+    script = re.search(r"<script>(.*)</script>", dashboard.page(), re.S).group(1)
+    path = tmp_path / "page.js"
+    path.write_text(script, encoding="utf-8")
+    done = subprocess.run(["node", "--check", str(path)], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr

@@ -36,6 +36,74 @@ def key_ok(key: str) -> bool:
                                store.dashboard_key().encode("utf-8"))
 
 
+# A running arena whose newest value is older than this is not being
+# recorded: the recorder writes the current hour every few minutes.
+STALE_VALUE_MS = 2 * 3_600_000
+# The recorder's heartbeat may lag this many ticks before the page says so.
+STALE_TICKS = 3
+
+
+def _ms_setting(key: str) -> Optional[int]:
+    try:
+        raw = store.get_setting(key)
+        return int(float(raw)) if raw else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _ago(ms: float) -> str:
+    minutes = max(0, int(ms // 60_000))
+    if minutes < 60:
+        return f"{minutes} min"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 48:
+        return f"{hours} h {minutes} min" if minutes else f"{hours} h"
+    return f"{hours / 24:.1f} days"
+
+
+def freshness(arena: Dict[str, Any], last_at: Dict[str, Optional[int]],
+              since: Dict[str, int], now_ms: Optional[int] = None) -> Dict[str, Any]:
+    """Whether the numbers are still being recorded.
+
+    ``last_at`` maps each series (agents and the benchmark) to its newest
+    recorded time, ``since`` to when it should have started recording. Only
+    a running arena can be stale: a finished one is meant to stop and an
+    upcoming one has not begun. The "Updated" time alone cannot tell: it is
+    the server's clock, so a stopped recorder would still look live.
+    """
+    from tradingview_mcp.core.arena import recorder
+
+    now = now_ms if now_ms is not None else store.now_ms()
+    tick = recorder.tick_minutes()
+    beat = _ms_setting("heartbeat-recorder")
+    runner_beat = _ms_setting("heartbeat-runner")
+    newest = max((t for t in last_at.values() if t is not None), default=None)
+    reasons: List[str] = []
+    lagging: List[str] = []
+    if store.arena_state(arena, now) == "running":
+        if beat is not None and now - beat > STALE_TICKS * tick * 60_000:
+            reasons.append(f"the recorder last ran {_ago(now - beat)} ago "
+                           f"(it should run every {tick:g} min)")
+        reference = newest if newest is not None else arena["starts_ms"]
+        if now - reference > STALE_VALUE_MS:
+            reasons.append(f"the newest value is {_ago(now - reference)} old"
+                           if newest is not None else
+                           f"nothing recorded in the {_ago(now - reference)} since the start")
+        for name, at in last_at.items():
+            reference = at if at is not None else since.get(name, arena["starts_ms"])
+            if now - max(reference, arena["starts_ms"]) > STALE_VALUE_MS:
+                lagging.append(name)
+    return {
+        "stale": bool(reasons),
+        "reasons": reasons,
+        "lagging": lagging if newest is not None else [],
+        "newest_value_at": store.iso(newest),
+        "recorder_ran_at": store.iso(beat),
+        "runner_ran_at": store.iso(runner_beat),
+        "tick_minutes": tick,
+    }
+
+
 def _runner_state() -> Dict[str, Any]:
     from tradingview_mcp.core.arena import runner
 
@@ -88,8 +156,12 @@ def data(arena_name: Optional[str] = None) -> Dict[str, Any]:
     daily: Dict[str, List[Dict[str, Any]]] = {}
     hourly: Dict[str, List[Dict[str, Any]]] = {}
     runs: Dict[str, List[Dict[str, Any]]] = {}
+    last_at: Dict[str, Optional[int]] = {}
+    since: Dict[str, int] = {}
     for agent in agents:
         rows = store.equity_series(chosen["id"], agent["id"])
+        last_at[agent["name"]] = max((r["at_ms"] for r in rows), default=None)
+        since[agent["name"]] = agent.get("created_ms") or chosen["starts_ms"]
         series[agent["name"]] = [[r["hour_ms"], round(r["equity"], 2)] for r in rows]
         daily[agent["name"]] = stats.period_pnl(rows, 86_400_000, start)
         hourly[agent["name"]] = stats.period_pnl(rows, 3_600_000, start)[-24:]
@@ -105,7 +177,13 @@ def data(arena_name: Optional[str] = None) -> Dict[str, Any]:
             for r in store.list_runs(agent["id"], 5)
         ]
     bench = store.equity_series(chosen["id"], 0)
+    bench_name = f"{str(chosen.get('benchmark') or 'BTC').replace('USDT', '')} buy & hold"
+    last_at[bench_name] = max((r["at_ms"] for r in bench), default=None)
+    since[bench_name] = chosen["starts_ms"]
     out.update({
+        "freshness": freshness(chosen, last_at, since),
+        "paused": {"all": store.get_setting("paused-all") == "1",
+                   "arena": store.get_setting(f"paused-arena-{chosen['id']}") == "1"},
         "arena": board.get("arena"),
         "leaderboard": board.get("leaderboard", []),
         "benchmarks": board.get("benchmarks"),
@@ -156,6 +234,9 @@ _PAGE = r"""<!DOCTYPE html>
            background: #1d2633; color: var(--muted); }
   .state.running { background: rgba(46,204,113,.15); color: var(--up); }
   .state.finished { background: rgba(245,185,66,.15); color: var(--accent); }
+  .state.stale { background: rgba(255,92,92,.18); color: var(--down); }
+  .alert { border-color: rgba(255,92,92,.5); color: var(--down); }
+  .warn { color: var(--accent); }
   .asof { margin-left: auto; color: var(--muted); font-size: 12px; }
   main { padding: 20px 24px 40px; display: grid; gap: 20px;
          grid-template-columns: repeat(12, 1fr); }
@@ -194,6 +275,7 @@ _PAGE = r"""<!DOCTYPE html>
 <header>
   <h1 id="title">Arena</h1>
   <span id="state" class="state"></span>
+  <span id="stale" class="state stale" hidden>data stale</span>
   <select id="pick" aria-label="Arena"></select>
   <span class="asof" id="asof"></span>
 </header>
@@ -213,6 +295,13 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g,
   c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const when = iso => iso ? new Date(iso).toLocaleString(undefined,
   {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"}) : "–";
+// "2 h 10 min": the time between two instants (ISO strings or epoch ms).
+function ago(later, earlier) {
+  const m = Math.max(0, Math.floor((new Date(later) - new Date(earlier)) / 60000));
+  if (m < 60) return m + " min";
+  const h = Math.floor(m / 60);
+  return h < 48 ? h + " h" + (m % 60 ? " " + (m % 60) + " min" : "") : (h / 24).toFixed(1) + " days";
+}
 
 function chart(d) {
   const W = 900, H = 320, P = {l: 64, r: 16, t: 12, b: 28};
@@ -314,6 +403,12 @@ function journalHtml(j) {
     ${j.lessons.map(l => item("lesson", l)).join("")}</details>`;
 }
 
+function pausedNote(p) {
+  if (!p) return "";
+  if (p.arena) return ' · <span class="warn">this arena is paused: no agent runs, rule bots included</span>';
+  return p.all ? ' · <span class="warn">all Claude agents are paused; rule bots still run</span>' : "";
+}
+
 function render(d) {
   const pick = document.getElementById("pick");
   pick.innerHTML = d.arenas.map(a => `<option value="${esc(a.name)}">${esc(a.title || a.name)}</option>`).join("");
@@ -324,17 +419,27 @@ function render(d) {
   pick.value = d.arena.name; chosen = d.arena.name;
   document.getElementById("title").innerHTML = esc(d.arena.title || d.arena.name) + `<small>${esc(d.arena.currency)} ${fmt(d.starting_balance, 0)} each</small>`;
   const st = document.getElementById("state"); st.textContent = d.arena.state; st.className = "state " + d.arena.state;
-  document.getElementById("asof").textContent = "Updated " + when(d.as_of) + " · refreshes every minute";
+  const f = d.freshness || {};
+  const stale = document.getElementById("stale");
+  stale.hidden = !f.stale; stale.title = (f.reasons || []).join("; ");
+  document.getElementById("asof").textContent = "Newest value " +
+    (f.newest_value_at ? when(f.newest_value_at) + " (" + ago(d.as_of, f.newest_value_at) + " ago)" : "none yet") +
+    " · checked " + when(d.as_of) + " · refreshes every minute";
   const lead = d.leaderboard[0], bh = (d.benchmarks || {}).buy_and_hold || {};
   const end = d.arena.ends_at ? new Date(d.arena.ends_at) : null;
   const left = end ? Math.max(0, (end - Date.now()) / 3.6e6) : null;
   const R = d.arena.rules;
-  document.getElementById("main").innerHTML = `
+  const freshNote = f.stale
+    ? `<div class="panel w12 alert"><b>Data stale:</b> ${esc((f.reasons || []).join("; "))}. The numbers below are the last ones recorded.</div>`
+    : (f.lagging || []).length
+    ? `<div class="panel w12 note warn" style="margin:0">No new value for over 2 h: ${esc(f.lagging.join(", "))}. Their numbers below are the last ones recorded.</div>`
+    : "";
+  document.getElementById("main").innerHTML = freshNote + `
     <div class="panel card w3"><div class="label">Leader</div><div class="value">${lead ? esc(lead.agent) + ` <span class="${cls(lead.return_pct)}" style="font-size:16px">${pct(lead.return_pct)}</span>` : "–"}</div></div>
     <div class="panel card w3"><div class="label">BTC buy &amp; hold</div><div class="value ${cls(bh.return_pct)}">${pct(bh.return_pct)}</div></div>
     <div class="panel card w3"><div class="label">${d.arena.state === "upcoming" ? "Starts" : "Time left"}</div><div class="value">${d.arena.state === "upcoming" ? when(d.arena.starts_at) : left == null ? "no end" : left > 48 ? fmt(left / 24, 1) + " days" : fmt(left, 1) + " h"}</div></div>
     <div class="panel card w3"><div class="label">Rules</div><div class="note" style="margin-top:6px">stop required: ${R.require_stop ? "yes" : "no"} · risk ≤ ${R.max_risk_pct}% · size ≤ ${R.max_position_pct}% · ≤ ${R.max_open} open · day loss stop ${R.max_daily_loss_pct}% · lev ≤ ${d.arena.max_leverage}x · fee ${d.arena.fee_pct_per_side}%</div></div>
-    <div class="panel w12 note" style="margin:0">${d.runner ? (d.runner.on ? `Claude agents on · AI spend today $${fmt(d.runner.spent_today_usd)}${d.runner.daily_cap_usd != null ? " of $" + fmt(d.runner.daily_cap_usd) : ""}${d.runner.exhausted ? ' · <span class="down">daily budget reached: runs paused until 00:00 UTC</span>' : ""}` : `Claude agents are off (${esc(d.runner.reason)}); rule bots still run`) : ""}</div>
+    <div class="panel w12 note" style="margin:0">${d.runner ? (d.runner.on ? `Claude agents on · AI spend today $${fmt(d.runner.spent_today_usd)}${d.runner.daily_cap_usd != null ? " of $" + fmt(d.runner.daily_cap_usd) : ""}${d.runner.exhausted ? ' · <span class="down">daily budget reached: runs paused until 00:00 UTC</span>' : ""}` : `Claude agents are off (${esc(d.runner.reason)}); rule bots still run`) : ""}${pausedNote(d.paused)}</div>
     <div class="panel w12"><h2>Equity by hour</h2>${chart(d)}</div>
     <div class="panel w12"><h2>Leaderboard</h2>${board(d)}</div>
     <div class="panel w6"><h2>P&amp;L by day</h2>${pnlTable(d.daily_pnl, "Day (UTC)", p => new Date(p).toLocaleDateString(undefined, {month: "short", day: "numeric", timeZone: "UTC"}))}</div>
